@@ -52,7 +52,7 @@ class LanRelayInstallDialog(ctk.CTkToplevel):
         self.minsize(420, 350)
         self.configure(fg_color=theme.BG_APP)
         self.transient(master)
-        apply_window_icon(self)
+        apply_window_icon(self, icon_name="lanrelay")
 
         wrap = ctk.CTkFrame(self, fg_color="transparent")
         wrap.pack(fill="both", expand=True, padx=16, pady=14)
@@ -188,7 +188,7 @@ class LanRelayWindow(ctk.CTk):
         self.geometry("560x640")
         self.minsize(430, 500)
         self.configure(fg_color=theme.BG_APP)
-        apply_window_icon(self)
+        apply_window_icon(self, icon_name="lanrelay")
 
         self._build_ui()
         self._render_snapshot(self.agent.snapshot())
@@ -248,7 +248,7 @@ class LanRelayWindow(ctk.CTk):
 
         brand = ctk.CTkFrame(bar, fg_color="transparent")
         brand.pack(side="left", padx=12)
-        self._logo = ctk.CTkImage(light_image=load_tray_icon(56), size=(26, 26))
+        self._logo = ctk.CTkImage(light_image=load_tray_icon(56, icon_name="lanrelay"), size=(26, 26))
         ctk.CTkLabel(brand, text="", image=self._logo).pack(side="left", padx=(0, 7))
         ctk.CTkLabel(brand, text=LANRELAY_APP_NAME, font=theme.font_title(16), text_color=theme.TEXT_PRIMARY).pack(side="left")
 
@@ -473,7 +473,7 @@ class LanRelayWindow(ctk.CTk):
             pystray.MenuItem(t("tray_open"), lambda *_: self._enqueue_ui(self._restore), default=True),
             pystray.MenuItem(t("tray_exit"), lambda *_: self._enqueue_ui(self.quit_app)),
         )
-        self._tray_icon = pystray.Icon(LANRELAY_APP_NAME, load_tray_icon(64), LANRELAY_APP_NAME, menu)
+        self._tray_icon = pystray.Icon(LANRELAY_APP_NAME, load_tray_icon(64, icon_name="lanrelay"), LANRELAY_APP_NAME, menu)
         threading.Thread(target=self._tray_icon.run, daemon=True).start()
 
     def _restore(self) -> None:

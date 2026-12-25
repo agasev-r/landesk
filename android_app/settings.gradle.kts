@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "LanDesk"
-include(":app")
+include(":app", ":lanrelay")

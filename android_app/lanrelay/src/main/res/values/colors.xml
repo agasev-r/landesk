@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="teal_primary">#0D9488</color>
+    <color name="teal_dark">#0F766E</color>
+    <color name="teal_soft">#CCFBF1</color>
+    <color name="bg_app">#F4F6FA</color>
+    <color name="bg_card">#FFFFFF</color>
+    <color name="bg_alt">#F8FAFC</color>
+    <color name="border">#E2E8F0</color>
+    <color name="text_primary">#0F172A</color>
+    <color name="text_secondary">#475569</color>
+    <color name="text_muted">#64748B</color>
+    <color name="success">#16A34A</color>
+    <color name="success_soft">#DCFCE7</color>
+    <color name="warn">#D97706</color>
+    <color name="warn_soft">#FEF3C7</color>
+    <color name="danger">#DC2626</color>
+    <color name="danger_soft">#FEE2E2</color>
+    <color name="white">#FFFFFF</color>
+</resources>

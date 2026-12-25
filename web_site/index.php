@@ -38,7 +38,12 @@ $relayExeExists = is_file($relayExePath);
 $relayExeSizeMb = $relayExeExists ? number_format(filesize($relayExePath) / (1024 * 1024), 1) : '';
 $relayExeMtime = $relayExeExists ? (int)filemtime($relayExePath) : 0;
 
-$latestMtime = max($exeMtime, $clientExeMtime, $apkMtime, $relayExeMtime);
+$relayApkPath = __DIR__ . '/downloads/LanRelay.apk';
+$relayApkExists = is_file($relayApkPath);
+$relayApkSizeMb = $relayApkExists ? number_format(filesize($relayApkPath) / (1024 * 1024), 1) : '';
+$relayApkMtime = $relayApkExists ? (int)filemtime($relayApkPath) : 0;
+
+$latestMtime = max($exeMtime, $clientExeMtime, $apkMtime, $relayExeMtime, $relayApkMtime);
 $latestDate = $latestMtime > 0 ? date('d.m.Y', $latestMtime) : '';
 
 $T = $lang === 'en' ? [
@@ -60,6 +65,8 @@ $T = $lang === 'en' ? [
     'dl_and_s' => 'LanDesk.apk · Android 8.0+',
     'dl_lr_t' => 'LanRelay (Network)',
     'dl_lr_s' => 'LanRelay.exe · PC / Domain / Service',
+    'dl_lr_apk_t' => 'LanRelay (Android VPN)',
+    'dl_lr_apk_s' => 'LanRelay.apk · Private LAN & Exit Node',
     'open_web' => 'Open Web Address Book →',
     'updated' => 'Updated',
     'no_exe' => 'LanDesk.exe coming soon',
@@ -77,12 +84,14 @@ $T = $lang === 'en' ? [
     'p1_l_client' => 'Get LanDeskClient.exe (Client) →',
     'p1_l' => 'Get LanDesk.exe (Full) →',
     'p_lr_h' => 'LanRelay — Private Networks',
-    'p_lr_p' => 'Dedicated virtual LAN client with a permanent 100.64.x.y IP, VRF routing, and built-in firewall. Works on regular PCs, AD domain workstations, and as a 24/7 Windows Server service.',
-    'p_lr_l_dl' => 'Get LanRelay.exe →',
+    'p_lr_p' => 'Dedicated virtual LAN apps for Windows & Android with a permanent 100.64.x.y IP, Exit Node internet routing, VRF subnets, and built-in firewall. Separate teal network icon — easy to tell apart from LanDesk.',
+    'p_lr_l_dl' => 'Get LanRelay.exe (Windows) →',
+    'p_lr_l_apk' => 'Get LanRelay.apk (Android) →',
     'p_lr_l_web' => 'Manage networks in Account →',
     'p2_h' => 'Android Mobile',
-    'p2_p' => 'Control Windows computers by touch or virtual trackpad, switch monitors & quality, and share your phone screen with support.',
-    'p2_l' => 'Get LanDesk.apk →',
+    'p2_p' => 'Control Windows computers by touch or virtual trackpad with LanDesk, or join your private 100.64.0.0/10 network & Exit Node with the separate LanRelay VPN app.',
+    'p2_l' => 'Get LanDesk.apk (Remote) →',
+    'p2_l_lr' => 'Get LanRelay.apk (Network) →',
     'p3_h' => 'Web Portal & Cloud Book',
     'p3_p' => 'View live online status, manage encrypted contacts & groups, share groups with teammates, and connect directly in the browser.',
     'p3_l' => 'Open Account →',
@@ -109,7 +118,7 @@ $T = $lang === 'en' ? [
     'lr_h' => 'LanRelay — Private virtual LAN without port forwarding',
     'lr_p' => 'Every device receives an isolated permanent IP (100.64.x.y) and cannot see or ping other devices until explicitly joined into a group by invite code.',
     'lr1_t' => 'Permanent 100.64.x.y IP',
-    'lr1_d' => 'Launch LanDesk or standalone LanRelay.exe — your private IP is bound to hardware and stays identical even after reinstalling Windows.',
+    'lr1_d' => 'Launch LanDesk, LanRelay.exe (Windows), or LanRelay.apk (Android) — your private IP is bound to hardware and stays identical even after reinstalling.',
     'lr2_t' => 'Create a network in Account',
     'lr2_d' => 'Open the LanRelay tab in your web account, create a Mesh (all see all) or Admin-Only group, and copy the LD-XXXX-XXXX invite code.',
     'lr3_t' => 'Connect PCs, AD domain or servers',
@@ -152,6 +161,8 @@ $T = $lang === 'en' ? [
     'dl_and_s' => 'LanDesk.apk · Android 8.0+',
     'dl_lr_t' => 'LanRelay (мережа)',
     'dl_lr_s' => 'LanRelay.exe · ПК / Домен / Сервер',
+    'dl_lr_apk_t' => 'LanRelay (Android VPN)',
+    'dl_lr_apk_s' => 'LanRelay.apk · Приватна мережа та Exit Node',
     'open_web' => 'Відкрити веб-довідник →',
     'updated' => 'Оновлено',
     'no_exe' => 'LanDesk.exe скоро буде доступний',
@@ -169,12 +180,14 @@ $T = $lang === 'en' ? [
     'p1_l_client' => 'Завантажити LanDeskClient.exe (Клієнт) →',
     'p1_l' => 'Завантажити LanDesk.exe (Повна) →',
     'p_lr_h' => 'LanRelay — Приватні мережі',
-    'p_lr_p' => 'Окрема програма для віртуальної мережі з постійним IP 100.64.x.y, VRF-маршрутами та фаєрволом. Підходить для ПК, домену AD та як служба Windows Server 24/7.',
-    'p_lr_l_dl' => 'Завантажити LanRelay.exe →',
+    'p_lr_p' => 'Окремі додатки для Windows та Android із постійним IP 100.64.x.y, виходом в інтернет через Exit Node, VRF-маршрутами та фаєрволом. Окрема бірюзова іконка — не плутається з LanDesk.',
+    'p_lr_l_dl' => 'Завантажити LanRelay.exe (Windows) →',
+    'p_lr_l_apk' => 'Завантажити LanRelay.apk (Android) →',
     'p_lr_l_web' => 'Відкрити мережі в акаунті →',
     'p2_h' => 'Android (телефони)',
-    'p2_p' => 'Керуйте комп’ютерами дотиком або трекпадом, перемикайте монітори та якість, діліться екраном телефону для підтримки.',
-    'p2_l' => 'Завантажити LanDesk.apk →',
+    'p2_p' => 'Керуйте комп’ютерами з LanDesk або підключайтесь до приватної мережі 100.64.0.0/10 і виходьте в інтернет через свій шлюз в окремому додатку LanRelay.',
+    'p2_l' => 'Завантажити LanDesk.apk (Віддалений доступ) →',
+    'p2_l_lr' => 'Завантажити LanRelay.apk (Приватна мережа) →',
     'p3_h' => 'Веб-кабінет і хмарна книга',
     'p3_p' => 'Живий онлайн-статус пристроїв, групи та спільний доступ із колегами, а також підключення прямо через браузер.',
     'p3_l' => 'Відкрити акаунт →',
@@ -201,7 +214,7 @@ $T = $lang === 'en' ? [
     'lr_h' => 'LanRelay — приватна мережа без прокидання портів',
     'lr_p' => 'Кожен пристрій отримує ізольований постійний IP (100.64.x.y) і не бачить та не пінгує інші ПК, доки ви не додасте його в групу за кодом запрошення.',
     'lr1_t' => 'Постійний IP 100.64.x.y',
-    'lr1_d' => 'Запустіть LanDesk або окремий LanRelay.exe — приватний IP прив’язується до заліза й не змінюється навіть після перевстановлення Windows.',
+    'lr1_d' => 'Запустіть LanDesk, LanRelay.exe (Windows) або LanRelay.apk (Android) — приватний IP прив’язується до заліза й не змінюється навіть після перевстановлення.',
     'lr2_t' => 'Створіть мережу в акаунті',
     'lr2_d' => 'У вкладці LanRelay веб-кабінету створіть групу Mesh (усі бачать усіх) або Admin-Only та скопіюйте код запрошення LD-XXXX-XXXX.',
     'lr3_t' => 'Підключіть ПК, домен або сервер',
@@ -312,12 +325,20 @@ $T = $lang === 'en' ? [
 
                 <?php if ($relayExeExists): ?>
                     <a class="ld-btn-dl ld-btn-relay" href="downloads/LanRelay.exe" download>
-                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                            <circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
-                        </svg>
+                        <img src="assets/lanrelay.svg" alt="" width="20" height="20" style="border-radius:5px;">
                         <span>
                             <?= ld_h($T['dl_lr_t']) ?>
                             <small><?= ld_h($T['dl_lr_s']) ?> (<?= ld_h($relayExeSizeMb) ?> MB)</small>
+                        </span>
+                    </a>
+                <?php endif; ?>
+
+                <?php if ($relayApkExists): ?>
+                    <a class="ld-btn-dl ld-btn-relay" href="downloads/LanRelay.apk" download>
+                        <img src="assets/lanrelay.svg" alt="" width="20" height="20" style="border-radius:5px;">
+                        <span>
+                            <?= ld_h($T['dl_lr_apk_t']) ?>
+                            <small><?= ld_h($T['dl_lr_apk_s']) ?> (<?= ld_h($relayApkSizeMb) ?> MB)</small>
                         </span>
                     </a>
                 <?php endif; ?>
@@ -410,14 +431,15 @@ $T = $lang === 'en' ? [
                 <?php endif; ?>
             </div>
             <div class="ld-plat-card">
-                <span class="ld-icon-box teal">
-                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-                </span>
+                <img src="assets/lanrelay.svg" alt="LanRelay" width="44" height="44" style="border-radius:12px;">
                 <h3><?= ld_h($T['p_lr_h']) ?></h3>
                 <p><?= ld_h($T['p_lr_p']) ?></p>
                 <div class="ld-plat-links">
                     <?php if ($relayExeExists): ?>
                         <a class="ld-plat-link" style="color:#0f766e;" href="downloads/LanRelay.exe" download><?= ld_h($T['p_lr_l_dl']) ?></a>
+                    <?php endif; ?>
+                    <?php if ($relayApkExists): ?>
+                        <a class="ld-plat-link" style="color:#0f766e;" href="downloads/LanRelay.apk" download><?= ld_h($T['p_lr_l_apk']) ?></a>
                     <?php endif; ?>
                     <a class="ld-plat-link" style="color:#0284c7;" href="account.php?tab=lanrelay"><?= ld_h($T['p_lr_l_web']) ?></a>
                 </div>
@@ -428,9 +450,14 @@ $T = $lang === 'en' ? [
                 </span>
                 <h3><?= ld_h($T['p2_h']) ?></h3>
                 <p><?= ld_h($T['p2_p']) ?></p>
-                <?php if ($apkExists): ?>
-                    <a class="ld-plat-link" style="color:#15803d;" href="downloads/LanDesk.apk" download><?= ld_h($T['p2_l']) ?></a>
-                <?php endif; ?>
+                <div class="ld-plat-links">
+                    <?php if ($apkExists): ?>
+                        <a class="ld-plat-link" style="color:#15803d;" href="downloads/LanDesk.apk" download><?= ld_h($T['p2_l']) ?></a>
+                    <?php endif; ?>
+                    <?php if ($relayApkExists): ?>
+                        <a class="ld-plat-link" style="color:#0f766e;" href="downloads/LanRelay.apk" download><?= ld_h($T['p2_l_lr']) ?></a>
+                    <?php endif; ?>
+                </div>
             </div>
             <div class="ld-plat-card">
                 <span class="ld-icon-box blue">
@@ -529,12 +556,19 @@ $T = $lang === 'en' ? [
         <div class="ld-relay-cta">
             <?php if ($relayExeExists): ?>
                 <a class="ld-btn-dl ld-btn-relay" href="downloads/LanRelay.exe" download>
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
-                    </svg>
+                    <img src="assets/lanrelay.svg" alt="" width="20" height="20" style="border-radius:5px;">
                     <span>
                         <?= ld_h($T['dl_lr_t']) ?>
                         <small><?= ld_h($T['dl_lr_s']) ?> (<?= ld_h($relayExeSizeMb) ?> MB)</small>
+                    </span>
+                </a>
+            <?php endif; ?>
+            <?php if ($relayApkExists): ?>
+                <a class="ld-btn-dl ld-btn-relay" href="downloads/LanRelay.apk" download>
+                    <img src="assets/lanrelay.svg" alt="" width="20" height="20" style="border-radius:5px;">
+                    <span>
+                        <?= ld_h($T['dl_lr_apk_t']) ?>
+                        <small><?= ld_h($T['dl_lr_apk_s']) ?> (<?= ld_h($relayApkSizeMb) ?> MB)</small>
                     </span>
                 </a>
             <?php endif; ?>
