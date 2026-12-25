@@ -10,6 +10,8 @@ import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.graphics.Typeface
+import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -38,6 +40,8 @@ import space.hostnet.lanrelay.core.NetHelper
 import space.hostnet.lanrelay.core.RelayGroup
 import space.hostnet.lanrelay.core.RelayPeer
 import space.hostnet.lanrelay.core.RelayPrefs
+import space.hostnet.lanrelay.core.VrfRouteRule
+import space.hostnet.lanrelay.core.VrfRouter
 import space.hostnet.lanrelay.vpn.LanRelayVpnService
 import space.hostnet.lanrelay.vpn.TunnelSnapshot
 
@@ -50,6 +54,8 @@ class MainActivity : AppCompatActivity() {
 
     private var currentSnap: TunnelSnapshot = LanRelayVpnService.latestSnapshot
     private var exitSpinnerValues: List<String> = emptyList()
+    private var routeGwSpinnerValues: List<String> = emptyList()
+    private var cachedCloudRoutes: List<VrfRouteRule> = emptyList()
     private var suppressExitSpinner = false
     private var suppressFwSwitches = false
 
@@ -95,6 +101,11 @@ class MainActivity : AppCompatActivity() {
 
         setupControls()
         applyTranslations()
+        cachedCloudRoutes = currentSnap.vrfRoutes.filter { !it.local }
+        val local = prefs.localRoutes
+        if (currentSnap.vrfRoutes.isEmpty() && local.isNotEmpty()) {
+            currentSnap = currentSnap.copy(vrfRoutes = local)
+        }
         renderSnapshot(currentSnap)
 
         // Pre-register & fetch initial group/IP info even before tunnel starts
@@ -130,10 +141,12 @@ class MainActivity : AppCompatActivity() {
         val bottomNav = findViewById<BottomNavigationView>(R.id.bottomNav)
         val tabNetwork = findViewById<View>(R.id.tabNetwork)
         val tabPeers = findViewById<View>(R.id.tabPeers)
+        val tabRoutes = findViewById<View>(R.id.tabRoutes)
         val tabFirewall = findViewById<View>(R.id.tabFirewall)
         bottomNav.setOnItemSelectedListener { item ->
             tabNetwork.visibility = if (item.itemId == R.id.nav_network) View.VISIBLE else View.GONE
             tabPeers.visibility = if (item.itemId == R.id.nav_peers) View.VISIBLE else View.GONE
+            tabRoutes.visibility = if (item.itemId == R.id.nav_routes) View.VISIBLE else View.GONE
             tabFirewall.visibility = if (item.itemId == R.id.nav_firewall) View.VISIBLE else View.GONE
             true
         }
@@ -246,6 +259,79 @@ class MainActivity : AppCompatActivity() {
             pushFirewallConfig()
             syncFirewallSwitches()
         }
+
+        findViewById<MaterialButton>(R.id.btnAddRoute).setOnClickListener {
+            addLocalRoute()
+        }
+    }
+
+    private fun mergeRoutes(cloud: List<VrfRouteRule>, local: List<VrfRouteRule>): List<VrfRouteRule> {
+        val out = ArrayList<VrfRouteRule>(cloud.size + local.size)
+        for (rt in cloud) {
+            if (!rt.local) out.add(rt)
+        }
+        for (lr in local) {
+            out.add(lr.copy(local = true))
+        }
+        return out
+    }
+
+    private fun addLocalRoute() {
+        val kindSpinner = findViewById<Spinner>(R.id.spinnerRouteKind)
+        val etTarget = findViewById<EditText>(R.id.etRouteTarget)
+        val gwSpinner = findViewById<Spinner>(R.id.spinnerRouteGateway)
+
+        val kind = if (kindSpinner.selectedItemPosition == 1) "domain" else "subnet"
+        val rawTarget = etTarget.text?.toString().orEmpty().trim()
+        val normalized = if (kind == "domain") {
+            VrfRouter.normalizeDomain(rawTarget)
+        } else {
+            VrfRouter.normalizeSubnet(rawTarget)
+        }
+        if (normalized == null) {
+            Toast.makeText(this, I18n.t("route_invalid"), Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val gwIp = routeGwSpinnerValues.getOrNull(gwSpinner.selectedItemPosition).orEmpty()
+        if (gwIp.isBlank()) {
+            Toast.makeText(this, I18n.t("route_no_gw"), Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val updated = prefs.localRoutes
+            .filterNot { it.kind == kind && it.target.equals(normalized, ignoreCase = true) }
+            .toMutableList()
+        updated.add(
+            VrfRouteRule(
+                kind = kind,
+                target = normalized,
+                primaryDeviceId = "",
+                primaryIp = gwIp,
+                backupIp = "",
+                local = true,
+            )
+        )
+        prefs.localRoutes = updated
+        etTarget.setText("")
+        Toast.makeText(this, I18n.t("route_added"), Toast.LENGTH_SHORT).show()
+        applyRouteChanges()
+    }
+
+    private fun deleteLocalRoute(kind: String, target: String) {
+        val updated = prefs.localRoutes.filterNot {
+            it.kind == kind && it.target.equals(target, ignoreCase = true)
+        }
+        prefs.localRoutes = updated
+        applyRouteChanges()
+    }
+
+    private fun applyRouteChanges() {
+        if (currentSnap.state == "active" || currentSnap.state == "starting") {
+            sendVpnAction(LanRelayVpnService.ACTION_APPLY_ROUTING)
+        }
+        currentSnap = currentSnap.copy(vrfRoutes = mergeRoutes(cachedCloudRoutes, prefs.localRoutes))
+        renderSnapshot(currentSnap)
     }
 
     private fun pushFirewallConfig() {
@@ -305,12 +391,16 @@ class MainActivity : AppCompatActivity() {
                 if (vip.isNotBlank()) prefs.virtualIp = vip
                 runOnUiThread {
                     if (currentSnap.state == "stopped" || currentSnap.state == "error") {
+                        cachedCloudRoutes = cfg.vrfRoutes
+                        val merged = mergeRoutes(cfg.vrfRoutes, prefs.localRoutes)
+                        val bypass = cfg.bypassDomains.ifEmpty { VrfRouter.DEFAULT_BYPASS_DOMAINS }
                         currentSnap = currentSnap.copy(
                             virtualIp = vip,
                             deviceId = prefs.deviceId,
                             groups = cfg.groups,
                             peers = cfg.peers,
-                            vrfRoutes = cfg.vrfRoutes,
+                            vrfRoutes = merged,
+                            bypassDomains = bypass,
                             exitNodeMode = prefs.exitNodeMode,
                         )
                         renderSnapshot(currentSnap)
@@ -350,7 +440,19 @@ class MainActivity : AppCompatActivity() {
         val menu = findViewById<BottomNavigationView>(R.id.bottomNav).menu
         menu.findItem(R.id.nav_network).title = I18n.t("tab_network")
         menu.findItem(R.id.nav_peers).title = I18n.t("tab_peers")
+        menu.findItem(R.id.nav_routes).title = I18n.t("tab_routes")
         menu.findItem(R.id.nav_firewall).title = I18n.t("tab_firewall")
+
+        val kindSpinner = findViewById<Spinner>(R.id.spinnerRouteKind)
+        val prevKindPos = kindSpinner.selectedItemPosition.takeIf { it >= 0 } ?: 0
+        kindSpinner.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            listOf(I18n.t("route_kind_subnet"), I18n.t("route_kind_domain")),
+        )
+        kindSpinner.setSelection(prevKindPos.coerceIn(0, 1), false)
+        routeGwSpinnerValues = emptyList()
+        exitSpinnerValues = emptyList()
 
         findViewById<TextView>(R.id.lblVpnIp).text = I18n.t("lbl_vpn_ip")
         findViewById<MaterialButton>(R.id.btnCopyIp).text = I18n.t("btn_copy")
@@ -366,6 +468,9 @@ class MainActivity : AppCompatActivity() {
         findViewById<MaterialButton>(R.id.btnRefresh).text = I18n.t("btn_refresh")
         findViewById<TextView>(R.id.tvNoGroups).text = I18n.t("no_groups")
         findViewById<TextView>(R.id.tvNoPeers).text = I18n.t("no_peers")
+        findViewById<TextView>(R.id.lblAddRoute).text = I18n.t("lbl_add_route")
+        findViewById<EditText>(R.id.etRouteTarget).hint = I18n.t("route_target_hint")
+        findViewById<MaterialButton>(R.id.btnAddRoute).text = I18n.t("btn_add_route")
         findViewById<TextView>(R.id.lblVrfRoutes).text = I18n.t("lbl_vrf_routes")
 
         findViewById<TextView>(R.id.lblFwTitle).text = I18n.t("fw_title")
@@ -470,27 +575,112 @@ class MainActivity : AppCompatActivity() {
         peerAdapter.submit(snap.peers)
         findViewById<TextView>(R.id.tvNoPeers).visibility = if (snap.peers.isEmpty()) View.VISIBLE else View.GONE
 
-        // VRF routes box
+        // Route gateway spinner
+        val gwLabels = ArrayList<String>()
+        val gwValues = ArrayList<String>()
+        for (p in snap.peers) {
+            if (p.virtualIp.isNotEmpty() && p.deviceId != prefs.deviceId) {
+                val tag = if (p.isGateway) "GW" else if (p.online) I18n.t("online") else I18n.t("offline")
+                gwLabels.add("${p.hostname} (${p.virtualIp} · $tag)")
+                gwValues.add(p.virtualIp)
+            }
+        }
+        if (gwValues.isEmpty()) {
+            gwLabels.add(I18n.t("route_gw_empty"))
+            gwValues.add("")
+        }
+        if (gwValues != routeGwSpinnerValues) {
+            val gwSpinner = findViewById<Spinner>(R.id.spinnerRouteGateway)
+            val prevIp = routeGwSpinnerValues.getOrNull(gwSpinner.selectedItemPosition).orEmpty()
+            routeGwSpinnerValues = gwValues
+            gwSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, gwLabels)
+            val selIdx = if (prevIp.isNotEmpty()) gwValues.indexOf(prevIp).takeIf { it >= 0 } ?: 0 else 0
+            gwSpinner.setSelection(selIdx, false)
+        }
+
+        cachedCloudRoutes = snap.vrfRoutes.filter { !it.local }
+
+        // VRF + Local routes box
         val vrfBox = findViewById<LinearLayout>(R.id.vrfRoutesBox)
         vrfBox.removeAllViews()
-        if (snap.vrfRoutes.isEmpty()) {
+        val displayRoutes = snap.vrfRoutes
+        if (displayRoutes.isEmpty()) {
             vrfBox.addView(TextView(this).apply {
                 text = I18n.t("no_vrf")
                 textSize = 12f
                 setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_muted))
             })
         } else {
-            for (rt in snap.vrfRoutes) {
-                vrfBox.addView(TextView(this).apply {
-                    val dst = rt.primaryIp.ifBlank { rt.primaryDeviceId }
+            val dp = resources.displayMetrics.density
+            for (rt in displayRoutes) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setBackgroundColor(ContextCompat.getColor(this@MainActivity, R.color.bg_alt))
+                    setPadding((10 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt())
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply {
+                        bottomMargin = (6 * dp).toInt()
+                    }
+                }
+                val dst = rt.primaryIp.ifBlank { rt.primaryDeviceId }
+                val textTv = TextView(this).apply {
                     text = "${rt.kind.uppercase()}: ${rt.target} → $dst"
                     textSize = 12f
-                    typeface = android.graphics.Typeface.MONOSPACE
-                    setPadding(0, 4, 0, 4)
+                    typeface = Typeface.MONOSPACE
                     setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
-                })
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                row.addView(textTv)
+
+                val tagTv = TextView(this).apply {
+                    text = I18n.t(if (rt.local) "route_tag_local" else "route_tag_cloud")
+                    textSize = 10f
+                    setPadding((6 * dp).toInt(), (2 * dp).toInt(), (6 * dp).toInt(), (2 * dp).toInt())
+                    setBackgroundResource(if (rt.local) R.drawable.bg_gw_badge else R.drawable.bg_badge_neutral)
+                    setTextColor(
+                        ContextCompat.getColor(
+                            this@MainActivity,
+                            if (rt.local) R.color.teal_dark else R.color.text_secondary,
+                        )
+                    )
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply {
+                        marginStart = (6 * dp).toInt()
+                    }
+                }
+                row.addView(tagTv)
+
+                if (rt.local) {
+                    val delBtn = MaterialButton(this).apply {
+                        text = "✕"
+                        textSize = 12f
+                        minWidth = 0
+                        minimumWidth = 0
+                        insetTop = 0
+                        insetBottom = 0
+                        setPadding((8 * dp).toInt(), 0, (8 * dp).toInt(), 0)
+                        setTextColor(ContextCompat.getColor(this@MainActivity, R.color.danger))
+                        backgroundTintList = ContextCompat.getColorStateList(this@MainActivity, R.color.bg_card)
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            (30 * dp).toInt(),
+                        ).apply {
+                            marginStart = (6 * dp).toInt()
+                        }
+                        setOnClickListener { deleteLocalRoute(rt.kind, rt.target) }
+                    }
+                    row.addView(delBtn)
+                }
+                vrfBox.addView(row)
             }
         }
+        val bypass = snap.bypassDomains.ifEmpty { VrfRouter.DEFAULT_BYPASS_DOMAINS }.joinToString(", ")
+        findViewById<TextView>(R.id.tvBypassDomains).text = I18n.t("route_bypass_fmt", bypass)
 
         // Firewall stats
         val fw = snap.fwStats

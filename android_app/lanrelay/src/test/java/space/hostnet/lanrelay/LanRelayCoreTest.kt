@@ -5,6 +5,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import space.hostnet.lanrelay.core.DnsPacketHelper
 import space.hostnet.lanrelay.core.LanRelayFirewall
 import space.hostnet.lanrelay.core.PeerCrypto
 import space.hostnet.lanrelay.core.RelayPeer
@@ -124,5 +125,101 @@ class LanRelayCoreTest {
         fw.applyPreset("stealth")
         assertFalse(fw.checkPacket(ping, ping.size, "in", nowMs = 4000L))
         assertTrue(fw.stats().blockedIn >= 2L)
+    }
+
+    @Test
+    fun vrfRouterDomainMatchingBypassAndDynamicIpRoutes() {
+        assertEquals("192.168.10.0/24", VrfRouter.normalizeSubnet("192.168.10.55/24"))
+        assertEquals("10.20.30.40/32", VrfRouter.normalizeSubnet("10.20.30.40"))
+        assertEquals(null, VrfRouter.normalizeSubnet("999.1.1.1/24"))
+
+        assertEquals("*.corp.local", VrfRouter.normalizeDomain("*.Corp.LOCAL."))
+        assertEquals("erp.company.ua", VrfRouter.normalizeDomain("https://erp.company.ua:8443/login"))
+        assertEquals(null, VrfRouter.normalizeDomain("*."))
+        assertEquals(null, VrfRouter.normalizeDomain("not a domain"))
+
+        val router = VrfRouter(selfDeviceId = "111222333")
+        val peers = listOf(
+            RelayPeer("200000001", "GW-Office", "100.64.0.10", "pub1", online = true, isGateway = true, groupIds = listOf("g1")),
+            RelayPeer("200000002", "GW-Home", "100.64.0.20", "pub2", online = true, isGateway = true, groupIds = listOf("g1")),
+        )
+        val routes = listOf(
+            VrfRouteRule("domain", "erp.corp.local", "", "100.64.0.20", "", local = true),
+            VrfRouteRule("domain", "*.corp.local", "", "100.64.0.10", "", local = true),
+            VrfRouteRule("subnet", "198.51.100.0/24", "", "100.64.0.10", ""),
+            VrfRouteRule("exit", "0.0.0.0/0", "200000001", "100.64.0.10", ""),
+        )
+        router.update(routes, peers)
+
+        // Exact rule takes precedence over wildcard
+        assertEquals("100.64.0.20", router.resolveDomainRoute("erp.corp.local").nextHop)
+        assertEquals("100.64.0.10", router.resolveDomainRoute("wiki.corp.local").nextHop)
+        assertEquals("100.64.0.10", router.resolveDomainRoute("corp.local").nextHop)
+
+        // Bypass guard always keeps *.hostnet.space direct
+        val bypass = router.resolveDomainRoute("relay.hostnet.space")
+        assertEquals("direct", bypass.action)
+        assertEquals("bypass", bypass.kind)
+
+        // Register dynamic /32 IP for domain -> takes priority over subnet & exit
+        assertTrue(router.registerDomainIps(listOf("198.51.100.42", "100.64.5.5"), "100.64.0.20"))
+        assertFalse(router.registerDomainIps(listOf("198.51.100.42"), "100.64.0.20"))
+        assertEquals(listOf("198.51.100.42" to 32), router.domainHostRoutes())
+        val ipDec = router.resolveIpRoute("198.51.100.42")
+        assertEquals("domain", ipDec.kind)
+        assertEquals("100.64.0.20", ipDec.nextHop)
+
+        // Removing domain rule clears stale dynamic /32 routes
+        router.update(emptyList(), peers)
+        assertTrue(router.domainHostRoutes().isEmpty())
+    }
+
+    @Test
+    fun dnsPacketHelperParsesARecordsAndBuildsValidUdpPacket() {
+        // Build DNS query for "erp.corp.local"
+        val qBytes = java.io.ByteArrayOutputStream()
+        // Header (12 bytes): tx=0x1234, flags=0x8180, qd=1, an=1, ns=0, ar=0
+        qBytes.write(byteArrayOf(0x12, 0x34, 0x81.toByte(), 0x80.toByte(), 0, 1, 0, 1, 0, 0, 0, 0))
+        // QNAME: erp.corp.local
+        for (lbl in listOf("erp", "corp", "local")) {
+            qBytes.write(lbl.length)
+            qBytes.write(lbl.toByteArray(Charsets.US_ASCII))
+        }
+        qBytes.write(0)
+        // QTYPE=A (1), QCLASS=IN (1)
+        qBytes.write(byteArrayOf(0, 1, 0, 1))
+        // Answer: ptr to 12 (0xC00C), TYPE=A(1), CLASS=IN(1), TTL=60, RDLEN=4, 198.51.100.77
+        qBytes.write(
+            byteArrayOf(
+                0xC0.toByte(), 0x0C,
+                0, 1, 0, 1,
+                0, 0, 0, 60,
+                0, 4,
+                198.toByte(), 51, 100, 77,
+            )
+        )
+        val dns = qBytes.toByteArray()
+        assertEquals("erp.corp.local", DnsPacketHelper.parseDnsQueryName(dns))
+        val (qname, ips) = DnsPacketHelper.parseDnsAAnswers(dns)
+        assertEquals("erp.corp.local", qname)
+        assertEquals(listOf("198.51.100.77"), ips)
+
+        val pkt = DnsPacketHelper.buildIpv4UdpPacket(
+            srcIp = byteArrayOf(100, 64, 0, 53),
+            dstIp = byteArrayOf(100, 78, 208.toByte(), 61),
+            srcPort = 53,
+            dstPort = 45678,
+            payload = dns,
+        )
+        assertEquals(20 + 8 + dns.size, pkt.size)
+        assertEquals(0x45, pkt[0].toInt() and 0xFF)
+        assertEquals(17, pkt[9].toInt() and 0xFF)
+        assertEquals(53, ((pkt[20].toInt() and 0xFF) shl 8) or (pkt[21].toInt() and 0xFF))
+        assertEquals(45678, ((pkt[22].toInt() and 0xFF) shl 8) or (pkt[23].toInt() and 0xFF))
+        // Verify IPv4 header checksum validates to 0
+        assertEquals(0, DnsPacketHelper.computeIpv4HeaderChecksum(pkt, 20))
+        // Verify UDP checksum is non-zero
+        val udpCksum = ((pkt[26].toInt() and 0xFF) shl 8) or (pkt[27].toInt() and 0xFF)
+        assertTrue(udpCksum != 0)
     }
 }

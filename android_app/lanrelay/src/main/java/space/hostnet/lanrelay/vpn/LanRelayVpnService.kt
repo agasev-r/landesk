@@ -12,6 +12,7 @@ import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
 import org.json.JSONObject
 import space.hostnet.lanrelay.R
+import space.hostnet.lanrelay.core.DnsPacketHelper
 import space.hostnet.lanrelay.core.FirewallStats
 import space.hostnet.lanrelay.core.I18n
 import space.hostnet.lanrelay.core.LanRelayApiClient
@@ -29,10 +30,12 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -46,6 +49,7 @@ data class TunnelSnapshot(
     val groups: List<RelayGroup> = emptyList(),
     val peers: List<RelayPeer> = emptyList(),
     val vrfRoutes: List<VrfRouteRule> = emptyList(),
+    val bypassDomains: List<String> = VrfRouter.DEFAULT_BYPASS_DOMAINS,
     val txBytes: Long = 0L,
     val rxBytes: Long = 0L,
     val fwStats: FirewallStats = FirewallStats(true, "allow", true, 0, 0, 0, 0, emptyList()),
@@ -64,8 +68,13 @@ class LanRelayVpnService : VpnService() {
     private val txBytes = AtomicLong(0L)
     private val rxBytes = AtomicLong(0L)
 
+    private val tunWriteLock = Any()
+
     @Volatile
     private var tunPfd: ParcelFileDescriptor? = null
+
+    @Volatile
+    private var tunOutput: FileOutputStream? = null
 
     @Volatile
     private var udpSocket: DatagramSocket? = null
@@ -86,6 +95,12 @@ class LanRelayVpnService : VpnService() {
     private var currentPeers: List<RelayPeer> = emptyList()
 
     @Volatile
+    private var currentCloudRoutes: List<VrfRouteRule> = emptyList()
+
+    @Volatile
+    private var currentBypassDomains: List<String> = VrfRouter.DEFAULT_BYPASS_DOMAINS
+
+    @Volatile
     private var currentRoutes: List<VrfRouteRule> = emptyList()
 
     @Volatile
@@ -97,6 +112,9 @@ class LanRelayVpnService : VpnService() {
     @Volatile
     private var lastError: String = ""
 
+    private val dnsExecutor = Executors.newFixedThreadPool(4) { r ->
+        Thread(r, "LanRelayDns").apply { isDaemon = true }
+    }
     private var pollThread: Thread? = null
     private var txThread: Thread? = null
     private var rxThread: Thread? = null
@@ -109,6 +127,9 @@ class LanRelayVpnService : VpnService() {
         api = LanRelayApiClient()
         router = VrfRouter(prefs.deviceId)
         router.setExitNodeMode(prefs.exitNodeMode)
+        val local = prefs.localRoutes
+        currentRoutes = local
+        router.update(local, currentPeers, currentBypassDomains)
         firewall = LanRelayFirewall(
             enabled = prefs.fwEnabled,
             defaultIn = prefs.fwDefaultIn,
@@ -134,10 +155,14 @@ class LanRelayVpnService : VpnService() {
             }
             ACTION_APPLY_ROUTING -> {
                 router.setExitNodeMode(prefs.exitNodeMode)
+                val merged = mergeRoutes(currentCloudRoutes, prefs.localRoutes)
+                currentRoutes = merged
+                router.update(merged, currentPeers, currentBypassDomains)
                 firewall.configure(prefs.fwEnabled, prefs.fwDefaultIn, prefs.fwAllowIcmp)
                 if (running.get()) {
                     Thread {
                         rebuildTunIfNeeded(force = false)
+                        resolveStaticDomainRoutesAsync()
                         emitSnapshot()
                         updateForegroundNotification()
                     }.start()
@@ -160,7 +185,48 @@ class LanRelayVpnService : VpnService() {
 
     override fun onDestroy() {
         stopTunnel()
+        try {
+            dnsExecutor.shutdownNow()
+        } catch (_: Exception) {
+        }
         super.onDestroy()
+    }
+
+    private fun mergeRoutes(cloud: List<VrfRouteRule>, local: List<VrfRouteRule>): List<VrfRouteRule> {
+        val out = ArrayList<VrfRouteRule>(cloud.size + local.size)
+        for (rt in cloud) {
+            if (!rt.local) out.add(rt)
+        }
+        for (lr in local) {
+            out.add(lr.copy(local = true))
+        }
+        return out
+    }
+
+    private fun resolveStaticDomainRoutesAsync() {
+        val targets = router.staticDomainTargets()
+        if (targets.isEmpty() || !running.get()) return
+        try {
+            dnsExecutor.submit {
+                var anyChanged = false
+                for ((domain, nh) in targets) {
+                    if (!running.get()) return@submit
+                    try {
+                        val addrs = InetAddress.getAllByName(domain)
+                        val ipv4s = addrs.mapNotNull { (it as? Inet4Address)?.hostAddress }
+                        if (ipv4s.isNotEmpty() && router.registerDomainIps(ipv4s, nh)) {
+                            anyChanged = true
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+                if (anyChanged && running.get()) {
+                    rebuildTunIfNeeded(force = false)
+                    emitSnapshot()
+                }
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun startTunnel() {
@@ -248,8 +314,11 @@ class LanRelayVpnService : VpnService() {
                 currentVirtualIp = vip
                 prefs.virtualIp = vip
             }
+            currentCloudRoutes = cfg.vrfRoutes
+            currentBypassDomains = cfg.bypassDomains.ifEmpty { VrfRouter.DEFAULT_BYPASS_DOMAINS }
+            val mergedRoutes = mergeRoutes(currentCloudRoutes, prefs.localRoutes)
             router.setExitNodeMode(prefs.exitNodeMode)
-            router.update(cfg.vrfRoutes, cfg.peers)
+            router.update(mergedRoutes, cfg.peers, currentBypassDomains)
 
             val pubMap = HashMap<String, String>()
             for (p in cfg.peers) {
@@ -259,13 +328,14 @@ class LanRelayVpnService : VpnService() {
             }
             currentGroups = cfg.groups
             currentPeers = cfg.peers
-            currentRoutes = cfg.vrfRoutes
+            currentRoutes = mergedRoutes
             peerPubByIp = pubMap
             lastError = ""
             if (rebuildIfChanged && running.get() && currentVirtualIp.isNotBlank()) {
                 if (tunPfd != null) {
                     rebuildTunIfNeeded(force = false)
                 }
+                resolveStaticDomainRoutesAsync()
                 updateForegroundNotification()
             }
             emitSnapshot()
@@ -279,9 +349,11 @@ class LanRelayVpnService : VpnService() {
 
     private fun computeRouteSignature(): String {
         val subs = router.subnetCidrs().joinToString(",") { "${it.first}/${it.second}" }
+        val domHosts = router.domainHostRoutes().joinToString(",") { "${it.first}/${it.second}" }
         val exitHop = router.activeExitNextHop()
         val hasExit = exitHop.isNotEmpty()
-        return "$currentVirtualIp|exit=$hasExit|$subs"
+        val hasDomainDns = !hasExit && router.hasDomainRoutes()
+        return "$currentVirtualIp|exit=$hasExit|domDns=$hasDomainDns|subs=$subs|doms=$domHosts"
     }
 
     private fun ensureUdpSocket(): DatagramSocket? {
@@ -352,11 +424,22 @@ class LanRelayVpnService : VpnService() {
             } catch (_: Exception) {
             }
         }
+        for ((ip, prefix) in router.domainHostRoutes()) {
+            try {
+                builder.addRoute(ip, prefix)
+            } catch (_: Exception) {
+            }
+        }
         if (exitHop.isNotEmpty()) {
             try {
                 builder.addRoute("0.0.0.0", 0)
                 builder.addDnsServer("1.1.1.1")
                 builder.addDnsServer("8.8.8.8")
+            } catch (_: Exception) {
+            }
+        } else if (router.hasDomainRoutes()) {
+            try {
+                builder.addDnsServer(VIRTUAL_DNS_IP)
             } catch (_: Exception) {
             }
         }
@@ -380,6 +463,9 @@ class LanRelayVpnService : VpnService() {
         sendUdpRegister()
 
         tunPfd = pfd
+        synchronized(tunWriteLock) {
+            tunOutput = FileOutputStream(pfd.fileDescriptor)
+        }
         appliedRouteSig = computeRouteSignature()
         tunLoopStop.set(false)
         currentState = "active"
@@ -396,11 +482,28 @@ class LanRelayVpnService : VpnService() {
             isDaemon = true
             start()
         }
+        resolveStaticDomainRoutesAsync()
+    }
+
+    private fun writeTunPacket(pkt: ByteArray) {
+        synchronized(tunWriteLock) {
+            try {
+                tunOutput?.write(pkt)
+            } catch (_: Exception) {
+            }
+        }
     }
 
     @Synchronized
     private fun closeTunAndLoops() {
         tunLoopStop.set(true)
+        synchronized(tunWriteLock) {
+            try {
+                tunOutput?.close()
+            } catch (_: Exception) {
+            }
+            tunOutput = null
+        }
         try {
             tunPfd?.close()
         } catch (_: Exception) {
@@ -415,6 +518,54 @@ class LanRelayVpnService : VpnService() {
         rxThread = null
     }
 
+    private fun handleVirtualDnsQuery(srcIpBytes: ByteArray, srcPort: Int, dnsPayload: ByteArray) {
+        val upstreams = arrayOf("1.1.1.1", "8.8.8.8")
+        var replyBytes: ByteArray? = null
+        for (upIp in upstreams) {
+            var sock: DatagramSocket? = null
+            try {
+                sock = DatagramSocket()
+                protect(sock)
+                sock.soTimeout = 2500
+                val dst = InetSocketAddress(InetAddress.getByName(upIp), 53)
+                sock.send(DatagramPacket(dnsPayload, dnsPayload.size, dst))
+                val respBuf = ByteArray(4096)
+                val respPkt = DatagramPacket(respBuf, respBuf.size)
+                sock.receive(respPkt)
+                replyBytes = respBuf.copyOf(respPkt.length)
+                break
+            } catch (_: Exception) {
+            } finally {
+                try {
+                    sock?.close()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        val resp = replyBytes ?: return
+        try {
+            val (qname, aIps) = DnsPacketHelper.parseDnsAAnswers(resp)
+            if (qname.isNotEmpty() && aIps.isNotEmpty()) {
+                val dec = router.resolveDomainRoute(qname)
+                if (dec.action == "tunnel" && dec.kind == "domain" && dec.nextHop.isNotEmpty()) {
+                    val changed = router.registerDomainIps(aIps, dec.nextHop)
+                    if (changed && running.get() && router.activeExitNextHop().isEmpty()) {
+                        rebuildTunIfNeeded(force = false)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        val replyPkt = DnsPacketHelper.buildIpv4UdpPacket(
+            srcIp = VIRTUAL_DNS_IP_BYTES,
+            dstIp = srcIpBytes,
+            srcPort = 53,
+            dstPort = srcPort,
+            payload = resp,
+        )
+        writeTunPacket(replyPkt)
+    }
+
     private fun runTxLoop(fd: java.io.FileDescriptor) {
         val input = FileInputStream(fd)
         val buf = ByteArray(32767)
@@ -426,10 +577,33 @@ class LanRelayVpnService : VpnService() {
             }
             if (n <= 0) continue
             if (n < 20 || ((buf[0].toInt() and 0xF0) ushr 4) != 4) continue
-            if (!firewall.checkPacket(buf, n, "out")) continue
 
+            val ihl = (buf[0].toInt() and 0x0F) * 4
+            val proto = buf[9].toInt() and 0xFF
             val srcIp = "${buf[12].toInt() and 0xFF}.${buf[13].toInt() and 0xFF}.${buf[14].toInt() and 0xFF}.${buf[15].toInt() and 0xFF}"
             val dstIp = "${buf[16].toInt() and 0xFF}.${buf[17].toInt() and 0xFF}.${buf[18].toInt() and 0xFF}.${buf[19].toInt() and 0xFF}"
+
+            // Intercept in-tunnel DNS queries sent to 100.64.0.53:53 for domain-based routing
+            if (proto == 17 && dstIp == VIRTUAL_DNS_IP && n >= ihl + 8) {
+                val dstPort = ((buf[ihl + 2].toInt() and 0xFF) shl 8) or (buf[ihl + 3].toInt() and 0xFF)
+                if (dstPort == 53) {
+                    val srcPort = ((buf[ihl].toInt() and 0xFF) shl 8) or (buf[ihl + 1].toInt() and 0xFF)
+                    val udpLen = ((buf[ihl + 4].toInt() and 0xFF) shl 8) or (buf[ihl + 5].toInt() and 0xFF)
+                    val dnsLen = (udpLen - 8).coerceAtMost(n - ihl - 8)
+                    if (dnsLen >= 12) {
+                        val srcIpBytes = buf.copyOfRange(12, 16)
+                        val dnsPayload = buf.copyOfRange(ihl + 8, ihl + 8 + dnsLen)
+                        try {
+                            dnsExecutor.submit { handleVirtualDnsQuery(srcIpBytes, srcPort, dnsPayload) }
+                        } catch (_: Exception) {
+                        }
+                    }
+                    continue
+                }
+            }
+
+            if (!firewall.checkPacket(buf, n, "out")) continue
+
             val nextHop = if (VrfRouter.isInLanRelayCidr(dstIp)) {
                 dstIp
             } else {
@@ -464,7 +638,6 @@ class LanRelayVpnService : VpnService() {
     }
 
     private fun runRxLoop(fd: java.io.FileDescriptor) {
-        val output = FileOutputStream(fd)
         val buf = ByteArray(65535)
         while (running.get() && !tunLoopStop.get()) {
             val sock = udpSocket ?: break
@@ -501,13 +674,31 @@ class LanRelayVpnService : VpnService() {
                         val blob = buf.copyOfRange(13, n)
                         val plain = crypto.decryptFromPeer(peerPub, blob)
                         if (!firewall.checkPacket(plain, plain.size, "in")) continue
-                        output.write(plain)
+                        // Passively inspect DNS responses arriving over Exit Node for per-domain gateway overrides
+                        if (plain.size >= 28 && ((plain[0].toInt() and 0xF0) ushr 4) == 4 && (plain[9].toInt() and 0xFF) == 17) {
+                            val ihl = (plain[0].toInt() and 0x0F) * 4
+                            if (plain.size >= ihl + 20) {
+                                val srcPort = ((plain[ihl].toInt() and 0xFF) shl 8) or (plain[ihl + 1].toInt() and 0xFF)
+                                if (srcPort == 53) {
+                                    val dnsOff = ihl + 8
+                                    val (qname, aIps) = DnsPacketHelper.parseDnsAAnswers(plain, dnsOff, plain.size - dnsOff)
+                                    if (qname.isNotEmpty() && aIps.isNotEmpty()) {
+                                        val dec = router.resolveDomainRoute(qname)
+                                        if (dec.action == "tunnel" && dec.kind == "domain" && dec.nextHop.isNotEmpty()) {
+                                            router.registerDomainIps(aIps, dec.nextHop)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        writeTunPacket(plain)
                         rxBytes.addAndGet(plain.size.toLong())
                     } catch (_: Exception) {
                     }
                 }
             }
         }
+        val _unusedFd = fd
     }
 
     private fun emitSnapshot() {
@@ -521,6 +712,7 @@ class LanRelayVpnService : VpnService() {
             groups = currentGroups,
             peers = currentPeers,
             vrfRoutes = currentRoutes,
+            bypassDomains = currentBypassDomains,
             txBytes = txBytes.get(),
             rxBytes = rxBytes.get(),
             fwStats = firewall.stats(),
@@ -601,6 +793,8 @@ class LanRelayVpnService : VpnService() {
 
         private const val CHANNEL_ID = "lanrelay_vpn"
         private const val NOTIF_ID = 4201
+        private const val VIRTUAL_DNS_IP = "100.64.0.53"
+        private val VIRTUAL_DNS_IP_BYTES = byteArrayOf(100, 64, 0, 53)
         private val UDP_MAGIC = "LDR1".toByteArray(Charsets.US_ASCII)
         private const val UDP_TYPE_REGISTER: Byte = 0x01
         private const val UDP_TYPE_REG_RESP: Byte = 0x02

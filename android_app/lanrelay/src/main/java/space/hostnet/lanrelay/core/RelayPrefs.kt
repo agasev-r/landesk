@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
 import android.provider.Settings
+import org.json.JSONArray
+import org.json.JSONObject
 import java.math.BigInteger
 import java.net.Inet4Address
 import java.net.NetworkInterface
@@ -162,4 +164,49 @@ class RelayPrefs(context: Context) {
     var fwAllowIcmp: Boolean
         get() = sp.getBoolean("fw_allow_icmp", true)
         set(value) = sp.edit().putBoolean("fw_allow_icmp", value).apply()
+
+    var localRoutes: List<VrfRouteRule>
+        get() {
+            val raw = sp.getString("local_routes_json", null) ?: return emptyList()
+            return try {
+                val arr = JSONArray(raw)
+                val out = ArrayList<VrfRouteRule>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val kind = o.optString("kind").trim().lowercase(Locale.US)
+                    val target = o.optString("target").trim()
+                    val pip = o.optString("primary_ip").trim()
+                    if (kind !in setOf("subnet", "domain") || target.isEmpty() || pip.isEmpty()) continue
+                    out.add(
+                        VrfRouteRule(
+                            kind = kind,
+                            target = target,
+                            primaryDeviceId = "",
+                            primaryIp = pip,
+                            backupIp = "",
+                            local = true,
+                        )
+                    )
+                }
+                out
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+        set(value) {
+            val arr = JSONArray()
+            for (rt in value) {
+                val kind = rt.kind.trim().lowercase(Locale.US)
+                val target = rt.target.trim()
+                val pip = rt.primaryIp.trim()
+                if (kind !in setOf("subnet", "domain") || target.isEmpty() || pip.isEmpty()) continue
+                val o = JSONObject().apply {
+                    put("kind", kind)
+                    put("target", target)
+                    put("primary_ip", pip)
+                }
+                arr.put(o)
+            }
+            sp.edit().putString("local_routes_json", arr.toString()).apply()
+        }
 }

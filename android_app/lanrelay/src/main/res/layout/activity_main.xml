@@ -453,11 +453,87 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:nestedScrollingEnabled="false" />
+            </LinearLayout>
+        </ScrollView>
 
+        <!-- TAB 3: ROUTES -->
+        <ScrollView
+            android:id="@+id/tabRoutes"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:fillViewport="true"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="14dp">
+
+                <!-- Add Local Route Card -->
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="14dp"
+                    android:background="@drawable/bg_card"
+                    android:orientation="vertical"
+                    android:padding="14dp">
+
+                    <TextView
+                        android:id="@+id/lblAddRoute"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="ДОДАТИ МАРШРУТ"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+
+                    <Spinner
+                        android:id="@+id/spinnerRouteKind"
+                        android:layout_width="match_parent"
+                        android:layout_height="44dp"
+                        android:layout_marginTop="8dp"
+                        android:background="@color/bg_alt" />
+
+                    <EditText
+                        android:id="@+id/etRouteTarget"
+                        android:layout_width="match_parent"
+                        android:layout_height="44dp"
+                        android:layout_marginTop="8dp"
+                        android:background="@color/bg_alt"
+                        android:fontFamily="monospace"
+                        android:hint="192.168.10.0/24 або *.corp.local"
+                        android:inputType="textNoSuggestions|textUri"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp"
+                        android:singleLine="true"
+                        android:textSize="13sp" />
+
+                    <Spinner
+                        android:id="@+id/spinnerRouteGateway"
+                        android:layout_width="match_parent"
+                        android:layout_height="44dp"
+                        android:layout_marginTop="8dp"
+                        android:background="@color/bg_alt" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnAddRoute"
+                        android:layout_width="match_parent"
+                        android:layout_height="46dp"
+                        android:layout_marginTop="10dp"
+                        android:text="+ Додати маршрут"
+                        android:textAllCaps="false"
+                        android:textColor="@color/white"
+                        android:textSize="14sp"
+                        android:textStyle="bold"
+                        app:backgroundTint="@color/teal_primary"
+                        app:cornerRadius="10dp" />
+                </LinearLayout>
+
+                <!-- Active Routes List Card -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
                     android:background="@drawable/bg_card"
                     android:orientation="vertical"
                     android:padding="14dp">
@@ -466,7 +542,7 @@
                         android:id="@+id/lblVrfRoutes"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="АКТИВНІ VRF-МАРШРУТИ"
+                        android:text="АКТИВНІ МАРШРУТИ"
                         android:textColor="@color/text_secondary"
                         android:textSize="11sp"
                         android:textStyle="bold" />
@@ -475,13 +551,22 @@
                         android:id="@+id/vrfRoutesBox"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="6dp"
+                        android:layout_marginTop="8dp"
                         android:orientation="vertical" />
+
+                    <TextView
+                        android:id="@+id/tvBypassDomains"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:text="🛡 *.hostnet.space"
+                        android:textColor="@color/teal_dark"
+                        android:textSize="11sp" />
                 </LinearLayout>
             </LinearLayout>
         </ScrollView>
 
-        <!-- TAB 3: FIREWALL -->
+        <!-- TAB 4: FIREWALL -->
         <ScrollView
             android:id="@+id/tabFirewall"
             android:layout_width="match_parent"
@@ -748,5 +833,6 @@
         android:background="@color/bg_card"
         app:itemIconTint="@color/teal_dark"
         app:itemTextColor="@color/teal_dark"
+        app:labelVisibilityMode="labeled"
         app:menu="@menu/bottom_nav_menu" />
 </LinearLayout>

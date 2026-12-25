@@ -31,6 +31,7 @@ data class VrfRouteRule(
     val primaryDeviceId: String,
     val primaryIp: String,
     val backupIp: String,
+    val local: Boolean = false,
 )
 
 data class DeviceRelayConfig(
