@@ -13,6 +13,7 @@ import ctypes.wintypes as wintypes
 import ipaddress
 import os
 import secrets
+import select
 import selectors
 import socket
 import struct
@@ -36,13 +37,14 @@ _MAX_CONCURRENT_PINGS = 8
 _UDP_IDLE_SEC = 60.0
 _TCP_IDLE_SEC = 300.0
 _TCP_CLOSING_SEC = 15.0
-_TCP_MSS = 1340
-_TCP_CHUNK = 1300
-_TCP_MAX_UNACKED_SEGS = 32
-_TCP_MAX_UNACKED_BYTES = 40 * 1024
+_TCP_MSS = 1280
+_TCP_CHUNK = 1240
+_TCP_MAX_UNACKED_SEGS = 16
+_TCP_MAX_UNACKED_BYTES = 20 * 1024
 _TCP_MAX_OOO_SEGS = 32
-_TCP_RTO_BASE_SEC = 0.35
-_TCP_MAX_RETRIES = 6
+_TCP_RTO_BASE_SEC = 0.50
+_TCP_MAX_RETRIES = 8
+_MAX_IPV4_MTU = 1360
 
 
 def _checksum16(data: bytes) -> int:
@@ -124,6 +126,74 @@ def build_ipv4_udp_packet(
     udp_hdr = struct.pack("!HHHH", src_port & 0xFFFF, dst_port & 0xFFFF, udp_len, csum)
     ip_hdr = _build_ipv4_header(src_ip, dst_ip, 17, udp_len, ip_id=ip_id)
     return ip_hdr + udp_hdr + payload
+
+
+def build_ipv4_udp_packets(
+    src_ip: str,
+    src_port: int,
+    dst_ip: str,
+    dst_port: int,
+    payload: bytes,
+    ip_id: int = 0,
+    max_mtu: int = _MAX_IPV4_MTU,
+) -> List[bytes]:
+    """Формує 1 пакет IPv4/UDP або набір коректних IPv4-фрагментів, якщо розмір перевищує max_mtu."""
+    if 28 + len(payload) <= max_mtu:
+        return [build_ipv4_udp_packet(src_ip, src_port, dst_ip, dst_port, payload, ip_id=ip_id)]
+
+    udp_len = 8 + len(payload)
+    src_b = socket.inet_aton(src_ip)
+    dst_b = socket.inet_aton(dst_ip)
+    udp_hdr0 = struct.pack("!HHHH", src_port & 0xFFFF, dst_port & 0xFFFF, udp_len, 0)
+    pseudo = src_b + dst_b + struct.pack("!BBH", 0, 17, udp_len)
+    csum = _checksum16(pseudo + udp_hdr0 + payload)
+    if csum == 0:
+        csum = 0xFFFF
+    l4 = struct.pack("!HHHH", src_port & 0xFFFF, dst_port & 0xFFFF, udp_len, csum) + payload
+
+    max_frag_data = max(8, ((max_mtu - 20) // 8) * 8)
+    frags: List[bytes] = []
+    off = 0
+    total = len(l4)
+    while off < total:
+        end = min(total, off + max_frag_data)
+        chunk = l4[off:end]
+        more = 0x2000 if end < total else 0x0000
+        flags_frag = more | (off // 8)
+        hdr = struct.pack(
+            "!BBHHHBBH4s4s",
+            0x45,
+            0,
+            20 + len(chunk),
+            ip_id & 0xFFFF,
+            flags_frag,
+            64,
+            17,
+            0,
+            src_b,
+            dst_b,
+        )
+        ip_csum = _checksum16(hdr)
+        ip_hdr = hdr[:10] + struct.pack("!H", ip_csum) + hdr[12:]
+        frags.append(ip_hdr + chunk)
+        off = end
+    return frags
+
+
+def build_ipv4_icmp_port_unreachable(
+    src_ip: str,
+    dst_ip: str,
+    orig_pkt: bytes,
+    ip_id: int = 0,
+) -> bytes:
+    """Формує RFC 792 ICMP Destination Unreachable (Type=3, Code=3 — Port Unreachable) для миттєвого fallback QUIC→TCP."""
+    ihl = (orig_pkt[0] & 0x0F) * 4 if orig_pkt else 20
+    quoted = orig_pkt[: ihl + 8]
+    icmp0 = struct.pack("!BBHI", 3, 3, 0, 0) + quoted
+    csum = _checksum16(icmp0)
+    icmp = icmp0[:2] + struct.pack("!H", csum) + icmp0[4:]
+    ip_hdr = _build_ipv4_header(src_ip, dst_ip, 1, len(icmp), ip_id=ip_id)
+    return ip_hdr + icmp
 
 
 def build_ipv4_tcp_packet(
@@ -235,6 +305,12 @@ class _TcpFlow:
         self.sock: Optional[socket.socket] = None
         self.unacked: List[_UnackedSeg] = []
         self.ooo_buf: Dict[int, bytes] = {}
+        self.cwnd: float = 4.0
+        self.last_ack: Optional[int] = None
+        self.dup_ack_cnt: int = 0
+        self._tx_buf = bytearray()
+        self._tx_fin: bool = False
+        self._tx_fin_sent: bool = False
         self.last_active = time.monotonic()
 
     def _send_tcp(self, seq: int, ack: int, flags: int, payload: bytes = b"", mss: Optional[int] = None) -> bytes:
@@ -270,7 +346,7 @@ class _TcpFlow:
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError:
                 pass
-            sock.settimeout(1.0)
+            sock.setblocking(False)
         except Exception:
             if sock is not None:
                 try:
@@ -307,68 +383,113 @@ class _TcpFlow:
                 )
             )
 
-        # Wait briefly for handshake completion, then pump remote TCP -> peer
+        # Non-blocking select loop: drains queued outbound _tx_buf and reads remote TCP with AIMD cwnd pacing
         while True:
             with self.lock:
                 if self.state == "closed" or self.sock is None:
                     break
                 cur_sock = self.sock
-            try:
-                data = cur_sock.recv(_TCP_CHUNK)
-            except socket.timeout:
-                continue
-            except OSError:
-                data = b""
+                try:
+                    if cur_sock.fileno() < 0:
+                        break
+                except OSError:
+                    break
+                need_write = len(self._tx_buf) > 0
+                pending_fin = self._tx_fin and not self._tx_fin_sent and not need_write
+                can_read = (
+                    not self.our_fin_sent
+                    and len(self.unacked) < max(1, int(self.cwnd))
+                    and sum(s.payload_len for s in self.unacked) < _TCP_MAX_UNACKED_BYTES
+                )
 
-            if not data:
+            if pending_fin:
+                try:
+                    cur_sock.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
                 with self.lock:
-                    if self.state != "closed" and not self.our_fin_sent:
-                        self.our_fin_sent = True
-                        fin_seq = self.our_seq
-                        self.our_seq = (self.our_seq + 1) & 0xFFFFFFFF
-                        fin_pkt = self._send_tcp(fin_seq, self.peer_rcv_nxt, TCP_FIN | TCP_ACK)
-                        self.unacked.append(
-                            _UnackedSeg(
-                                seq_start=fin_seq,
-                                seq_end=self.our_seq,
-                                pkt_bytes=fin_pkt,
-                                payload_len=0,
-                                sent_at=time.monotonic(),
-                            )
-                        )
+                    self._tx_fin_sent = True
+                    if self.state == "established":
                         self.state = "closing"
-                        self.last_active = time.monotonic()
+
+            rlist = [cur_sock] if can_read else []
+            wlist = [cur_sock] if need_write else []
+            if not rlist and not wlist:
+                with self.lock:
+                    self.ack_cond.wait(timeout=0.05)
+                continue
+
+            try:
+                readable, writable, _ = select.select(rlist, wlist, [], 0.05)
+            except (OSError, ValueError):
                 break
 
-            # Respect in-flight unacked cap (simple flow control)
-            with self.lock:
-                deadline = time.monotonic() + 10.0
-                while (
-                    self.state != "closed"
-                    and (
-                        len(self.unacked) >= _TCP_MAX_UNACKED_SEGS
-                        or sum(s.payload_len for s in self.unacked) >= _TCP_MAX_UNACKED_BYTES
-                    )
-                ):
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
+            if writable:
+                with self.lock:
+                    chunk = bytes(self._tx_buf[:16384])
+                if chunk:
+                    try:
+                        sent = cur_sock.send(chunk)
+                        if sent > 0:
+                            with self.lock:
+                                del self._tx_buf[:sent]
+                                self.last_active = time.monotonic()
+                    except BlockingIOError:
+                        pass
+                    except OSError:
+                        self.close(send_rst=True)
+                        self.nat._remove_tcp_flow(self.key)
+                        return
+
+            if readable:
+                try:
+                    data = cur_sock.recv(_TCP_CHUNK)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    data = b""
+
+                if not data:
+                    with self.lock:
+                        if self.state != "closed" and not self.our_fin_sent:
+                            self.our_fin_sent = True
+                            fin_seq = self.our_seq
+                            self.our_seq = (self.our_seq + 1) & 0xFFFFFFFF
+                            fin_pkt = self._send_tcp(fin_seq, self.peer_rcv_nxt, TCP_FIN | TCP_ACK)
+                            self.unacked.append(
+                                _UnackedSeg(
+                                    seq_start=fin_seq,
+                                    seq_end=self.our_seq,
+                                    pkt_bytes=fin_pkt,
+                                    payload_len=0,
+                                    sent_at=time.monotonic(),
+                                )
+                            )
+                            self.state = "closing"
+                            self.last_active = time.monotonic()
+                    # Keep draining _tx_buf if peer still has data queued to write
+                    with self.lock:
+                        still_writing = len(self._tx_buf) > 0 and self.state != "closed"
+                    if not still_writing:
                         break
-                    self.ack_cond.wait(timeout=min(0.25, rem))
-                if self.state == "closed":
-                    break
-                seg_seq = self.our_seq
-                self.our_seq = (self.our_seq + len(data)) & 0xFFFFFFFF
-                pkt_bytes = self._send_tcp(seg_seq, self.peer_rcv_nxt, TCP_PSH | TCP_ACK, payload=data)
-                self.unacked.append(
-                    _UnackedSeg(
-                        seq_start=seg_seq,
-                        seq_end=self.our_seq,
-                        pkt_bytes=pkt_bytes,
-                        payload_len=len(data),
-                        sent_at=time.monotonic(),
+                    continue
+
+                with self.lock:
+                    if self.state == "closed":
+                        break
+                    seg_seq = self.our_seq
+                    self.our_seq = (self.our_seq + len(data)) & 0xFFFFFFFF
+                    pkt_bytes = self._send_tcp(seg_seq, self.peer_rcv_nxt, TCP_PSH | TCP_ACK, payload=data)
+                    self.unacked.append(
+                        _UnackedSeg(
+                            seq_start=seg_seq,
+                            seq_end=self.our_seq,
+                            pkt_bytes=pkt_bytes,
+                            payload_len=len(data),
+                            sent_at=time.monotonic(),
+                        )
                     )
-                )
-                self.last_active = time.monotonic()
+                    self.last_active = time.monotonic()
 
     def handle_packet(self, seq: int, ack: int, flags: int, window: int, payload: bytes) -> None:
         if flags & TCP_RST:
@@ -390,7 +511,25 @@ class _TcpFlow:
                 self.peer_window = max(_TCP_CHUNK, window)
 
             if flags & TCP_ACK:
+                before = len(self.unacked)
                 self.unacked = [s for s in self.unacked if _seq_gt(s.seq_end, ack)]
+                acked_any = len(self.unacked) < before
+                if acked_any:
+                    self.cwnd = min(float(_TCP_MAX_UNACKED_SEGS), self.cwnd + 0.5)
+                    self.last_ack = ack
+                    self.dup_ack_cnt = 0
+                elif not payload and self.unacked and self.last_ack == ack:
+                    self.dup_ack_cnt += 1
+                    if self.dup_ack_cnt == 3:
+                        # RFC 5681 Fast Retransmit: resend ONLY the oldest unacked segment
+                        seg0 = self.unacked[0]
+                        seg0.sent_at = time.monotonic()
+                        seg0.retries += 1
+                        self.cwnd = max(2.0, self.cwnd / 2.0)
+                        self.nat._emit_to_peer(self.peer_vip, seg0.pkt_bytes)
+                elif self.last_ack is None or _seq_gt(ack, self.last_ack):
+                    self.last_ack = ack
+                    self.dup_ack_cnt = 0
                 self.ack_cond.notify_all()
                 if self.our_fin_sent and self.peer_fin_seen and not self.unacked:
                     self.close(send_rst=False)
@@ -432,19 +571,13 @@ class _TcpFlow:
                     fin_to_apply = True
                     need_ack = True
 
-            if to_write and self.sock is not None:
-                try:
-                    self.sock.sendall(bytes(to_write))
-                except OSError:
-                    self.close(send_rst=True)
-                    self.nat._remove_tcp_flow(self.key)
-                    return
+            if to_write:
+                self._tx_buf.extend(to_write)
+                self.ack_cond.notify_all()
 
-            if fin_to_apply and self.sock is not None:
-                try:
-                    self.sock.shutdown(socket.SHUT_WR)
-                except OSError:
-                    pass
+            if fin_to_apply:
+                self._tx_fin = True
+                self.ack_cond.notify_all()
                 if self.state == "established":
                     self.state = "closing"
 
@@ -464,15 +597,19 @@ class _TcpFlow:
             if now - self.last_active > idle_limit:
                 self.close(send_rst=False)
                 return False
-            for seg in list(self.unacked):
-                rto = _TCP_RTO_BASE_SEC * (1.5 ** seg.retries)
-                if now - seg.sent_at >= rto:
-                    if seg.retries >= _TCP_MAX_RETRIES:
-                        self.close(send_rst=True)
-                        return False
-                    seg.retries += 1
-                    seg.sent_at = now
-                    self.nat._emit_to_peer(self.peer_vip, seg.pkt_bytes)
+            if not self.unacked:
+                return True
+            # Retransmit ONLY the oldest unacked segment (prevents Go-Back-N retransmit storms)
+            seg = self.unacked[0]
+            rto = _TCP_RTO_BASE_SEC * (1.5 ** seg.retries)
+            if now - seg.sent_at >= rto:
+                if seg.retries >= _TCP_MAX_RETRIES:
+                    self.close(send_rst=True)
+                    return False
+                seg.retries += 1
+                seg.sent_at = now
+                self.cwnd = 2.0
+                self.nat._emit_to_peer(self.peer_vip, seg.pkt_bytes)
             return True
 
     def close(self, send_rst: bool = False) -> None:
@@ -599,16 +736,22 @@ class UserspaceGatewayNat:
             self._packets_in += 1
 
         if proto == 17:
-            self._handle_udp(peer_vip, dst_ip, pkt[ihl:])
+            self._handle_udp(peer_vip, dst_ip, pkt[ihl:], orig_pkt=pkt)
         elif proto == 6:
             self._handle_tcp(peer_vip, dst_ip, pkt[ihl:])
         elif proto == 1:
             self._handle_icmp(peer_vip, dst_ip, pkt[ihl:])
 
-    def _handle_udp(self, peer_vip: str, dst_ip: str, seg: bytes) -> None:
+    def _handle_udp(self, peer_vip: str, dst_ip: str, seg: bytes, orig_pkt: bytes = b"") -> None:
         if len(seg) < 8:
             return
         src_port, dst_port, udp_len = struct.unpack("!HHH", seg[:6])
+        # Reject QUIC (UDP 443) immediately so mobile browsers fall back to reliable TCP 443 in <5ms
+        if dst_port == 443:
+            if orig_pkt:
+                unreach = build_ipv4_icmp_port_unreachable(dst_ip, peer_vip, orig_pkt, ip_id=self._next_ip_id())
+                self._emit_to_peer(peer_vip, unreach)
+            return
         if udp_len < 8 or udp_len > len(seg):
             payload = seg[8:]
         else:
@@ -677,7 +820,7 @@ class UserspaceGatewayNat:
                     continue
                 with self._lock:
                     flow.last_active = time.monotonic()
-                pkt = build_ipv4_udp_packet(
+                pkts = build_ipv4_udp_packets(
                     flow.dst_ip,
                     flow.dst_port,
                     flow.peer_vip,
@@ -685,7 +828,8 @@ class UserspaceGatewayNat:
                     data,
                     ip_id=self._next_ip_id(),
                 )
-                self._emit_to_peer(flow.peer_vip, pkt)
+                for pkt in pkts:
+                    self._emit_to_peer(flow.peer_vip, pkt)
 
     def _handle_tcp(self, peer_vip: str, dst_ip: str, seg: bytes) -> None:
         if len(seg) < 20:

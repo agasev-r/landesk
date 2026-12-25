@@ -511,6 +511,11 @@ class LanRelayAgent:
             if self._udp_sock is None:
                 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 bind_socket_to_interface(s, self._phys_if)
+                try:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2 * 1024 * 1024)
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * 1024 * 1024)
+                except OSError:
+                    pass
                 s.settimeout(1.0)
                 s.bind(("0.0.0.0", 0))
                 self._udp_sock = s

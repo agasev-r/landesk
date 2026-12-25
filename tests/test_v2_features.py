@@ -3187,6 +3187,75 @@ def test_lanrelay_windows_exit_route_reconciliation(tmp_path, monkeypatch):
     assert applied == []
 
 
+def test_nat_quic_reject_udp_fragmentation_and_fast_retransmit():
+    import struct
+    import time
+    from landesk.lanrelay_nat import (
+        TCP_ACK,
+        UserspaceGatewayNat,
+        _TcpFlow,
+        _UnackedSeg,
+        build_ipv4_udp_packet,
+        build_ipv4_udp_packets,
+    )
+
+    emitted = []
+    nat = UserspaceGatewayNat(send_to_peer=lambda vip, pkt: emitted.append((vip, pkt)))
+
+    # 1. UDP 443 (QUIC) must immediately return ICMP Type 3 Code 3 (Port Unreachable)
+    quic_pkt = build_ipv4_udp_packet("100.71.74.204", 55000, "142.250.109.101", 443, b"\xc0" * 1200)
+    nat.handle_packet("100.71.74.204", quic_pkt)
+    assert len(emitted) == 1
+    reply = emitted[0][1]
+    assert reply[9] == 1  # ICMP
+    ihl = (reply[0] & 0x0F) * 4
+    icmp_type, icmp_code = struct.unpack("!BB", reply[ihl : ihl + 2])
+    assert (icmp_type, icmp_code) == (3, 3)
+
+    # 2. Oversized UDP payload (> 1360 B) splits into valid 8-byte-aligned IPv4 fragments
+    big_payload = bytes(range(256)) * 8  # 2048 bytes
+    frags = build_ipv4_udp_packets("1.1.1.1", 53, "100.71.74.204", 51234, big_payload, ip_id=42, max_mtu=1360)
+    assert len(frags) == 2
+    for idx, f in enumerate(frags):
+        assert len(f) <= 1360
+        flags_frag = struct.unpack("!H", f[6:8])[0]
+        mf = bool(flags_frag & 0x2000)
+        offset_bytes = (flags_frag & 0x1FFF) * 8
+        if idx == 0:
+            assert mf is True
+            assert offset_bytes == 0
+        else:
+            assert mf is False
+            assert offset_bytes > 0
+            assert offset_bytes % 8 == 0
+
+    # 3. TCP Fast Retransmit (3 dup ACKs) and RTO retransmit ONLY unacked[0]
+    emitted.clear()
+    tf = _TcpFlow(nat, ("100.71.74.204", 50000, "1.1.1.1", 80), "100.71.74.204", 50000, "1.1.1.1", 80, peer_isn=100, peer_window=65535)
+    tf.state = "established"
+    seg0 = _UnackedSeg(seq_start=1000, seq_end=2000, pkt_bytes=b"SEG0", payload_len=1000, sent_at=time.monotonic() - 10.0)
+    seg1 = _UnackedSeg(seq_start=2000, seq_end=3000, pkt_bytes=b"SEG1", payload_len=1000, sent_at=time.monotonic() - 10.0)
+    tf.unacked = [seg0, seg1]
+    tf.last_ack = 1000
+    tf.dup_ack_cnt = 0
+    tf.cwnd = 8.0
+
+    # 3 duplicate ACKs -> resend ONLY SEG0 and halve cwnd
+    tf.handle_packet(seq=101, ack=1000, flags=TCP_ACK, window=65535, payload=b"")
+    tf.handle_packet(seq=101, ack=1000, flags=TCP_ACK, window=65535, payload=b"")
+    tf.handle_packet(seq=101, ack=1000, flags=TCP_ACK, window=65535, payload=b"")
+    assert [p for _, p in emitted] == [b"SEG0"]
+    assert tf.cwnd == 4.0
+
+    # RTO check_retransmit -> resend ONLY SEG0, reset cwnd to 2.0
+    emitted.clear()
+    seg0.sent_at = time.monotonic() - 10.0
+    seg1.sent_at = time.monotonic() - 10.0
+    assert tf.check_retransmit(time.monotonic()) is True
+    assert [p for _, p in emitted] == [b"SEG0"]
+    assert tf.cwnd == 2.0
+
+
 
 
 

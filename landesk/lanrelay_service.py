@@ -16,7 +16,7 @@ from typing import Dict, Optional
 from . import DEFAULT_RELAY_URL
 from .autostart import is_autostart_enabled, set_autostart
 from .config import AppConfig, SecretBox, get_data_dir, write_registry_device_id
-from .installer import _grant_service_status_read_acl, create_shortcut, safe_replace_exe
+from .installer import _grant_service_status_read_acl, _terminate_processes_using_exe, create_shortcut, safe_replace_exe
 from .lanrelay import LanRelayAgent
 from .lanrelay_fw import LanRelayFirewall
 from .wts_sessions import is_service_installed, is_service_running, is_user_admin
@@ -343,6 +343,37 @@ def elevate_install_vpn_service(
     return int(rc) > 32
 
 
+def _get_service_binary_path(service_name: str) -> Optional[Path]:
+    """Читает путь к исполняемому файлу службы Windows из sc.exe qc."""
+    if sys.platform != "win32":
+        return None
+    try:
+        proc = subprocess.run(
+            ["sc.exe", "qc", service_name],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        for line in (proc.stdout or "").splitlines():
+            if "BINARY_PATH_NAME" not in line:
+                continue
+            _, _, val = line.partition(":")
+            raw = val.strip()
+            if not raw:
+                continue
+            if raw.startswith('"'):
+                end_q = raw.find('"', 1)
+                exe_str = raw[1:end_q] if end_q > 1 else raw.strip('"')
+            else:
+                exe_str = raw.split()[0]
+            if exe_str:
+                return Path(exe_str)
+    except Exception:
+        pass
+    return None
+
+
 def install_lanrelay_service(
     exe_path: Path,
     *,
@@ -360,8 +391,17 @@ def install_lanrelay_service(
     ensure_vpn_network_protocols()
     bin_path = f'"{exe_path}" {service_arg}'
     if is_lanrelay_service_installed():
+        old_bin = _get_service_binary_path(LANRELAY_SERVICE_NAME)
         subprocess.run(["sc", "stop", LANRELAY_SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_CREATE_NO_WINDOW)
-        time.sleep(1.0)
+        for _ in range(5):
+            if not is_lanrelay_service_running():
+                break
+            time.sleep(0.5)
+        # Принудительно завершаем старый/зависший в START_PENDING процесс службы (включая старый путь!)
+        if old_bin is not None:
+            _terminate_processes_using_exe(old_bin)
+        _terminate_processes_using_exe(exe_path)
+        time.sleep(0.5)
         subprocess.run(["sc", "config", LANRELAY_SERVICE_NAME, "binPath=", bin_path, "start=", "auto"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_CREATE_NO_WINDOW)
     else:
         subprocess.run(
