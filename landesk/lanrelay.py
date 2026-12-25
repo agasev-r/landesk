@@ -38,6 +38,7 @@ from .wintun_drv import (
     get_physical_interface_index,
     remove_route,
     set_adapter_dns,
+    set_adapter_metric,
 )
 
 
@@ -559,6 +560,16 @@ class LanRelayAgent:
             except Exception:
                 pass
         self._exit_routes_applied.clear()
+        if self._tun_if:
+            try:
+                set_adapter_metric(self._tun_if, None)
+            except Exception:
+                pass
+        if self._dns_proxy is None and self._adapter is not None:
+            try:
+                set_adapter_dns(self._adapter.name, None)
+            except Exception:
+                pass
 
     def _reconcile_subnet_routes(self) -> None:
         with self._lock:
@@ -618,8 +629,10 @@ class LanRelayAgent:
                     for split_cidr in ("0.0.0.0/1", "128.0.0.0/1"):
                         if apply_route(split_cidr, "0.0.0.0", metric=15, if_index=self._tun_if):
                             self._exit_routes_applied.append((split_cidr, "0.0.0.0", self._tun_if))
+                    # Низкая метрика интерфейса Wintun даёт приоритет VPN DNS перед DNS провайдера
+                    set_adapter_metric(self._tun_if, 5)
                     if self._dns_proxy is None and self._adapter is not None:
-                        set_adapter_dns(self._adapter.name, "1.1.1.1")
+                        set_adapter_dns(self._adapter.name, "1.1.1.1", secondary_dns="8.8.8.8")
         elif self._exit_routes_applied:
             self._clear_exit_routes()
 

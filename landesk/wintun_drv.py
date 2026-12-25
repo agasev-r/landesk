@@ -135,13 +135,35 @@ def _run_net_cmd(args: List[str], timeout: float = 8.0) -> Tuple[int, str]:
         return -1, str(exc)
 
 
-def set_adapter_dns(adapter_name: str, dns_ip: str) -> bool:
-    """Назначает статический DNS на адаптер Wintun (только после успешного bind прокси)."""
-    if sys.platform != "win32" or not dns_ip:
+def set_adapter_metric(if_index: Optional[int], metric: Optional[int]) -> bool:
+    """Устанавливает метрику интерфейса Wintun (низкая метрика даёт приоритет DNS и маршрутам VPN)."""
+    if sys.platform != "win32" or not if_index or int(if_index) <= 0:
         return False
+    val = str(int(metric)) if metric is not None else "automatic"
+    rc, _ = _run_net_cmd(["netsh", "interface", "ipv4", "set", "interface", str(int(if_index)), f"metric={val}"])
+    return rc == 0
+
+
+def set_adapter_dns(
+    adapter_name: str,
+    dns_ip: Optional[str],
+    secondary_dns: Optional[str] = None,
+) -> bool:
+    """Назначает (или сбрасывает) статический DNS на адаптере Wintun и сбрасывает кэш DNS."""
+    if sys.platform != "win32" or not adapter_name:
+        return False
+    if not dns_ip:
+        rc, _ = _run_net_cmd(["netsh", "interface", "ip", "set", "dns", f"name={adapter_name}", "source=dhcp"])
+        _run_net_cmd(["ipconfig", "/flushdns"])
+        return rc == 0
     rc, _ = _run_net_cmd(
         ["netsh", "interface", "ip", "set", "dns", f"name={adapter_name}", "source=static", f"addr={dns_ip}", "register=none", "validate=no"]
     )
+    if secondary_dns:
+        _run_net_cmd(
+            ["netsh", "interface", "ip", "add", "dns", f"name={adapter_name}", f"addr={secondary_dns}", "index=2", "validate=no"]
+        )
+    _run_net_cmd(["ipconfig", "/flushdns"])
     return rc == 0
 
 
@@ -266,6 +288,20 @@ def apply_route(prefix_cidr: str, next_hop_ip: str, metric: int = 20, if_index: 
         net = ipaddress.IPv4Network(prefix_cidr, strict=False)
     except ValueError:
         return False
+    # Для on-link L3 TUN (nexthop=0.0.0.0) netsh надёжнее route.exe на адаптерах Wintun
+    if if_index and int(if_index) > 0 and next_hop_ip == "0.0.0.0":
+        norm_cidr = str(net)
+        m_val = str(max(1, int(metric)))
+        rc_n, _ = _run_net_cmd(
+            ["netsh", "interface", "ipv4", "add", "route", norm_cidr, f"interface={int(if_index)}", "nexthop=0.0.0.0", f"metric={m_val}", "store=active"]
+        )
+        if rc_n == 0:
+            return True
+        rc_s, _ = _run_net_cmd(
+            ["netsh", "interface", "ipv4", "set", "route", norm_cidr, f"interface={int(if_index)}", "nexthop=0.0.0.0", f"metric={m_val}", "store=active"]
+        )
+        if rc_s == 0:
+            return True
     args = [
         str(net.network_address),
         "mask",
@@ -291,13 +327,19 @@ def remove_route(prefix_cidr: str, next_hop_ip: Optional[str] = None, if_index: 
         net = ipaddress.IPv4Network(prefix_cidr, strict=False)
     except ValueError:
         return False
+    ok_netsh = False
+    if if_index and int(if_index) > 0 and next_hop_ip == "0.0.0.0":
+        rc_n, _ = _run_net_cmd(
+            ["netsh", "interface", "ipv4", "delete", "route", str(net), f"interface={int(if_index)}", "store=active"]
+        )
+        ok_netsh = rc_n == 0
     cmd = ["route", "delete", str(net.network_address), "mask", str(net.netmask)]
     if next_hop_ip:
         cmd.append(next_hop_ip)
     if if_index and int(if_index) > 0:
         cmd.extend(["IF", str(int(if_index))])
     rc, _ = _run_net_cmd(cmd)
-    return rc == 0
+    return ok_netsh or (rc == 0)
 
 
 class WintunAdapter:

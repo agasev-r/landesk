@@ -239,11 +239,11 @@ class LanRelayWindow(ctk.CTk):
             if svc.get("virtual_ip"):
                 self._lanrelay_ip = str(svc["virtual_ip"])
                 self.ip_lbl.configure(text=self._lanrelay_ip)
-            self.state_lbl.configure(text=t("lr_service_active"), text_color=theme.SUCCESS)
-            self.tunnel_btn.configure(state="disabled")
             self.agent.start()
             return
         self.agent.start()
+        if self.config.lanrelay_auto_connect and sys.platform == "win32" and is_user_admin():
+            threading.Thread(target=self.agent.start_tunnel, daemon=True).start()
 
     def _build_ui(self) -> None:
         # Верхня панель
@@ -296,12 +296,17 @@ class LanRelayWindow(ctk.CTk):
         self.tunnel_btn.pack(side="right")
 
         opt_row = ctk.CTkFrame(top_card, fg_color="transparent")
-        opt_row.pack(fill="x", padx=10, pady=(0, 8))
+        opt_row.pack(fill="x", padx=10, pady=(0, 3))
         self.gw_var = ctk.BooleanVar(value=bool(self.config.lanrelay_is_gateway))
         ctk.CTkCheckBox(opt_row, text=t("lr_gateway_chk"), variable=self.gw_var, checkbox_width=14, checkbox_height=14, font=theme.font_body(10), command=self._on_gw_toggle).pack(side="left")
         self.autostart_btn = ctk.CTkButton(opt_row, text="", width=116, height=22, corner_radius=6, font=theme.font_body(9, bold=True), command=self._toggle_autostart)
         self.autostart_btn.pack(side="right")
         self._refresh_autostart_btn()
+
+        opt_row2 = ctk.CTkFrame(top_card, fg_color="transparent")
+        opt_row2.pack(fill="x", padx=10, pady=(0, 8))
+        self.auto_conn_var = ctk.BooleanVar(value=bool(self.config.lanrelay_auto_connect))
+        ctk.CTkCheckBox(opt_row2, text=t("lr_auto_connect_chk"), variable=self.auto_conn_var, checkbox_width=14, checkbox_height=14, font=theme.font_body(10), text_color=theme.TEXT_SECONDARY, command=self._on_auto_connect_toggle).pack(side="left")
 
         # Вкладки: Мережі / Фаєрвол
         self.tab_seg = ctk.CTkSegmentedButton(
@@ -374,6 +379,12 @@ class LanRelayWindow(ctk.CTk):
         write_lanrelay_runtime_prefs(is_gateway=val)
         self.agent.set_gateway(val)
 
+    def _on_auto_connect_toggle(self) -> None:
+        val = bool(self.auto_conn_var.get())
+        self.config.lanrelay_auto_connect = val
+        self.config.save(self._config_path)
+        write_lanrelay_runtime_prefs(auto_connect=val)
+
     def _refresh_autostart_btn(self) -> None:
         on = is_autostart_enabled()
         self.autostart_btn.configure(
@@ -428,12 +439,16 @@ class LanRelayWindow(ctk.CTk):
     def _toggle_tunnel(self) -> None:
         if is_lanrelay_service_active():
             svc = read_lanrelay_service_status() or {}
-            if svc.get("virtual_ip"):
-                self._lanrelay_ip = str(svc["virtual_ip"])
-                self.ip_lbl.configure(text=self._lanrelay_ip)
-            self.state_lbl.configure(text=t("lr_service_active"), text_color=theme.SUCCESS)
-            self.tunnel_btn.configure(state="disabled")
-            messagebox.showinfo(t("ok"), t("lr_uac_service_ready"), parent=self)
+            cur_state = str(svc.get("tunnel_state") or self.agent.snapshot().tunnel_state or "")
+            want_on = cur_state not in ("active", "starting")
+            write_lanrelay_runtime_prefs(tunnel_enabled=want_on)
+            self.config.lanrelay_enabled = want_on
+            self.config.save(self._config_path)
+            self.state_lbl.configure(
+                text=t("lr_vpn_connecting") if want_on else t("lr_vpn_disconnecting"),
+                text_color=theme.WARNING,
+            )
+            self.after(1200, lambda: threading.Thread(target=self.agent.refresh_now, daemon=True).start())
             return
 
         if self.agent.snapshot().tunnel_state == "active":
@@ -483,12 +498,28 @@ class LanRelayWindow(ctk.CTk):
         if snap.virtual_ip:
             self._lanrelay_ip = snap.virtual_ip
         self.ip_lbl.configure(text=self._lanrelay_ip or t("lr_ip_pending"))
-        if snap.tunnel_state == "active":
+        if is_lanrelay_service_active():
+            svc = read_lanrelay_service_status() or {}
+            cur_state = str(svc.get("tunnel_state") or snap.tunnel_state or "")
+            nat_txt = str(svc.get("nat_status") or snap.nat_status or "")
+            if cur_state == "active":
+                label = t("lr_service_active")
+                if nat_txt:
+                    label = f"{label} • {nat_txt}"
+                self.state_lbl.configure(text=label, text_color=theme.SUCCESS)
+                self.tunnel_btn.configure(text=t("lr_tunnel_stop"), state="normal", fg_color=theme.DANGER, hover_color=theme.DANGER_HOVER, text_color="white")
+            elif cur_state == "starting":
+                self.state_lbl.configure(text=t("lr_vpn_connecting"), text_color=theme.WARNING)
+                self.tunnel_btn.configure(text=t("lr_tunnel_stop"), state="normal", fg_color=theme.DANGER, hover_color=theme.DANGER_HOVER, text_color="white")
+            else:
+                self.state_lbl.configure(text=t("lr_tunnel_off"), text_color=theme.TEXT_SECONDARY)
+                self.tunnel_btn.configure(text=t("lr_tunnel_start"), state="normal", fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER, text_color="white")
+        elif snap.tunnel_state == "active":
             self.state_lbl.configure(text=t("lr_tunnel_on"), text_color=theme.SUCCESS)
-            self.tunnel_btn.configure(text=t("lr_tunnel_stop"), fg_color=theme.DANGER, hover_color=theme.DANGER_HOVER)
+            self.tunnel_btn.configure(text=t("lr_tunnel_stop"), state="normal", fg_color=theme.DANGER, hover_color=theme.DANGER_HOVER, text_color="white")
         else:
             self.state_lbl.configure(text=t("lr_tunnel_off"), text_color=theme.TEXT_SECONDARY)
-            self.tunnel_btn.configure(text=t("lr_tunnel_start"), fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER)
+            self.tunnel_btn.configure(text=t("lr_tunnel_start"), state="normal", fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER, text_color="white")
 
         self.bypass_lbl.configure(text=f"🛡 {t('lr_bypass_badge', domains=', '.join(snap.bypass_domains or ['*.hostnet.space']))}")
         for child in self.groups_box.winfo_children():

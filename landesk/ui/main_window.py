@@ -189,6 +189,29 @@ class SettingsDialog(ctk.CTkToplevel):
         self.autostart_mode_menu.pack(side="right")
         self._on_autostart_toggle()
 
+        # LanRelay VPN
+        ctk.CTkFrame(form, fg_color=theme.BORDER_SUBTLE, height=1).pack(fill="x", padx=6, pady=12)
+        ctk.CTkLabel(form, text=t("lr_vpn_section"), font=theme.font_body(11, bold=True), text_color=theme.RELAY_TEXT).pack(anchor="w", padx=6, pady=(0, 6))
+
+        vpn_row = ctk.CTkFrame(form, fg_color="transparent")
+        vpn_row.pack(fill="x", padx=6, pady=(2, 6))
+        self.vpn_state_lbl = ctk.CTkLabel(vpn_row, text="", font=theme.font_body(12, bold=True), text_color=theme.TEXT_SECONDARY)
+        self.vpn_state_lbl.pack(side="left")
+        self.vpn_toggle_btn = ctk.CTkButton(
+            vpn_row,
+            text="",
+            width=150,
+            height=30,
+            corner_radius=7,
+            font=theme.font_body(11, bold=True),
+            command=self._toggle_vpn_from_settings,
+        )
+        self.vpn_toggle_btn.pack(side="right")
+        self._refresh_vpn_row()
+
+        self.vpn_auto_var = ctk.BooleanVar(value=bool(cfg.lanrelay_auto_connect))
+        ctk.CTkCheckBox(form, text=t("lr_auto_connect_chk"), variable=self.vpn_auto_var, font=theme.font_body(12), text_color=theme.TEXT_PRIMARY).pack(anchor="w", padx=6, pady=(2, 4))
+
         # Поведение
         ctk.CTkFrame(form, fg_color=theme.BORDER_SUBTLE, height=1).pack(fill="x", padx=6, pady=12)
         self.allow_input_var = ctk.BooleanVar(value=cfg.allow_input)
@@ -234,6 +257,42 @@ class SettingsDialog(ctk.CTkToplevel):
     def _on_autostart_toggle(self) -> None:
         self.autostart_mode_menu.configure(state="normal" if self.autostart_var.get() else "disabled")
 
+    def _refresh_vpn_row(self) -> None:
+        from ..lanrelay_service import is_lanrelay_service_active, read_lanrelay_service_status
+
+        if is_lanrelay_service_active():
+            st = str((read_lanrelay_service_status() or {}).get("tunnel_state") or "")
+        else:
+            st = str(self._app.lanrelay_agent.snapshot().tunnel_state or "")
+        if st == "active":
+            self.vpn_state_lbl.configure(text=t("lr_tunnel_on"), text_color=theme.SUCCESS)
+            self.vpn_toggle_btn.configure(text=t("lr_tunnel_stop"), fg_color=theme.DANGER, hover_color=theme.DANGER_HOVER, text_color="white")
+        elif st == "starting":
+            self.vpn_state_lbl.configure(text=t("lr_vpn_connecting"), text_color=theme.WARNING)
+            self.vpn_toggle_btn.configure(text=t("lr_tunnel_stop"), fg_color=theme.DANGER, hover_color=theme.DANGER_HOVER, text_color="white")
+        else:
+            self.vpn_state_lbl.configure(text=t("lr_tunnel_off"), text_color=theme.TEXT_SECONDARY)
+            self.vpn_toggle_btn.configure(text=t("lr_tunnel_start"), fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER, text_color="white")
+
+    def _toggle_vpn_from_settings(self) -> None:
+        from ..lanrelay_service import is_lanrelay_service_active, read_lanrelay_service_status, write_lanrelay_runtime_prefs
+
+        if is_lanrelay_service_active():
+            st = str((read_lanrelay_service_status() or {}).get("tunnel_state") or "")
+            want_on = st not in ("active", "starting")
+            write_lanrelay_runtime_prefs(tunnel_enabled=want_on)
+            self._app.config.lanrelay_enabled = want_on
+            self._app.config.save(self._app._data_dir / "config.json")
+            self.vpn_state_lbl.configure(
+                text=t("lr_vpn_connecting") if want_on else t("lr_vpn_disconnecting"),
+                text_color=theme.WARNING,
+            )
+            self.after(1300, lambda: self.winfo_exists() and self._refresh_vpn_row())
+            return
+        LanRelayDialog(self._app)
+        if self.winfo_exists():
+            self._refresh_vpn_row()
+
     def _save(self) -> None:
         raw_port = self.port_entry.get().strip()
         if not raw_port.isdigit() or not (1 <= int(raw_port) <= 65535):
@@ -265,11 +324,18 @@ class SettingsDialog(ctk.CTkToplevel):
         cfg.theme_version = 2
         cfg.autostart = new_autostart
         cfg.autostart_mode = new_autostart_mode
+        cfg.lanrelay_auto_connect = bool(self.vpn_auto_var.get())
         cfg.relay_room_id = raw_room
         hw_id = derive_hardware_device_id()
         cfg.id_source = "hardware" if (hw_id and raw_room == hw_id) else "custom"
         cfg.relay_auto_connect = True
         cfg.save(self._app._data_dir / "config.json", sync_registry_id=(self._app._data_dir == get_data_dir()))
+        try:
+            from ..lanrelay_service import write_lanrelay_runtime_prefs
+
+            write_lanrelay_runtime_prefs(auto_connect=cfg.lanrelay_auto_connect)
+        except Exception:
+            pass
 
         try:
             set_autostart(new_autostart, new_autostart_mode)

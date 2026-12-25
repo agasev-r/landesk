@@ -12,6 +12,7 @@ SUCCESS_BG = ("#DCFCE7", "#14532D")
 WARNING = "#D97706"
 WARNING_BG = ("#FEF3C7", "#451A03")
 DANGER = "#DC2626"
+DANGER_HOVER = "#B91C1C"
 OFFLINE = "#94A3B8"
 
 # Адаптивные пары (light, dark) для CustomTkinter — современный светлый дизайн (Supremo / Fluent)

@@ -54,6 +54,7 @@ class LanRelayDialog(ctk.CTkToplevel):
         self._build_ui()
         self.render_snapshot(self._agent.snapshot())
         self.after(50, self._refresh_async)
+        self.after(2000, self._poll_live_status)
 
     def _on_close(self) -> None:
         self._closed = True
@@ -120,6 +121,18 @@ class LanRelayDialog(ctk.CTkToplevel):
             font=theme.font_body(11),
             text_color=theme.TEXT_PRIMARY,
             command=self._on_gateway_toggle,
+        ).pack(anchor="w", padx=12, pady=(0, 3))
+
+        self.auto_conn_var = ctk.BooleanVar(value=bool(self._app.config.lanrelay_auto_connect))
+        ctk.CTkCheckBox(
+            ip_card,
+            text=t("lr_auto_connect_chk"),
+            variable=self.auto_conn_var,
+            checkbox_width=16,
+            checkbox_height=16,
+            font=theme.font_body(11),
+            text_color=theme.TEXT_SECONDARY,
+            command=self._on_auto_connect_toggle,
         ).pack(anchor="w", padx=12, pady=(0, 6))
 
         self.err_lbl = ctk.CTkLabel(ip_card, text="", font=theme.font_body(10), text_color=theme.DANGER, wraplength=540, justify="left")
@@ -212,6 +225,19 @@ class LanRelayDialog(ctk.CTkToplevel):
         write_lanrelay_runtime_prefs(is_gateway=val)
         self._agent.set_gateway(val)
 
+    def _on_auto_connect_toggle(self) -> None:
+        val = bool(self.auto_conn_var.get())
+        self._app.config.lanrelay_auto_connect = val
+        self._app.config.save()
+        write_lanrelay_runtime_prefs(auto_connect=val)
+
+    def _poll_live_status(self) -> None:
+        if self._closed or not self.winfo_exists():
+            return
+        if is_lanrelay_service_active():
+            self._refresh_async()
+        self.after(2000, self._poll_live_status)
+
     def _refresh_async(self) -> None:
         def worker() -> None:
             snap = self._agent.refresh_now()
@@ -261,11 +287,16 @@ class LanRelayDialog(ctk.CTkToplevel):
     def _toggle_tunnel(self) -> None:
         if is_lanrelay_service_active():
             svc = read_lanrelay_service_status() or {}
-            if svc.get("virtual_ip"):
-                self.ip_lbl.configure(text=str(svc["virtual_ip"]))
-            self.state_lbl.configure(text=t("lr_service_active"), text_color=theme.SUCCESS)
-            self.tunnel_btn.configure(state="disabled")
-            messagebox.showinfo(t("ok"), t("lr_uac_service_ready"), parent=self)
+            cur_state = str(svc.get("tunnel_state") or self._agent.snapshot().tunnel_state or "")
+            want_on = cur_state not in ("active", "starting")
+            write_lanrelay_runtime_prefs(tunnel_enabled=want_on)
+            self._app.config.lanrelay_enabled = want_on
+            self._app.config.save()
+            self.state_lbl.configure(
+                text=t("lr_vpn_connecting") if want_on else t("lr_vpn_disconnecting"),
+                text_color=theme.WARNING,
+            )
+            self.after(1200, self._refresh_async)
             return
 
         snap = self._agent.snapshot()
@@ -344,11 +375,21 @@ class LanRelayDialog(ctk.CTkToplevel):
     def render_snapshot(self, snap: LanRelaySnapshot) -> None:
         self.ip_lbl.configure(text=snap.virtual_ip or t("lr_ip_pending"))
         if is_lanrelay_service_active():
-            label = t("lr_service_active")
-            if snap.nat_status:
-                label = f"{label} • {snap.nat_status}"
-            self.state_lbl.configure(text=label, text_color=theme.SUCCESS)
-            self.tunnel_btn.configure(text=t("lr_tunnel_on"), state="disabled", fg_color=theme.BTN_SECONDARY, text_color=theme.SUCCESS)
+            svc = read_lanrelay_service_status() or {}
+            cur_state = str(svc.get("tunnel_state") or snap.tunnel_state or "")
+            nat_txt = str(svc.get("nat_status") or snap.nat_status or "")
+            if cur_state == "active":
+                label = t("lr_service_active")
+                if nat_txt:
+                    label = f"{label} • {nat_txt}"
+                self.state_lbl.configure(text=label, text_color=theme.SUCCESS)
+                self.tunnel_btn.configure(text=t("lr_tunnel_stop"), state="normal", fg_color=theme.DANGER, hover_color=theme.DANGER_HOVER, text_color="white")
+            elif cur_state == "starting":
+                self.state_lbl.configure(text=t("lr_vpn_connecting"), text_color=theme.WARNING)
+                self.tunnel_btn.configure(text=t("lr_tunnel_stop"), state="normal", fg_color=theme.DANGER, hover_color=theme.DANGER_HOVER, text_color="white")
+            else:
+                self.state_lbl.configure(text=t("lr_tunnel_off"), text_color=theme.TEXT_SECONDARY)
+                self.tunnel_btn.configure(text=t("lr_tunnel_start"), state="normal", fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER, text_color="white")
         elif snap.tunnel_state == "active":
             self.state_lbl.configure(text=t("lr_tunnel_on"), text_color=theme.SUCCESS)
             self.tunnel_btn.configure(text=t("lr_tunnel_stop"), state="normal", fg_color=theme.DANGER, hover_color=theme.DANGER_HOVER, text_color="white")

@@ -3053,13 +3053,21 @@ def test_lanrelay_runtime_prefs_and_service_delegation(tmp_path, monkeypatch):
     from landesk.lanrelay import LanRelayAgent
 
     prefs_path = tmp_path / "runtime_prefs.json"
-    assert lanrelay_service.write_lanrelay_runtime_prefs(is_gateway=True, prefs_path=prefs_path) is True
+    assert AppConfig().lanrelay_auto_connect is True
+    assert lanrelay_service.write_lanrelay_runtime_prefs(
+        is_gateway=True,
+        tunnel_enabled=False,
+        auto_connect=False,
+        prefs_path=prefs_path,
+    ) is True
     assert lanrelay_service.write_lanrelay_runtime_prefs(
         firewall={"enabled": True, "default_in": "deny", "allow_icmp": False, "rules": [{"port": 3389}]},
         prefs_path=prefs_path,
     ) is True
     data = json.loads(prefs_path.read_text(encoding="utf-8"))
     assert data["is_gateway"] is True
+    assert data["tunnel_enabled"] is False
+    assert data["auto_connect"] is False
     assert data["firewall"]["default_in"] == "deny"
     assert data["firewall"]["allow_icmp"] is False
     assert data["firewall"]["rules"] == [{"port": 3389}]
@@ -3111,10 +3119,12 @@ def test_lanrelay_windows_exit_route_reconciliation(tmp_path, monkeypatch):
     applied = []
     removed = []
     dns_calls = []
+    metric_calls = []
 
     monkeypatch.setattr(lr_mod, "apply_route", lambda cidr, gw, metric=20, if_index=None: (applied.append((cidr, gw, metric, if_index)) or True))
     monkeypatch.setattr(lr_mod, "remove_route", lambda cidr, gw=None, if_index=None: (removed.append((cidr, gw, if_index)) or True))
-    monkeypatch.setattr(lr_mod, "set_adapter_dns", lambda name, dns: (dns_calls.append((name, dns)) or True))
+    monkeypatch.setattr(lr_mod, "set_adapter_dns", lambda name, dns, secondary_dns=None: (dns_calls.append((name, dns, secondary_dns)) or True))
+    monkeypatch.setattr(lr_mod, "set_adapter_metric", lambda if_idx, metric: (metric_calls.append((if_idx, metric)) or True))
     monkeypatch.setattr(
         lr_mod.socket,
         "gethostbyname",
@@ -3153,9 +3163,10 @@ def test_lanrelay_windows_exit_route_reconciliation(tmp_path, monkeypatch):
         ("0.0.0.0/1", "0.0.0.0", 15, 25),
         ("128.0.0.0/1", "0.0.0.0", 15, 25),
     ]
-    assert dns_calls == [("LanDesk LanRelay", "1.1.1.1")]
+    assert dns_calls == [("LanDesk LanRelay", "1.1.1.1", "8.8.8.8")]
+    assert metric_calls == [(25, 5)]
 
-    # Clearing exit route removes split-default BEFORE /32 bypass routes
+    # Clearing exit route removes split-default BEFORE /32 bypass routes and restores metric/DNS
     client._snap.vrf_routes = []
     client.router.update([], peers=[])
     client._reconcile_subnet_routes()
@@ -3165,6 +3176,8 @@ def test_lanrelay_windows_exit_route_reconciliation(tmp_path, monkeypatch):
         ("91.238.104.183/32", "10.61.43.250", 7),
         ("91.238.105.181/32", "10.61.43.250", 7),
     ]
+    assert metric_calls[-1] == (25, None)
+    assert dns_calls[-1] == ("LanDesk LanRelay", None, None)
 
     # 2. Gateway PC (679587108): self-loop guard MUST prevent adding any exit routes
     applied.clear()

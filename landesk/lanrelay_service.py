@@ -79,6 +79,8 @@ def ensure_runtime_prefs_acl() -> None:
                 cfg = AppConfig.load(cfg_path, use_hardware_id=True)
                 initial = {
                     "is_gateway": bool(cfg.lanrelay_is_gateway),
+                    "auto_connect": bool(cfg.lanrelay_auto_connect),
+                    "tunnel_enabled": bool(cfg.lanrelay_auto_connect),
                     "firewall": {
                         "enabled": bool(cfg.lanrelay_fw_enabled),
                         "default_in": str(cfg.lanrelay_fw_default_in),
@@ -108,10 +110,12 @@ def ensure_runtime_prefs_acl() -> None:
 def write_lanrelay_runtime_prefs(
     *,
     is_gateway: Optional[bool] = None,
+    tunnel_enabled: Optional[bool] = None,
+    auto_connect: Optional[bool] = None,
     firewall: Optional[Dict] = None,
     prefs_path: Optional[Path] = None,
 ) -> bool:
-    """Атомарно обновляет runtime_prefs.json для передачи изменений Exit Node / Firewall в LanRelayService без UAC."""
+    """Атомарно обновляет runtime_prefs.json для передачи изменений Exit Node / VPN / Firewall в LanRelayService без UAC."""
     target = Path(prefs_path) if prefs_path is not None else get_lanrelay_runtime_prefs_path()
     try:
         data: Dict = {}
@@ -124,6 +128,10 @@ def write_lanrelay_runtime_prefs(
                 data = {}
         if is_gateway is not None:
             data["is_gateway"] = bool(is_gateway)
+        if tunnel_enabled is not None:
+            data["tunnel_enabled"] = bool(tunnel_enabled)
+        if auto_connect is not None:
+            data["auto_connect"] = bool(auto_connect)
         if firewall is not None and isinstance(firewall, dict):
             data["firewall"] = {
                 "enabled": bool(firewall.get("enabled", True)),
@@ -289,6 +297,7 @@ def sync_user_config_to_service_dir(
             svc_cfg.lanrelay_udp_host = src_cfg.lanrelay_udp_host
             svc_cfg.lanrelay_udp_port = src_cfg.lanrelay_udp_port
             svc_cfg.lanrelay_is_gateway = bool(src_cfg.lanrelay_is_gateway)
+            svc_cfg.lanrelay_auto_connect = bool(src_cfg.lanrelay_auto_connect)
             svc_cfg.lanrelay_fw_enabled = bool(src_cfg.lanrelay_fw_enabled)
             svc_cfg.lanrelay_fw_default_in = src_cfg.lanrelay_fw_default_in
             svc_cfg.lanrelay_fw_allow_icmp = bool(src_cfg.lanrelay_fw_allow_icmp)
@@ -549,6 +558,7 @@ def run_lanrelay_service() -> int:
                 "device_id": cfg.relay_room_id,
                 "virtual_ip": snap.virtual_ip,
                 "tunnel_state": snap.tunnel_state,
+                "auto_connect": bool(cfg.lanrelay_auto_connect),
                 "last_error": snap.last_error,
                 "groups": snap.groups,
                 "peers": snap.peers,
@@ -592,6 +602,18 @@ def run_lanrelay_service() -> int:
                                 cfg.lanrelay_is_gateway = gw_val
                                 agent.set_gateway(gw_val)
                                 changed_cfg = True
+                        if "auto_connect" in prefs:
+                            ac_val = bool(prefs["auto_connect"])
+                            if ac_val != bool(cfg.lanrelay_auto_connect):
+                                cfg.lanrelay_auto_connect = ac_val
+                                changed_cfg = True
+                        if "tunnel_enabled" in prefs:
+                            want_on = bool(prefs["tunnel_enabled"])
+                            cur_state = agent.snapshot().tunnel_state
+                            if not want_on and cur_state in ("active", "starting"):
+                                threading.Thread(target=agent.stop_tunnel, daemon=True).start()
+                            elif want_on and cur_state not in ("active", "starting"):
+                                threading.Thread(target=agent.start_tunnel, daemon=True).start()
                         fw_dict = prefs.get("firewall")
                         if isinstance(fw_dict, dict):
                             new_fw = LanRelayFirewall.from_dict(fw_dict)
@@ -634,9 +656,18 @@ def run_lanrelay_service() -> int:
                 pass
 
     def _start_agent_and_tunnel() -> None:
-        _reload_live_prefs()
         agent.start()
-        threading.Thread(target=agent.start_tunnel, daemon=True).start()
+        _reload_live_prefs()
+        start_tunnel_now = bool(cfg.lanrelay_auto_connect)
+        if prefs_path.is_file():
+            try:
+                p_data = json.loads(prefs_path.read_text(encoding="utf-8"))
+                if isinstance(p_data, dict) and "tunnel_enabled" in p_data:
+                    start_tunnel_now = bool(p_data["tunnel_enabled"])
+            except Exception:
+                pass
+        if start_tunnel_now and agent.snapshot().tunnel_state not in ("active", "starting"):
+            threading.Thread(target=agent.start_tunnel, daemon=True).start()
 
     # Нативна реєстрація SCM (Windows Service Control Manager) з коректними 64-бітними wintypes
     if sys.platform == "win32":
@@ -709,7 +740,7 @@ def run_lanrelay_service() -> int:
                 _start_agent_and_tunnel()
                 _set_state(SERVICE_RUNNING, accepted=SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN)
                 while not stop_ev.is_set():
-                    stop_ev.wait(2.0)
+                    stop_ev.wait(1.0)
                     if not stop_ev.is_set():
                         _reload_live_prefs()
             except Exception:
@@ -732,7 +763,7 @@ def run_lanrelay_service() -> int:
     _start_agent_and_tunnel()
     try:
         while not stop_ev.is_set():
-            stop_ev.wait(2.0)
+            stop_ev.wait(1.0)
             if not stop_ev.is_set():
                 _reload_live_prefs()
     except KeyboardInterrupt:
