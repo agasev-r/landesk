@@ -346,3 +346,132 @@ func TestUDPPlaneSTUNAndACLEnforcement(t *testing.T) {
 		t.Fatalf("unexpected payload: %q", buf[13:n])
 	}
 }
+
+func TestLanRelayStage2ManagementAndDeviceKeys(t *testing.T) {
+	srv, hub, _, token := newTestServer(t)
+
+	// Register device key + gateway flag
+	keyBody, _ := json.Marshal(map[string]interface{}{
+		"pub_key":    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		"hostname":   "GW-PC",
+		"local_ip":   "192.168.1.5",
+		"is_gateway": true,
+	})
+	st, body := doReq(t, http.MethodPost, srv.URL+"/lanrelay/device/300000001/key", token, keyBody)
+	if st != http.StatusOK || !strings.Contains(string(body), `"is_gateway":true`) {
+		t.Fatalf("device key failed: %d %s", st, body)
+	}
+	var devResp struct {
+		Device DeviceRecord `json:"device"`
+	}
+	_ = json.Unmarshal(body, &devResp)
+	if !strings.HasPrefix(devResp.Device.VirtualIP, "100.") {
+		t.Fatalf("expected virtual_ip on device key register, got %q", devResp.Device.VirtualIP)
+	}
+
+	// Mark online via hub poll
+	doReq(t, http.MethodGet, srv.URL+"/relay.php?action=host_poll&room=300000001&wait=0&hostname=GW-PC", token, nil)
+	if !hub.IsRoomOnline("300000001") {
+		t.Fatal("expected 300000001 online")
+	}
+
+	// Create group
+	createBody, _ := json.Marshal(map[string]string{"name": "Branch", "owner": "roman", "mode": "mesh"})
+	st, body = doReq(t, http.MethodPost, srv.URL+"/lanrelay/groups", token, createBody)
+	if st != http.StatusOK {
+		t.Fatalf("create group failed: %d %s", st, body)
+	}
+	var grpResp struct {
+		Group Group `json:"group"`
+	}
+	_ = json.Unmarshal(body, &grpResp)
+	gid := grpResp.Group.ID
+	oldCode := grpResp.Group.JoinCode
+
+	// Join 2 devices
+	for _, id := range []string{"300000001", "300000002"} {
+		jb, _ := json.Marshal(map[string]string{"device_id": id, "join_code": oldCode, "role": "member"})
+		st, body = doReq(t, http.MethodPost, srv.URL+"/lanrelay/join", token, jb)
+		if st != http.StatusOK {
+			t.Fatalf("join %s failed: %d %s", id, st, body)
+		}
+	}
+
+	// Owner check blocks wrong owner
+	updBody, _ := json.Marshal(map[string]string{"name": "Branch-2", "mode": "admin_only"})
+	st, _ = doReq(t, http.MethodPut, srv.URL+"/lanrelay/groups/"+gid+"?owner=other", token, updBody)
+	if st != http.StatusForbidden {
+		t.Fatalf("expected 403 for wrong owner update, got %d", st)
+	}
+
+	// Update group name & mode
+	st, body = doReq(t, http.MethodPut, srv.URL+"/lanrelay/groups/"+gid+"?owner=roman", token, updBody)
+	if st != http.StatusOK || !strings.Contains(string(body), `"Branch-2"`) || !strings.Contains(string(body), `"admin_only"`) {
+		t.Fatalf("update group failed: %d %s", st, body)
+	}
+
+	// Set member role
+	roleBody, _ := json.Marshal(map[string]string{"device_id": "300000001", "role": "admin"})
+	st, body = doReq(t, http.MethodPost, srv.URL+"/lanrelay/groups/"+gid+"/member-role?owner=roman", token, roleBody)
+	if st != http.StatusOK || !strings.Contains(string(body), `"admin"`) {
+		t.Fatalf("member-role failed: %d %s", st, body)
+	}
+
+	// List groups includes detailed members_info with online + pub_key/gateway
+	st, body = doReq(t, http.MethodGet, srv.URL+"/lanrelay/groups?owner=roman", token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("list groups failed: %d %s", st, body)
+	}
+	var listResp struct {
+		Groups []GroupDetailed `json:"groups"`
+	}
+	if err := json.Unmarshal(body, &listResp); err != nil || len(listResp.Groups) != 1 {
+		t.Fatalf("unexpected list groups: err=%v body=%s", err, body)
+	}
+	if len(listResp.Groups[0].MembersInfo) != 2 {
+		t.Fatalf("expected 2 members_info, got %+v", listResp.Groups[0].MembersInfo)
+	}
+	foundGW := false
+	for _, mv := range listResp.Groups[0].MembersInfo {
+		if mv.DeviceID == "300000001" && mv.Online && mv.IsGateway && mv.Role == "admin" {
+			foundGW = true
+		}
+	}
+	if !foundGW {
+		t.Fatalf("missing expected GW member info: %+v", listResp.Groups[0].MembersInfo)
+	}
+
+	// Peer config exposes pub_key & is_gateway
+	st, body = doReq(t, http.MethodGet, srv.URL+"/lanrelay/device/300000002/config", token, nil)
+	if st != http.StatusOK || !strings.Contains(string(body), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=") || !strings.Contains(string(body), `"is_gateway":true`) {
+		t.Fatalf("device config missing pub_key/is_gateway: %d %s", st, body)
+	}
+
+	// Regenerate join code invalidates old code
+	st, body = doReq(t, http.MethodPost, srv.URL+"/lanrelay/groups/"+gid+"/regenerate-code?owner=roman", token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("regen code failed: %d %s", st, body)
+	}
+	var regenResp struct {
+		Group Group `json:"group"`
+	}
+	_ = json.Unmarshal(body, &regenResp)
+	if regenResp.Group.JoinCode == oldCode {
+		t.Fatal("join code did not change")
+	}
+	oldJoin, _ := json.Marshal(map[string]string{"device_id": "300000003", "join_code": oldCode})
+	st, _ = doReq(t, http.MethodPost, srv.URL+"/lanrelay/join", token, oldJoin)
+	if st != http.StatusBadRequest {
+		t.Fatalf("old join code should be rejected, got %d", st)
+	}
+
+	// Delete group removes it
+	st, _ = doReq(t, http.MethodDelete, srv.URL+"/lanrelay/groups/"+gid+"?owner=roman", token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("delete group failed: %d", st)
+	}
+	st, body = doReq(t, http.MethodGet, srv.URL+"/lanrelay/groups?owner=roman", token, nil)
+	if st != http.StatusOK || !strings.Contains(string(body), `"groups":[]`) {
+		t.Fatalf("expected empty groups after delete: %d %s", st, body)
+	}
+}

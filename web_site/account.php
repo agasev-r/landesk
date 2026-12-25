@@ -30,7 +30,7 @@ $flash = '';
 $flashType = 'ok';
 $mode = (string)($_GET['mode'] ?? 'login'); // login | register | verify
 $tab = (string)($_GET['tab'] ?? 'contacts');
-if (!in_array($tab, ['contacts', 'groups', 'settings'], true)) {
+if (!in_array($tab, ['contacts', 'groups', 'lanrelay', 'settings'], true)) {
     $tab = 'contacts';
 }
 $groupFilterInit = trim((string)($_GET['group'] ?? ''));
@@ -465,6 +465,122 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         ->execute([$uid]);
                     $curUser = ld_load_session_user($pdo);
                     $flash = $uk ? 'Запит на зміну Email скасовано.' : 'Email change request cancelled.';
+                } elseif (strpos($act, 'lr_') === 0) {
+                    $tab = 'lanrelay';
+                    $extBase = ld_external_relay_base($cfg);
+                    $extTok = (string)($cfg['relay_secret'] ?? '');
+                    if ($extBase === '' || $extTok === '') {
+                        throw new RuntimeException($uk ? 'Сервіс віртуальних мереж тимчасово недоступний.' : 'Virtual network service is temporarily unavailable.');
+                    }
+                    $ownerName = (string)$curUser['username'];
+                    $ownerQs = 'owner=' . rawurlencode($ownerName);
+                    $lrCall = static function (string $method, string $path, ?array $payload = null) use ($extBase, $extTok, $uk): array {
+                        $body = $payload !== null ? (string)json_encode($payload) : null;
+                        $resp = ld_external_relay_http($extBase, $extTok, $method, $path, $body, 4.0, 'application/json');
+                        $data = json_decode((string)$resp['body'], true);
+                        if ($resp['status'] === 0 || !is_array($data)) {
+                            throw new RuntimeException($uk ? 'Немає зв\'язку з сервісом LanRelay.' : 'Cannot reach LanRelay service.');
+                        }
+                        if ($resp['status'] >= 400 || empty($data['ok'])) {
+                            throw new RuntimeException((string)($data['error'] ?? ('HTTP ' . $resp['status'])));
+                        }
+                        return $data;
+                    };
+
+                    if ($act === 'lr_create_group') {
+                        $gName = trim((string)($_POST['name'] ?? ''));
+                        $gMode = ((string)($_POST['mode'] ?? 'mesh')) === 'admin_only' ? 'admin_only' : 'mesh';
+                        if ($gName === '') {
+                            throw new RuntimeException($uk ? 'Вкажіть назву мережі.' : 'Please enter a network name.');
+                        }
+                        $lrCall('POST', '/lanrelay/groups', ['name' => $gName, 'owner' => $ownerName, 'mode' => $gMode]);
+                        $flash = $uk ? "Мережу «{$gName}» створено." : "Network \"{$gName}\" created.";
+                    } elseif ($act === 'lr_update_group') {
+                        $gid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['group_id'] ?? '')) ?? '';
+                        $gName = trim((string)($_POST['name'] ?? ''));
+                        $gMode = ((string)($_POST['mode'] ?? 'mesh')) === 'admin_only' ? 'admin_only' : 'mesh';
+                        $lrCall('PUT', "/lanrelay/groups/{$gid}?{$ownerQs}", ['name' => $gName, 'mode' => $gMode]);
+                        $flash = $uk ? 'Налаштування мережі оновлено.' : 'Network updated.';
+                    } elseif ($act === 'lr_delete_group') {
+                        $gid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['group_id'] ?? '')) ?? '';
+                        $lrCall('DELETE', "/lanrelay/groups/{$gid}?{$ownerQs}");
+                        $flash = $uk ? 'Мережу видалено.' : 'Network deleted.';
+                    } elseif ($act === 'lr_regen_code') {
+                        $gid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['group_id'] ?? '')) ?? '';
+                        $res = $lrCall('POST', "/lanrelay/groups/{$gid}/regenerate-code?{$ownerQs}", []);
+                        $newCode = (string)($res['group']['join_code'] ?? '');
+                        $flash = $uk ? "Новий код запрошення: {$newCode}" : "New invite code: {$newCode}";
+                    } elseif ($act === 'lr_member_role') {
+                        $gid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['group_id'] ?? '')) ?? '';
+                        $devId = preg_replace('/\D+/', '', (string)($_POST['device_id'] ?? '')) ?? '';
+                        $role = ((string)($_POST['role'] ?? 'member')) === 'admin' ? 'admin' : 'member';
+                        $lrCall('POST', "/lanrelay/groups/{$gid}/member-role?{$ownerQs}", ['device_id' => $devId, 'role' => $role]);
+                        $flash = $uk ? 'Роль учасника оновлено.' : 'Member role updated.';
+                    } elseif ($act === 'lr_kick_member') {
+                        $gid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['group_id'] ?? '')) ?? '';
+                        $devId = preg_replace('/\D+/', '', (string)($_POST['device_id'] ?? '')) ?? '';
+                        $lrCall('POST', "/lanrelay/leave?{$ownerQs}", ['group_id' => $gid, 'device_id' => $devId]);
+                        $flash = $uk ? 'Пристрій видалено з мережі.' : 'Device removed from network.';
+                    } elseif ($act === 'lr_save_routes') {
+                        $gid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['group_id'] ?? '')) ?? '';
+                        $rawJson = (string)($_POST['routes_json'] ?? '[]');
+                        $decoded = json_decode($rawJson, true);
+                        if (!is_array($decoded)) {
+                            throw new RuntimeException($uk ? 'Некоректний формат маршрутів.' : 'Invalid routes format.');
+                        }
+                        $clean = [];
+                        foreach ($decoded as $rt) {
+                            if (!is_array($rt)) {
+                                continue;
+                            }
+                            $kind = strtolower(trim((string)($rt['kind'] ?? '')));
+                            if (!in_array($kind, ['domain', 'subnet', 'exit'], true)) {
+                                continue;
+                            }
+                            $target = trim((string)($rt['target'] ?? ''));
+                            if ($kind === 'exit' && $target === '') {
+                                $target = '0.0.0.0/0';
+                            }
+                            if ($target === '') {
+                                continue;
+                            }
+                            $clean[] = [
+                                'id' => (string)($rt['id'] ?? ''),
+                                'kind' => $kind,
+                                'target' => $target,
+                                'primary_device_id' => preg_replace('/\D+/', '', (string)($rt['primary_device_id'] ?? '')) ?? '',
+                                'backup_device_id' => preg_replace('/\D+/', '', (string)($rt['backup_device_id'] ?? '')) ?? '',
+                                'enabled' => !isset($rt['enabled']) || (bool)$rt['enabled'],
+                            ];
+                        }
+                        $op = (string)($_POST['route_op'] ?? '');
+                        if ($op === 'add') {
+                            $newKind = strtolower(trim((string)($_POST['new_kind'] ?? 'domain')));
+                            $newTarget = trim((string)($_POST['new_target'] ?? ''));
+                            if ($newKind === 'exit' && $newTarget === '') {
+                                $newTarget = '0.0.0.0/0';
+                            }
+                            $newPrimary = preg_replace('/\D+/', '', (string)($_POST['new_primary'] ?? '')) ?? '';
+                            $newBackup = preg_replace('/\D+/', '', (string)($_POST['new_backup'] ?? '')) ?? '';
+                            if ($newTarget !== '' && $newPrimary !== '') {
+                                $clean[] = [
+                                    'id' => bin2hex(random_bytes(4)),
+                                    'kind' => in_array($newKind, ['domain', 'subnet', 'exit'], true) ? $newKind : 'domain',
+                                    'target' => $newTarget,
+                                    'primary_device_id' => $newPrimary,
+                                    'backup_device_id' => $newBackup,
+                                    'enabled' => true,
+                                ];
+                            }
+                        } elseif ($op === 'delete') {
+                            $delId = (string)($_POST['route_id'] ?? '');
+                            $clean = array_values(array_filter($clean, static function (array $r) use ($delId): bool {
+                                return (string)($r['id'] ?? '') !== $delId;
+                            }));
+                        }
+                        $lrCall('PUT', "/lanrelay/groups/{$gid}/routes?{$ownerQs}", ['routes' => $clean]);
+                        $flash = $uk ? 'Маршрути VRF збережено та застосовано.' : 'VRF routes saved and applied.';
+                    }
                 }
             } catch (Throwable $e) {
                 $flash = $e->getMessage();
@@ -479,7 +595,36 @@ $ownGroups = [];
 $outgoingShares = [];
 $incomingShares = [];
 $onlineCount = 0;
+$lanRelayGroups = [];
+$lanRelayError = '';
 $csrfToken = (string)($_SESSION['ld_user_csrf'] ?? '');
+
+if ($curUser !== null && $tab === 'lanrelay') {
+    $extBase = ld_external_relay_base($cfg);
+    $extTok = (string)($cfg['relay_secret'] ?? '');
+    if ($extBase !== '' && $extTok !== '') {
+        $resp = ld_external_relay_http(
+            $extBase,
+            $extTok,
+            'GET',
+            '/lanrelay/groups?owner=' . rawurlencode((string)$curUser['username']),
+            null,
+            3.5
+        );
+        if ($resp['status'] === 200 && $resp['body'] !== '') {
+            $decoded = json_decode($resp['body'], true);
+            if (is_array($decoded) && !empty($decoded['ok']) && isset($decoded['groups']) && is_array($decoded['groups'])) {
+                $lanRelayGroups = $decoded['groups'];
+            } else {
+                $lanRelayError = $uk ? 'Не вдалося завантажити мережі LanRelay.' : 'Could not load LanRelay networks.';
+            }
+        } else {
+            $lanRelayError = $uk ? 'Сервіс LanRelay тимчасово недоступний.' : 'LanRelay service is temporarily unavailable.';
+        }
+    } else {
+        $lanRelayError = $uk ? 'Сервіс LanRelay ще не налаштований.' : 'LanRelay service is not configured yet.';
+    }
+}
 
 if ($curUser !== null) {
     header('Cache-Control: no-store, no-cache, must-revalidate');
@@ -675,6 +820,10 @@ $captcha = ld_captcha_create($cfg);
             <a class="admin-tab <?= $tab === 'groups' ? 'active' : '' ?>" href="account.php?tab=groups">
                 📁 <?= $uk ? 'Групи та доступ' : 'Groups &amp; Sharing' ?>
                 <span class="tab-badge"><?= count($ownGroups) + count($incomingShares) ?></span>
+            </a>
+            <a class="admin-tab <?= $tab === 'lanrelay' ? 'active' : '' ?>" href="account.php?tab=lanrelay">
+                🌐 LanRelay
+                <?php if ($tab === 'lanrelay'): ?><span class="tab-badge"><?= count($lanRelayGroups) ?></span><?php endif; ?>
             </a>
             <a class="admin-tab <?= $tab === 'settings' ? 'active' : '' ?>" href="account.php?tab=settings">
                 ⚙ <?= $uk ? 'Акаунт' : 'Account' ?>
@@ -1143,6 +1292,257 @@ $captcha = ld_captcha_create($cfg);
                     </table>
                 </div>
             </div>
+
+        <?php elseif ($tab === 'lanrelay'): ?>
+            <div class="card">
+                <div class="toolbar">
+                    <div>
+                        <h2 style="margin:0 0 4px;">🌐 <?= $uk ? 'Віртуальні мережі LanRelay' : 'LanRelay Virtual Networks' ?></h2>
+                        <div style="color:var(--text-sec);font-size:13px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                            <span><?= $uk ? 'Приватна підмережа 100.64.0.0/10 • За замовчуванням усі пристрої ізольовані' : 'Private 100.64.0.0/10 mesh • Devices are isolated by default' ?></span>
+                            <span class="pill pill-online">🛡 <?= $uk ? 'Прямий обхід' : 'Direct bypass' ?>: *.hostnet.space</span>
+                        </div>
+                    </div>
+                    <a class="btn btn-secondary btn-sm" href="account.php?tab=lanrelay">↻ <?= $uk ? 'Оновити' : 'Refresh' ?></a>
+                </div>
+
+                <?php if ($lanRelayError !== ''): ?>
+                    <div class="alert alert-err"><?= ld_h($lanRelayError) ?></div>
+                <?php endif; ?>
+
+                <form method="post" class="inline-panel" style="padding:12px 14px;display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap;">
+                    <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                    <input type="hidden" name="act" value="lr_create_group">
+                    <div class="form-group" style="margin:0;flex:1;min-width:190px;">
+                        <label><?= $uk ? 'Назва нової мережі' : 'New network name' ?></label>
+                        <input type="text" name="name" placeholder="<?= $uk ? 'Напр. Офіс Київ' : 'e.g. Kyiv Office' ?>" required>
+                    </div>
+                    <div class="form-group" style="margin:0;min-width:170px;">
+                        <label><?= $uk ? 'Режим доступу' : 'Access mode' ?></label>
+                        <select name="mode">
+                            <option value="mesh"><?= $uk ? 'Mesh (усі бачать усіх)' : 'Mesh (peer-to-peer)' ?></option>
+                            <option value="admin_only"><?= $uk ? 'Тільки через адмінів' : 'Admin-only hub' ?></option>
+                        </select>
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-sm" style="height:38px;">+ <?= $uk ? 'Створити мережу' : 'Create network' ?></button>
+                </form>
+            </div>
+
+            <?php if (empty($lanRelayGroups)): ?>
+                <div class="card" style="text-align:center;color:var(--text-muted);padding:26px;">
+                    <?= $uk
+                        ? 'У вас ще немає мереж LanRelay. Створіть першу мережу вище, щоб отримати код запрошення LD-XXXX-XXXX.'
+                        : 'No LanRelay networks yet. Create your first network above to get an LD-XXXX-XXXX invite code.' ?>
+                </div>
+            <?php else: ?>
+                <?php foreach ($lanRelayGroups as $lg): ?>
+                    <?php
+                        $lgId = (string)($lg['id'] ?? '');
+                        $lgName = (string)($lg['name'] ?? '');
+                        $lgMode = (string)($lg['mode'] ?? 'mesh');
+                        $lgCode = (string)($lg['join_code'] ?? '');
+                        $lgMembers = isset($lg['members_info']) && is_array($lg['members_info']) ? $lg['members_info'] : [];
+                        $lgRoutes = isset($lg['routes']) && is_array($lg['routes']) ? $lg['routes'] : [];
+                        $memberLabelMap = [];
+                        foreach ($lgMembers as $mv) {
+                            $mid = (string)($mv['device_id'] ?? '');
+                            $mhost = trim((string)($mv['hostname'] ?? ''));
+                            $mvip = trim((string)($mv['virtual_ip'] ?? ''));
+                            $memberLabelMap[$mid] = ($mhost !== '' ? $mhost : ld_format_id($mid)) . ($mvip !== '' ? " ({$mvip})" : '');
+                        }
+                    ?>
+                    <div class="card">
+                        <div class="toolbar" style="align-items:flex-start;">
+                            <div style="display:flex;flex-direction:column;gap:8px;flex:1;min-width:250px;">
+                                <form method="post" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                                    <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                                    <input type="hidden" name="act" value="lr_update_group">
+                                    <input type="hidden" name="group_id" value="<?= ld_h($lgId) ?>">
+                                    <input type="text" name="name" value="<?= ld_h($lgName) ?>" style="font-weight:700;padding:5px 10px;width:210px;" required>
+                                    <select name="mode" style="width:auto;padding:5px 10px;font-size:12.5px;">
+                                        <option value="mesh" <?= $lgMode === 'mesh' ? 'selected' : '' ?>>Mesh</option>
+                                        <option value="admin_only" <?= $lgMode === 'admin_only' ? 'selected' : '' ?>><?= $uk ? 'Тільки адміни' : 'Admin-only' ?></option>
+                                    </select>
+                                    <button type="submit" class="btn btn-secondary btn-xs"><?= $uk ? 'Зберегти' : 'Save' ?></button>
+                                </form>
+                                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px;">
+                                    <span style="color:var(--text-sec);"><?= $uk ? 'Код запрошення:' : 'Invite code:' ?></span>
+                                    <code class="mono" style="background:var(--accent-soft);color:var(--accent);padding:3px 9px;border-radius:6px;font-weight:700;letter-spacing:.5px;"><?= ld_h($lgCode) ?></code>
+                                    <button type="button" class="btn btn-secondary btn-xs" onclick="navigator.clipboard&&navigator.clipboard.writeText('<?= ld_h($lgCode) ?>')"><?= $uk ? 'Копія' : 'Copy' ?></button>
+                                    <form method="post" style="display:inline;">
+                                        <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                                        <input type="hidden" name="act" value="lr_regen_code">
+                                        <input type="hidden" name="group_id" value="<?= ld_h($lgId) ?>">
+                                        <button type="submit" class="btn btn-secondary btn-xs">↻ <?= $uk ? 'Новий код' : 'Regenerate' ?></button>
+                                    </form>
+                                </div>
+                            </div>
+                            <form method="post" onsubmit="return confirm('<?= $uk ? 'Видалити мережу LanRelay?' : 'Delete this LanRelay network?' ?>');">
+                                <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                                <input type="hidden" name="act" value="lr_delete_group">
+                                <input type="hidden" name="group_id" value="<?= ld_h($lgId) ?>">
+                                <button type="submit" class="btn btn-danger btn-xs"><?= $uk ? 'Видалити' : 'Delete' ?></button>
+                            </form>
+                        </div>
+
+                        <h3 style="margin:12px 0 8px;font-size:13.5px;"><?= $uk ? 'Учасники мережі' : 'Members' ?> (<?= count($lgMembers) ?>)</h3>
+                        <div class="sheet-wrap" style="margin-bottom:14px;">
+                            <table class="sheet-table">
+                                <thead>
+                                <tr>
+                                    <th><?= $uk ? 'Статус' : 'Status' ?></th>
+                                    <th><?= $uk ? 'Пристрій' : 'Device' ?></th>
+                                    <th>ID</th>
+                                    <th>IP (LanRelay)</th>
+                                    <th><?= $uk ? 'Роль' : 'Role' ?></th>
+                                    <th><?= $uk ? 'Дії' : 'Actions' ?></th>
+                                </tr>
+                                </thead>
+                                <tbody>
+                                <?php if (empty($lgMembers)): ?>
+                                    <tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:14px;">
+                                        <?= $uk ? 'Введіть код запрошення у програмі LanDesk (кнопка 🌐), щоб додати ПК.' : 'Enter the invite code in LanDesk (🌐 button) to join a PC.' ?>
+                                    </td></tr>
+                                <?php else: ?>
+                                    <?php foreach ($lgMembers as $mv): ?>
+                                        <?php
+                                            $mId = (string)($mv['device_id'] ?? '');
+                                            $mOnline = !empty($mv['online']);
+                                            $mRole = (string)($mv['role'] ?? 'member');
+                                            $mGw = !empty($mv['is_gateway']);
+                                        ?>
+                                        <tr>
+                                            <td>
+                                                <?php if ($mOnline): ?>
+                                                    <span class="pill pill-online">● <?= $uk ? 'Онлайн' : 'Online' ?></span>
+                                                <?php else: ?>
+                                                    <span class="pill pill-offline">○ <?= $uk ? 'Офлайн' : 'Offline' ?></span>
+                                                <?php endif; ?>
+                                            </td>
+                                            <td style="font-weight:600;">
+                                                <?= ld_h((string)($mv['hostname'] ?: $mId)) ?>
+                                                <?php if ($mGw): ?><span class="pill pill-shared" style="margin-left:4px;">GW</span><?php endif; ?>
+                                            </td>
+                                            <td class="mono"><?= ld_h(ld_format_id($mId)) ?></td>
+                                            <td class="mono" style="font-weight:700;color:var(--accent);"><?= ld_h((string)($mv['virtual_ip'] ?? '')) ?></td>
+                                            <td>
+                                                <form method="post" style="display:inline;">
+                                                    <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                                                    <input type="hidden" name="act" value="lr_member_role">
+                                                    <input type="hidden" name="group_id" value="<?= ld_h($lgId) ?>">
+                                                    <input type="hidden" name="device_id" value="<?= ld_h($mId) ?>">
+                                                    <input type="hidden" name="role" value="<?= $mRole === 'admin' ? 'member' : 'admin' ?>">
+                                                    <button type="submit" class="btn btn-secondary btn-xs"><?= $mRole === 'admin' ? '★ Admin' : 'Member' ?></button>
+                                                </form>
+                                            </td>
+                                            <td>
+                                                <form method="post" style="display:inline;" onsubmit="return confirm('<?= $uk ? 'Видалити пристрій з мережі?' : 'Remove device from network?' ?>');">
+                                                    <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                                                    <input type="hidden" name="act" value="lr_kick_member">
+                                                    <input type="hidden" name="group_id" value="<?= ld_h($lgId) ?>">
+                                                    <input type="hidden" name="device_id" value="<?= ld_h($mId) ?>">
+                                                    <button type="submit" class="btn btn-danger btn-xs"><?= $uk ? 'Прибрати' : 'Kick' ?></button>
+                                                </form>
+                                            </td>
+                                        </tr>
+                                    <?php endforeach; ?>
+                                <?php endif; ?>
+                                </tbody>
+                            </table>
+                        </div>
+
+                        <h3 style="margin:8px 0 8px;font-size:13.5px;">🧭 <?= $uk ? 'Маршрутизація VRF (домени, підмережі, Exit Node)' : 'VRF Routing (FQDN, subnets, Exit Node)' ?></h3>
+                        <div class="sheet-wrap" style="margin-bottom:10px;">
+                            <table class="sheet-table">
+                                <thead>
+                                <tr>
+                                    <th><?= $uk ? 'Тип' : 'Type' ?></th>
+                                    <th><?= $uk ? 'Ціль' : 'Target' ?></th>
+                                    <th><?= $uk ? 'Основний шлюз' : 'Primary Gateway' ?></th>
+                                    <th><?= $uk ? 'Резерв (Failover)' : 'Backup (Failover)' ?></th>
+                                    <th><?= $uk ? 'Дія' : 'Action' ?></th>
+                                </tr>
+                                </thead>
+                                <tbody>
+                                <?php if (empty($lgRoutes)): ?>
+                                    <tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:12px;">
+                                        <?= $uk ? 'Особливі маршрути не задані — діє прямий зв\'язок у мережі.' : 'No custom routes configured.' ?>
+                                    </td></tr>
+                                <?php else: ?>
+                                    <?php foreach ($lgRoutes as $rt): ?>
+                                        <?php
+                                            $rtId = (string)($rt['id'] ?? '');
+                                            $rtKind = (string)($rt['kind'] ?? 'domain');
+                                            $rtPrimary = (string)($rt['primary_device_id'] ?? '');
+                                            $rtBackup = (string)($rt['backup_device_id'] ?? '');
+                                        ?>
+                                        <tr>
+                                            <td><span class="pill pill-shared"><?= ld_h(strtoupper($rtKind)) ?></span></td>
+                                            <td class="mono" style="font-weight:600;"><?= ld_h((string)($rt['target'] ?? '')) ?></td>
+                                            <td class="mono"><?= ld_h($memberLabelMap[$rtPrimary] ?? ld_format_id($rtPrimary)) ?></td>
+                                            <td class="mono"><?= $rtBackup !== '' ? ld_h($memberLabelMap[$rtBackup] ?? ld_format_id($rtBackup)) : '—' ?></td>
+                                            <td>
+                                                <form method="post" style="display:inline;">
+                                                    <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                                                    <input type="hidden" name="act" value="lr_save_routes">
+                                                    <input type="hidden" name="group_id" value="<?= ld_h($lgId) ?>">
+                                                    <input type="hidden" name="route_op" value="delete">
+                                                    <input type="hidden" name="route_id" value="<?= ld_h($rtId) ?>">
+                                                    <input type="hidden" name="routes_json" value="<?= ld_h((string)json_encode($lgRoutes)) ?>">
+                                                    <button type="submit" class="btn btn-danger btn-xs">✕</button>
+                                                </form>
+                                            </td>
+                                        </tr>
+                                    <?php endforeach; ?>
+                                <?php endif; ?>
+                                </tbody>
+                            </table>
+                        </div>
+
+                        <?php if (!empty($lgMembers)): ?>
+                            <form method="post" class="inline-panel" style="padding:10px 12px;display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;">
+                                <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                                <input type="hidden" name="act" value="lr_save_routes">
+                                <input type="hidden" name="group_id" value="<?= ld_h($lgId) ?>">
+                                <input type="hidden" name="route_op" value="add">
+                                <input type="hidden" name="routes_json" value="<?= ld_h((string)json_encode($lgRoutes)) ?>">
+                                <div class="form-group" style="margin:0;min-width:130px;">
+                                    <label><?= $uk ? 'Тип' : 'Type' ?></label>
+                                    <select name="new_kind" style="padding:5px 8px;font-size:12.5px;">
+                                        <option value="domain">FQDN (domain)</option>
+                                        <option value="subnet">Subnet (CIDR)</option>
+                                        <option value="exit">Exit Node (0.0.0.0/0)</option>
+                                    </select>
+                                </div>
+                                <div class="form-group" style="margin:0;flex:1;min-width:170px;">
+                                    <label><?= $uk ? 'Домен / підмережа' : 'Domain / CIDR' ?></label>
+                                    <input type="text" name="new_target" class="mono" placeholder="erp.company.ua / 192.168.10.0/24" style="padding:5px 8px;font-size:12.5px;">
+                                </div>
+                                <div class="form-group" style="margin:0;min-width:165px;">
+                                    <label><?= $uk ? 'Основний шлюз' : 'Primary GW' ?></label>
+                                    <select name="new_primary" style="padding:5px 8px;font-size:12.5px;" required>
+                                        <?php foreach ($lgMembers as $mv): ?>
+                                            <?php $mid = (string)($mv['device_id'] ?? ''); ?>
+                                            <option value="<?= ld_h($mid) ?>"><?= ld_h($memberLabelMap[$mid] ?? $mid) ?></option>
+                                        <?php endforeach; ?>
+                                    </select>
+                                </div>
+                                <div class="form-group" style="margin:0;min-width:165px;">
+                                    <label><?= $uk ? 'Резерв' : 'Backup' ?></label>
+                                    <select name="new_backup" style="padding:5px 8px;font-size:12.5px;">
+                                        <option value="">—</option>
+                                        <?php foreach ($lgMembers as $mv): ?>
+                                            <?php $mid = (string)($mv['device_id'] ?? ''); ?>
+                                            <option value="<?= ld_h($mid) ?>"><?= ld_h($memberLabelMap[$mid] ?? $mid) ?></option>
+                                        <?php endforeach; ?>
+                                    </select>
+                                </div>
+                                <button type="submit" class="btn btn-primary btn-sm" style="height:34px;">+ <?= $uk ? 'Додати маршрут' : 'Add route' ?></button>
+                            </form>
+                        <?php endif; ?>
+                    </div>
+                <?php endforeach; ?>
+            <?php endif; ?>
 
         <?php else: ?>
             <div class="form-row-2" style="align-items:start;">

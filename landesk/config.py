@@ -271,6 +271,10 @@ class AppConfig:
     cloud_token_enc: str = ""
     cloud_username: str = ""
     cloud_email: str = ""
+    lanrelay_enabled: bool = False
+    lanrelay_is_gateway: bool = False
+    lanrelay_udp_host: str = "relay.hostnet.space"
+    lanrelay_udp_port: int = 5981
 
     def get_custom_password(self, box: SecretBox) -> str:
         if not self.custom_password_enc:

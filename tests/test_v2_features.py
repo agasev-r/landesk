@@ -1808,6 +1808,390 @@ def test_installer_scopes_and_machine_secret_box(tmp_path: Path):
     assert "ProgramData" in str(get_service_data_dir())
 
 
+def test_lanrelay_fqdn_dns_vrf_router_and_crypto(tmp_path: Path):
+    """Перевіряє E2E-шифрування X25519+AES-256-GCM, FQDN DNS проксі та VRF з bypass *.hostnet.space."""
+    import socket as _sock
+    import threading
+    from landesk.fqdn_dns import (
+        FqdnDnsProxy,
+        VrfRouterTable,
+        build_dns_a_response,
+        build_dns_query,
+        parse_dns_a_answers,
+    )
+    from landesk.lanrelay import PeerCrypto
+    from landesk.wintun_drv import find_wintun_dll
+
+    # 1. Signed wintun.dll is bundled
+    dll_path = find_wintun_dll()
+    assert dll_path is not None and dll_path.is_file()
+    raw_dll = dll_path.read_bytes()
+    assert len(raw_dll) > 300_000 and raw_dll[:2] == b"MZ"
+
+    # 2. X25519 + HKDF-SHA256 + AES-256-GCM round-trip & persistence
+    box = SecretBox(tmp_path / "lr.key")
+    c1 = PeerCrypto.load_or_create(box, tmp_path / "c1.enc")
+    c1_reloaded = PeerCrypto.load_or_create(box, tmp_path / "c1.enc")
+    assert c1.public_key_b64() == c1_reloaded.public_key_b64()
+    c2 = PeerCrypto()
+    ct = c1.encrypt_for_peer(c2.public_key_b64(), b"LanRelay-IPv4-Packet-Payload")
+    assert c2.decrypt_from_peer(c1.public_key_b64(), ct) == b"LanRelay-IPv4-Packet-Payload"
+
+    # 3. VRF Router Table precedence: bypass -> exact domain -> wildcard -> subnet -> exit failover
+    router = VrfRouterTable(self_device_id="999000111")
+    router.update(
+        vrf_routes=[
+            {"kind": "domain", "target": "erp.company.ua", "primary_device_id": "100000001", "primary_ip": "100.64.10.1", "backup_ip": "100.64.10.2"},
+            {"kind": "domain", "target": "*.internal.ua", "primary_device_id": "100000002", "primary_ip": "100.64.10.2"},
+            {"kind": "subnet", "target": "192.168.10.0/24", "primary_device_id": "100000002", "primary_ip": "100.64.10.2"},
+            {"kind": "exit", "target": "0.0.0.0/0", "primary_device_id": "100000001", "primary_ip": "100.64.10.1", "backup_ip": "100.64.10.2"},
+        ],
+        bypass_domains=["*.hostnet.space"],
+        peers=[
+            {"virtual_ip": "100.64.10.1", "online": False},  # primary offline -> triggers failover
+            {"virtual_ip": "100.64.10.2", "online": True},
+        ],
+    )
+    # Bypass ALWAYS wins even with exit node active
+    assert router.resolve_domain_route("relay.hostnet.space")["action"] == "bypass"
+    assert router.resolve_domain_route("desk.hostnet.space")["action"] == "bypass"
+    # Primary offline -> automatic failover to backup_ip
+    erp = router.resolve_domain_route("erp.company.ua")
+    assert erp["action"] == "tunnel" and erp["next_hop"] == "100.64.10.2" and erp["failover"] is True
+    # Wildcard match
+    sub = router.resolve_domain_route("api.internal.ua")
+    assert sub["action"] == "tunnel" and sub["next_hop"] == "100.64.10.2"
+    # Subnet match
+    sn = router.resolve_ip_route("192.168.10.45")
+    assert sn["action"] == "tunnel" and sn["kind"] == "subnet" and sn["next_hop"] == "100.64.10.2"
+    # Exit fallback
+    ex = router.resolve_domain_route("example.org")
+    assert ex["action"] == "tunnel" and ex["kind"] == "exit" and ex["next_hop"] == "100.64.10.2"
+
+    # Self-loop guard: exit node never gets its own 0.0.0.0/0 route
+    gw_router = VrfRouterTable(self_device_id="100000001")
+    gw_router.update(
+        [{"kind": "exit", "target": "0.0.0.0/0", "primary_device_id": "100000001", "primary_ip": "100.64.10.1"}],
+        peers=[{"virtual_ip": "100.64.10.1", "online": True}],
+    )
+    assert gw_router.resolve_domain_route("example.org")["action"] == "direct"
+
+    # 4. Live UDP FQDN DNS proxy triggers /32 route discovery ONLY for tunneled domains
+    upstream_sock = _sock.socket(_sock.AF_INET, _sock.SOCK_DGRAM)
+    upstream_sock.bind(("127.0.0.1", 0))
+    upstream_port = upstream_sock.getsockname()[1]
+    stop_up = threading.Event()
+
+    def _fake_upstream() -> None:
+        upstream_sock.settimeout(0.2)
+        while not stop_up.is_set():
+            try:
+                q, addr = upstream_sock.recvfrom(2048)
+            except _sock.timeout:
+                continue
+            except OSError:
+                break
+            ans = build_dns_a_response(q, ["203.0.113.77"])
+            upstream_sock.sendto(ans, addr)
+
+    up_thread = threading.Thread(target=_fake_upstream, daemon=True)
+    up_thread.start()
+    discovered = []
+    proxy = FqdnDnsProxy(
+        router=router,
+        listen_host="127.0.0.1",
+        listen_port=0,
+        upstream=("127.0.0.1", upstream_port),
+        on_route_discovered=lambda ip, nh, dom: discovered.append((ip, nh, dom)),
+    )
+    proxy.start()
+    try:
+        cli = _sock.socket(_sock.AF_INET, _sock.SOCK_DGRAM)
+        cli.settimeout(2.0)
+        # Bypassed domain -> NO dynamic route injected
+        cli.sendto(build_dns_query(1, "relay.hostnet.space"), ("127.0.0.1", proxy.bound_port))
+        resp_bp, _ = cli.recvfrom(2048)
+        assert parse_dns_a_answers(resp_bp)[1] == ["203.0.113.77"]
+        assert discovered == []
+
+        # Tunneled domain -> dynamic /32 route injected pointing to backup failover IP
+        cli.sendto(build_dns_query(2, "erp.company.ua"), ("127.0.0.1", proxy.bound_port))
+        resp_ok, _ = cli.recvfrom(2048)
+        assert parse_dns_a_answers(resp_ok)[1] == ["203.0.113.77"]
+        assert ("203.0.113.77", "100.64.10.2", "erp.company.ua") in discovered
+        cli.close()
+    finally:
+        proxy.stop()
+        stop_up.set()
+        upstream_sock.close()
+        up_thread.join(timeout=1.5)
+
+
+def test_lanrelay_web_cabinet_groups_and_vrf_e2e(tmp_path: Path):
+    """Перевіряє вкладку LanRelay в account.php (CRUD груп, Join-код, учасники, VRF маршрути)."""
+    import http.server
+    import re
+    import threading
+    import urllib.parse
+
+    root = Path(__file__).resolve().parent.parent
+    site = tmp_path / "site"
+    shutil.copytree(root / "web_site", site)
+    storage = site / "storage"
+    storage.mkdir(exist_ok=True)
+    db_file = storage / "landesk.sqlite"
+    queue_dir = storage / "relay_queue"
+    queue_dir.mkdir(exist_ok=True)
+    token = "tok_lanrelay_web_test"
+    db_php = str((site / "lib" / "db.php")).replace("\\", "/")
+
+    # Mock Go LanRelay backend
+    groups_state = {}
+
+    class _MockGoLanRelay(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def _send(self, code: int, obj: dict):
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> dict:
+            ln = int(self.headers.get("Content-Length") or "0")
+            if ln <= 0:
+                return {}
+            return json.loads(self.rfile.read(ln).decode("utf-8"))
+
+        def do_GET(self):
+            if self.headers.get("X-Relay-Token") != token:
+                return self._send(403, {"ok": False, "error": "Forbidden"})
+            parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path == "/lanrelay/groups":
+                qs = urllib.parse.parse_qs(parsed.query)
+                owner = (qs.get("owner") or [""])[0]
+                out = [g for g in groups_state.values() if not owner or g["owner"] == owner]
+                return self._send(200, {"ok": True, "groups": out})
+            return self._send(200, {"ok": True, "online": {}})
+
+        def do_POST(self):
+            if self.headers.get("X-Relay-Token") != token:
+                return self._send(403, {"ok": False, "error": "Forbidden"})
+            parsed = urllib.parse.urlsplit(self.path)
+            data = self._read_json()
+            if parsed.path == "/lanrelay/groups":
+                gid = "grp1"
+                g = {
+                    "id": gid,
+                    "name": data["name"],
+                    "owner": data["owner"],
+                    "mode": data.get("mode", "mesh"),
+                    "join_code": "LD-ABCD-1234",
+                    "members_info": [
+                        {"device_id": "111222333", "hostname": "GW-PC", "virtual_ip": "100.64.20.1", "role": "admin", "online": True, "is_gateway": True},
+                        {"device_id": "444555666", "hostname": "OFFICE-2", "virtual_ip": "100.64.20.2", "role": "member", "online": False, "is_gateway": False},
+                    ],
+                    "routes": [],
+                }
+                groups_state[gid] = g
+                return self._send(200, {"ok": True, "group": g})
+            if parsed.path.endswith("/regenerate-code"):
+                gid = parsed.path.split("/")[3]
+                groups_state[gid]["join_code"] = "LD-WXYZ-9876"
+                return self._send(200, {"ok": True, "group": groups_state[gid]})
+            if parsed.path.endswith("/member-role"):
+                gid = parsed.path.split("/")[3]
+                for mv in groups_state[gid]["members_info"]:
+                    if mv["device_id"] == data["device_id"]:
+                        mv["role"] = data["role"]
+                return self._send(200, {"ok": True, "group": groups_state[gid]})
+            if parsed.path == "/lanrelay/leave":
+                gid = data["group_id"]
+                groups_state[gid]["members_info"] = [
+                    m for m in groups_state[gid]["members_info"] if m["device_id"] != data["device_id"]
+                ]
+                return self._send(200, {"ok": True})
+            return self._send(404, {"ok": False})
+
+        def do_PUT(self):
+            if self.headers.get("X-Relay-Token") != token:
+                return self._send(403, {"ok": False, "error": "Forbidden"})
+            parsed = urllib.parse.urlsplit(self.path)
+            data = self._read_json()
+            if parsed.path.endswith("/routes"):
+                gid = parsed.path.split("/")[3]
+                groups_state[gid]["routes"] = data["routes"]
+                return self._send(200, {"ok": True, "group": groups_state[gid]})
+            gid = parsed.path.split("/")[3]
+            groups_state[gid]["name"] = data["name"]
+            groups_state[gid]["mode"] = data["mode"]
+            return self._send(200, {"ok": True, "group": groups_state[gid]})
+
+        def do_DELETE(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            gid = parsed.path.split("/")[3]
+            groups_state.pop(gid, None)
+            return self._send(200, {"ok": True})
+
+    mock_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockGoLanRelay)
+    mock_port = mock_srv.server_address[1]
+    mock_thread = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+    mock_thread.start()
+
+    adm_hash = subprocess.check_output(
+        ["php", "-r", "echo password_hash('AdminPass!1', PASSWORD_DEFAULT);"], text=True
+    ).strip()
+    cfg_php = (
+        "<?php\nreturn [\n"
+        "  'db_driver' => 'sqlite',\n"
+        f"  'sqlite_path' => {json.dumps(str(db_file))},\n"
+        "  'site_title' => 'desk.hostnet.space',\n"
+        "  'admin_user' => 'admin',\n"
+        f"  'admin_pass_hash' => '{adm_hash}',\n"
+        f"  'relay_secret' => {json.dumps(token)},\n"
+        f"  'relay_storage' => {json.dumps(str(queue_dir))},\n"
+        f"  'external_relay_url' => 'http://127.0.0.1:{mock_port}',\n"
+        "  'room_ttl_sec' => 45,\n"
+        "  'session_ttl_sec' => 120,\n"
+        "];\n"
+    )
+    (storage / "config.php").write_text(cfg_php, encoding="utf-8")
+    (storage / "installed.lock").write_text("ok", encoding="utf-8")
+    subprocess.run(
+        ["php", "-r", f"define('LANDESK_APP', true); require '{db_php}'; ld_init_schema(ld_pdo(), 'sqlite');"],
+        check=True,
+    )
+
+    php_port = _free_port()
+    proc = subprocess.Popen(
+        ["php", "-S", f"127.0.0.1:{php_port}", "-t", str(site)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    base_url = f"http://127.0.0.1:{php_port}"
+    acc_url = f"{base_url}/account.php"
+    api = CloudApiClient(f"{base_url}/api.php", token)
+
+    def _web_post(opener, fields: dict) -> str:
+        req = urllib.request.Request(
+            acc_url,
+            data=urllib.parse.urlencode(fields).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with opener.open(req, timeout=5.0) as resp:
+            return resp.read().decode("utf-8")
+
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                api.get_captcha()
+                break
+            except Exception:
+                time.sleep(0.1)
+
+        q, cap_tok = api.get_captcha()
+        api.register("netadmin", "net@example.com", "NetPass123", cap_tok, _solve_math(q))
+        conn = sqlite3.connect(str(db_file))
+        try:
+            vcode = conn.execute("SELECT verify_code FROM users WHERE username = 'netadmin'").fetchone()[0]
+        finally:
+            conn.close()
+        api.verify("netadmin", vcode)
+
+        op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+        html = _web_post(op, {"act": "login", "login": "netadmin", "password": "NetPass123"})
+        assert "admin.php" not in html
+        assert "tab=lanrelay" in html
+        csrf = re.search(r'name="csrf"\s+value="([^"]+)"', html).group(1)
+
+        # Create group
+        html = _web_post(op, {"csrf": csrf, "act": "lr_create_group", "name": "Kyiv-LAN", "mode": "mesh"})
+        assert "Kyiv-LAN" in html
+        assert "LD-ABCD-1234" in html
+        assert "100.64.20.1" in html
+        assert "*.hostnet.space" in html
+        assert "GW-PC" in html
+        # No backend jargon leaked
+        for forbidden in ("hestiacp", "x-relay-token", "relay.php", "admin.php"):
+            assert forbidden not in html.lower()
+
+        # Regenerate join code
+        html = _web_post(op, {"csrf": csrf, "act": "lr_regen_code", "group_id": "grp1"})
+        assert "LD-WXYZ-9876" in html
+
+        # Add VRF domain route
+        html = _web_post(
+            op,
+            {
+                "csrf": csrf,
+                "act": "lr_save_routes",
+                "group_id": "grp1",
+                "route_op": "add",
+                "routes_json": "[]",
+                "new_kind": "domain",
+                "new_target": "erp.company.ua",
+                "new_primary": "111222333",
+                "new_backup": "444555666",
+            },
+        )
+        assert "erp.company.ua" in html
+        assert len(groups_state["grp1"]["routes"]) == 1
+
+        # Delete group
+        html = _web_post(op, {"csrf": csrf, "act": "lr_delete_group", "group_id": "grp1"})
+        assert "grp1" not in groups_state
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        mock_srv.shutdown()
+        mock_srv.server_close()
+        mock_thread.join(timeout=1.5)
+
+
+def test_lanrelay_dialog_headless_smoke(tmp_path: Path):
+    """Smoke-тест діалогу LanRelayDialog та кнопки 🌐 в Admin і Client-Only режимах."""
+    from landesk.lanrelay import LanRelaySnapshot
+    from landesk.ui.lanrelay_dialog import LanRelayDialog
+    from landesk.ui.main_window import MainWindow
+
+    for client_only in (False, True):
+        win = MainWindow(
+            data_dir=tmp_path / f"lr_ui_{int(client_only)}",
+            enable_tray=False,
+            port_override=0,
+            client_only=client_only,
+        )
+        try:
+            win.withdraw()
+            assert win.lanrelay_btn is not None
+            fake_snap = LanRelaySnapshot(
+                virtual_ip="100.64.55.77",
+                tunnel_state="stopped",
+                groups=[{"id": "g1", "name": "Office", "mode": "mesh"}],
+                peers=[{"device_id": "111222333", "hostname": "PC-1", "virtual_ip": "100.64.55.88", "online": True, "is_gateway": True, "group_ids": ["g1"]}],
+                vrf_routes=[{"kind": "domain", "target": "erp.company.ua", "primary_ip": "100.64.55.88"}],
+                bypass_domains=["*.hostnet.space"],
+            )
+            win.lanrelay_agent.refresh_now = lambda: fake_snap
+            win.lanrelay_agent.snapshot = lambda: fake_snap
+            dlg = LanRelayDialog(win)
+            dlg.render_snapshot(fake_snap)
+            win.update()
+            assert "100.64.55.77" in dlg.ip_lbl.cget("text")
+            dlg.destroy()
+        finally:
+            win.quit_app()
+
+
+
 
 
 

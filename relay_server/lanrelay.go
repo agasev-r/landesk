@@ -30,6 +30,8 @@ type DeviceRecord struct {
 	LocalIP     string `json:"local_ip"`
 	ClientIP    string `json:"client_ip"`
 	Version     string `json:"version"`
+	PubKey      string `json:"pub_key,omitempty"`
+	IsGateway   bool   `json:"is_gateway,omitempty"`
 	UDPEndpoint string `json:"udp_endpoint,omitempty"`
 	UDPSeenAt   int64  `json:"udp_seen_at,omitempty"`
 	Blocked     bool   `json:"blocked"`
@@ -263,6 +265,51 @@ func (s *LanRelayStore) UpdateUDPEndpoint(deviceID, endpoint string) DeviceRecor
 	return *d
 }
 
+func (s *LanRelayStore) SetDeviceKey(deviceID, pubKey, hostname, localIP string, hasGateway, isGateway bool) (DeviceRecord, bool) {
+	normID := normalizeRoomID(deviceID)
+	now := time.Now().Unix()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	dirty := false
+	d, ok := s.devices[normID]
+	if !ok {
+		vip := s.allocateUniqueIPLocked()
+		d = &DeviceRecord{
+			DeviceID:  normID,
+			VirtualIP: vip,
+			LastSeen:  now,
+		}
+		s.devices[normID] = d
+		if vip != "" {
+			s.ipToID[vip] = normID
+		}
+		dirty = true
+	}
+	pubKey = strings.TrimSpace(pubKey)
+	if pubKey != "" && d.PubKey != pubKey {
+		d.PubKey = pubKey
+		dirty = true
+	}
+	if hostname != "" && d.Hostname != hostname {
+		d.Hostname = hostname
+		dirty = true
+	}
+	if localIP != "" && d.LocalIP != localIP {
+		d.LocalIP = localIP
+		dirty = true
+	}
+	if hasGateway && d.IsGateway != isGateway {
+		d.IsGateway = isGateway
+		dirty = true
+	}
+	d.LastSeen = now
+	if dirty {
+		_ = s.saveLocked()
+	}
+	return *d, !ok
+}
+
 func (s *LanRelayStore) GetDevice(deviceID string) (DeviceRecord, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -430,6 +477,173 @@ func (s *LanRelayStore) ListGroups(ownerFilter string) []Group {
 	return out
 }
 
+type GroupMemberView struct {
+	DeviceID  string `json:"device_id"`
+	Hostname  string `json:"hostname"`
+	VirtualIP string `json:"virtual_ip"`
+	Role      string `json:"role"`
+	Online    bool   `json:"online"`
+	IsGateway bool   `json:"is_gateway,omitempty"`
+	JoinedAt  int64  `json:"joined_at"`
+	Approved  bool   `json:"approved"`
+}
+
+type GroupDetailed struct {
+	Group
+	MembersInfo []GroupMemberView `json:"members_info"`
+}
+
+func (s *LanRelayStore) ListGroupsDetailed(ownerFilter string, isOnline func(string) bool) []GroupDetailed {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ownerFilter = strings.TrimSpace(ownerFilter)
+	out := make([]GroupDetailed, 0, len(s.groups))
+	for _, g := range s.groups {
+		if ownerFilter != "" && g.Owner != ownerFilter {
+			continue
+		}
+		cp := cloneGroup(g)
+		ids := make([]string, 0, len(g.Members))
+		for id := range g.Members {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		info := make([]GroupMemberView, 0, len(ids))
+		for _, id := range ids {
+			gm := g.Members[id]
+			mv := GroupMemberView{
+				DeviceID: id,
+				Role:     gm.Role,
+				JoinedAt: gm.JoinedAt,
+				Approved: gm.Approved,
+			}
+			if d, ok := s.devices[id]; ok {
+				mv.Hostname = d.Hostname
+				mv.VirtualIP = d.VirtualIP
+				mv.IsGateway = d.IsGateway
+				if isOnline != nil && !d.Blocked {
+					mv.Online = isOnline(id)
+				}
+			}
+			info = append(info, mv)
+		}
+		out = append(out, GroupDetailed{
+			Group:       cp,
+			MembersInfo: info,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Created < out[j].Created
+	})
+	return out
+}
+
+func (s *LanRelayStore) CheckGroupOwner(groupID, owner string) error {
+	owner = strings.TrimSpace(owner)
+	if owner == "" {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	g, ok := s.groups[groupID]
+	if !ok {
+		return fmt.Errorf("group not found")
+	}
+	if g.Owner != owner {
+		return fmt.Errorf("forbidden")
+	}
+	return nil
+}
+
+func (s *LanRelayStore) UpdateGroup(groupID, name, mode string) (Group, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g, ok := s.groups[groupID]
+	if !ok {
+		return Group{}, fmt.Errorf("group not found")
+	}
+	name = strings.TrimSpace(name)
+	if name != "" {
+		g.Name = name
+	}
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode != "" {
+		if mode != "mesh" && mode != "admin_only" {
+			return Group{}, fmt.Errorf("invalid mode")
+		}
+		g.Mode = mode
+	}
+	if err := s.saveLocked(); err != nil {
+		return Group{}, err
+	}
+	return cloneGroup(g), nil
+}
+
+func (s *LanRelayStore) DeleteGroup(groupID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g, ok := s.groups[groupID]
+	if !ok {
+		return fmt.Errorf("group not found")
+	}
+	if g.JoinCode != "" {
+		delete(s.joinIdx, strings.ToUpper(g.JoinCode))
+	}
+	delete(s.groups, groupID)
+	return s.saveLocked()
+}
+
+func (s *LanRelayStore) RegenerateJoinCode(groupID string) (Group, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g, ok := s.groups[groupID]
+	if !ok {
+		return Group{}, fmt.Errorf("group not found")
+	}
+	oldCode := strings.ToUpper(g.JoinCode)
+	code := generateJoinCode()
+	for {
+		_, exists := s.joinIdx[code]
+		if !exists && code != oldCode {
+			break
+		}
+		code = generateJoinCode()
+	}
+	if oldCode != "" {
+		delete(s.joinIdx, oldCode)
+	}
+	g.JoinCode = code
+	s.joinIdx[code] = groupID
+	if err := s.saveLocked(); err != nil {
+		return Group{}, err
+	}
+	return cloneGroup(g), nil
+}
+
+func (s *LanRelayStore) SetMemberRole(groupID, deviceID, role string) (Group, error) {
+	normID := normalizeRoomID(deviceID)
+	role = strings.ToLower(strings.TrimSpace(role))
+	if role != "admin" && role != "member" {
+		return Group{}, fmt.Errorf("invalid role")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g, ok := s.groups[groupID]
+	if !ok {
+		return Group{}, fmt.Errorf("group not found")
+	}
+	m, exists := g.Members[normID]
+	if !exists {
+		return Group{}, fmt.Errorf("member not found")
+	}
+	m.Role = role
+	g.Members[normID] = m
+	if err := s.saveLocked(); err != nil {
+		return Group{}, err
+	}
+	return cloneGroup(g), nil
+}
+
 func (s *LanRelayStore) JoinGroup(deviceID, joinCode, role string) (Group, DeviceRecord, error) {
 	normID := normalizeRoomID(deviceID)
 	if !validateRoom(normID) {
@@ -577,6 +791,8 @@ type PeerView struct {
 	Hostname    string   `json:"hostname"`
 	VirtualIP   string   `json:"virtual_ip"`
 	Online      bool     `json:"online"`
+	PubKey      string   `json:"pub_key,omitempty"`
+	IsGateway   bool     `json:"is_gateway,omitempty"`
 	UDPEndpoint string   `json:"udp_endpoint,omitempty"`
 	GroupIDs    []string `json:"group_ids"`
 }
@@ -719,6 +935,8 @@ func (s *LanRelayStore) BuildDeviceConfig(deviceID string, isOnline func(string)
 			Hostname:    pd.Hostname,
 			VirtualIP:   pd.VirtualIP,
 			Online:      online,
+			PubKey:      pd.PubKey,
+			IsGateway:   pd.IsGateway,
 			UDPEndpoint: pd.UDPEndpoint,
 			GroupIDs:    gids,
 		})
@@ -754,8 +972,99 @@ func (h *RelayHub) handleLanRelay(w http.ResponseWriter, r *http.Request) {
 		owner := r.URL.Query().Get("owner")
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"ok":     true,
-			"groups": h.store.ListGroups(owner),
+			"groups": h.store.ListGroupsDetailed(owner, h.IsRoomOnline),
 		})
+
+	case strings.HasPrefix(sub, "groups/") && !strings.Contains(strings.TrimPrefix(sub, "groups/"), "/") && r.Method == http.MethodPut:
+		gid := strings.TrimPrefix(sub, "groups/")
+		if err := h.store.CheckGroupOwner(gid, r.URL.Query().Get("owner")); err != nil {
+			code := http.StatusNotFound
+			if err.Error() == "forbidden" {
+				code = http.StatusForbidden
+			}
+			writeJSON(w, code, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		var req struct {
+			Name string `json:"name"`
+			Mode string `json:"mode"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid JSON"})
+			return
+		}
+		g, err := h.store.UpdateGroup(gid, req.Name, req.Mode)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "group": g})
+
+	case strings.HasPrefix(sub, "groups/") && !strings.Contains(strings.TrimPrefix(sub, "groups/"), "/") && r.Method == http.MethodDelete:
+		gid := strings.TrimPrefix(sub, "groups/")
+		if err := h.store.CheckGroupOwner(gid, r.URL.Query().Get("owner")); err != nil {
+			code := http.StatusNotFound
+			if err.Error() == "forbidden" {
+				code = http.StatusForbidden
+			}
+			writeJSON(w, code, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		if err := h.store.DeleteGroup(gid); err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
+
+	case strings.HasPrefix(sub, "groups/") && strings.HasSuffix(sub, "/regenerate-code") && r.Method == http.MethodPost:
+		gid := strings.TrimSuffix(strings.TrimPrefix(sub, "groups/"), "/regenerate-code")
+		if gid == "" || strings.Contains(gid, "/") {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid group_id"})
+			return
+		}
+		if err := h.store.CheckGroupOwner(gid, r.URL.Query().Get("owner")); err != nil {
+			code := http.StatusNotFound
+			if err.Error() == "forbidden" {
+				code = http.StatusForbidden
+			}
+			writeJSON(w, code, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		g, err := h.store.RegenerateJoinCode(gid)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "group": g})
+
+	case strings.HasPrefix(sub, "groups/") && strings.HasSuffix(sub, "/member-role") && r.Method == http.MethodPost:
+		gid := strings.TrimSuffix(strings.TrimPrefix(sub, "groups/"), "/member-role")
+		if gid == "" || strings.Contains(gid, "/") {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid group_id"})
+			return
+		}
+		if err := h.store.CheckGroupOwner(gid, r.URL.Query().Get("owner")); err != nil {
+			code := http.StatusNotFound
+			if err.Error() == "forbidden" {
+				code = http.StatusForbidden
+			}
+			writeJSON(w, code, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		var req struct {
+			DeviceID string `json:"device_id"`
+			Role     string `json:"role"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid JSON"})
+			return
+		}
+		g, err := h.store.SetMemberRole(gid, req.DeviceID, req.Role)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "group": g})
 
 	case sub == "join" && r.Method == http.MethodPost:
 		var req struct {
@@ -783,6 +1092,14 @@ func (h *RelayHub) handleLanRelay(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid JSON"})
 			return
 		}
+		if err := h.store.CheckGroupOwner(req.GroupID, r.URL.Query().Get("owner")); err != nil {
+			code := http.StatusNotFound
+			if err.Error() == "forbidden" {
+				code = http.StatusForbidden
+			}
+			writeJSON(w, code, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
 		if err := h.store.LeaveGroup(req.DeviceID, req.GroupID); err != nil {
 			writeJSON(w, http.StatusNotFound, map[string]interface{}{"ok": false, "error": err.Error()})
 			return
@@ -793,6 +1110,14 @@ func (h *RelayHub) handleLanRelay(w http.ResponseWriter, r *http.Request) {
 		gid := strings.TrimSuffix(strings.TrimPrefix(sub, "groups/"), "/routes")
 		if gid == "" || strings.Contains(gid, "/") {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid group_id"})
+			return
+		}
+		if err := h.store.CheckGroupOwner(gid, r.URL.Query().Get("owner")); err != nil {
+			code := http.StatusNotFound
+			if err.Error() == "forbidden" {
+				code = http.StatusForbidden
+			}
+			writeJSON(w, code, map[string]interface{}{"ok": false, "error": err.Error()})
 			return
 		}
 		var req struct {
@@ -808,6 +1133,31 @@ func (h *RelayHub) handleLanRelay(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "group": g})
+
+	case strings.HasPrefix(sub, "device/") && strings.HasSuffix(sub, "/key") && r.Method == http.MethodPost:
+		devID := strings.TrimSuffix(strings.TrimPrefix(sub, "device/"), "/key")
+		normID := normalizeRoomID(devID)
+		if !validateRoom(normID) {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid device_id"})
+			return
+		}
+		var req struct {
+			PubKey    string `json:"pub_key"`
+			Hostname  string `json:"hostname"`
+			LocalIP   string `json:"local_ip"`
+			IsGateway *bool  `json:"is_gateway"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid JSON"})
+			return
+		}
+		hasGw := req.IsGateway != nil
+		gwVal := false
+		if hasGw {
+			gwVal = *req.IsGateway
+		}
+		rec, _ := h.store.SetDeviceKey(normID, req.PubKey, req.Hostname, req.LocalIP, hasGw, gwVal)
+		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "device": rec})
 
 	case strings.HasPrefix(sub, "device/") && strings.HasSuffix(sub, "/config") && r.Method == http.MethodGet:
 		devID := strings.TrimSuffix(strings.TrimPrefix(sub, "device/"), "/config")

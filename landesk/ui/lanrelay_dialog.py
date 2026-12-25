@@ -1,0 +1,343 @@
+"""Диалог управления виртуальной сетью LanRelay (100.64.0.0/10, Join-код, пиры, VRF)."""
+
+from __future__ import annotations
+
+import threading
+from tkinter import messagebox
+from typing import TYPE_CHECKING, Dict, List
+
+import customtkinter as ctk
+
+from ..assets_util import apply_window_icon
+from ..i18n import t
+from ..input_ctrl import set_clipboard_text
+from ..lanrelay import LanRelayError, LanRelaySnapshot
+from . import theme
+
+if TYPE_CHECKING:
+    from .main_window import MainWindow
+
+
+class LanRelayDialog(ctk.CTkToplevel):
+    """Окно управления LanRelay: постоянный IP, тунель, Join-код, список пиров и VRF."""
+
+    def __init__(self, master: "MainWindow") -> None:
+        super().__init__(master)
+        self._app = master
+        self._agent = master.lanrelay_agent
+
+        self.title(t("lr_title"))
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+        w = min(600, max(440, sw - 60))
+        h = min(650, max(480, sh - 80))
+        self.geometry(f"{w}x{h}")
+        self.minsize(420, 440)
+        self.configure(fg_color=theme.BG_APP)
+        self.transient(master)
+        apply_window_icon(self)
+
+        self._closed = False
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        self._build_ui()
+        self.render_snapshot(self._agent.snapshot())
+        self.after(50, self._refresh_async)
+
+    def _on_close(self) -> None:
+        self._closed = True
+        self.destroy()
+
+    def destroy(self) -> None:
+        self._closed = True
+        super().destroy()
+
+    def _post_ui(self, fn) -> None:
+        if self._closed:
+            return
+        self._app._enqueue_ui(lambda: fn() if not self._closed else None)
+
+    def _build_ui(self) -> None:
+        wrap = ctk.CTkFrame(self, fg_color="transparent")
+        wrap.pack(fill="both", expand=True, padx=14, pady=12)
+
+        # Заголовок
+        hdr = ctk.CTkFrame(wrap, fg_color="transparent")
+        hdr.pack(fill="x", pady=(0, 8))
+        title_col = ctk.CTkFrame(hdr, fg_color="transparent")
+        title_col.pack(side="left", fill="x", expand=True)
+        ctk.CTkLabel(title_col, text=t("lr_title"), font=theme.font_title(16), text_color=theme.TEXT_PRIMARY).pack(anchor="w")
+        ctk.CTkLabel(title_col, text=t("lr_subtitle"), font=theme.font_body(10), text_color=theme.TEXT_SECONDARY, wraplength=440, justify="left").pack(anchor="w")
+        ctk.CTkButton(hdr, text=t("lr_refresh"), width=88, height=28, **theme.secondary_btn_style(), font=theme.font_body(11, bold=True), command=self._refresh_async).pack(side="right")
+
+        # Карточка IP + Тунель
+        ip_card = ctk.CTkFrame(wrap, fg_color=theme.BG_CARD, corner_radius=10, border_width=1, border_color=theme.BORDER_SUBTLE)
+        ip_card.pack(fill="x", pady=(0, 8))
+
+        ctk.CTkLabel(ip_card, text=t("lr_my_ip"), font=theme.font_body(9, bold=True), text_color=theme.RELAY_TEXT).pack(anchor="w", padx=12, pady=(8, 3))
+        ip_row = ctk.CTkFrame(ip_card, fg_color=theme.ID_CARD_BG, corner_radius=8, border_width=1, border_color=theme.ID_CARD_BORDER)
+        ip_row.pack(fill="x", padx=12, pady=(0, 6))
+        self.ip_lbl = ctk.CTkLabel(ip_row, text=t("lr_ip_pending"), font=theme.font_mono(18), text_color=theme.ACCENT)
+        self.ip_lbl.pack(side="left", padx=12, pady=6)
+        ctk.CTkButton(ip_row, text=t("copy"), width=62, height=26, **theme.secondary_btn_style(), font=theme.font_body(10, bold=True), command=self._copy_ip).pack(side="right", padx=8)
+
+        ctrl_row = ctk.CTkFrame(ip_card, fg_color="transparent")
+        ctrl_row.pack(fill="x", padx=12, pady=(0, 6))
+        self.state_lbl = ctk.CTkLabel(ctrl_row, text=t("lr_tunnel_off"), font=theme.font_body(11, bold=True), text_color=theme.TEXT_SECONDARY)
+        self.state_lbl.pack(side="left")
+        self.tunnel_btn = ctk.CTkButton(
+            ctrl_row,
+            text=t("lr_tunnel_start"),
+            width=142,
+            height=28,
+            fg_color=theme.ACCENT,
+            hover_color=theme.ACCENT_HOVER,
+            text_color="white",
+            corner_radius=7,
+            font=theme.font_body(11, bold=True),
+            command=self._toggle_tunnel,
+        )
+        self.tunnel_btn.pack(side="right")
+
+        self.gw_var = ctk.BooleanVar(value=bool(self._app.config.lanrelay_is_gateway))
+        ctk.CTkCheckBox(
+            ip_card,
+            text=t("lr_gateway_chk"),
+            variable=self.gw_var,
+            checkbox_width=16,
+            checkbox_height=16,
+            font=theme.font_body(11),
+            text_color=theme.TEXT_PRIMARY,
+            command=self._on_gateway_toggle,
+        ).pack(anchor="w", padx=12, pady=(0, 6))
+
+        self.err_lbl = ctk.CTkLabel(ip_card, text="", font=theme.font_body(10), text_color=theme.DANGER, wraplength=540, justify="left")
+        self.err_lbl.pack(anchor="w", padx=12, pady=(0, 6))
+
+        # Карточка Join-кода
+        join_card = ctk.CTkFrame(wrap, fg_color=theme.BG_CARD, corner_radius=10, border_width=1, border_color=theme.BORDER_SUBTLE)
+        join_card.pack(fill="x", pady=(0, 8))
+        ctk.CTkLabel(join_card, text=t("lr_join_heading"), font=theme.font_body(9, bold=True), text_color=theme.TEXT_SECONDARY).pack(anchor="w", padx=12, pady=(8, 4))
+        jrow = ctk.CTkFrame(join_card, fg_color="transparent")
+        jrow.pack(fill="x", padx=12, pady=(0, 9))
+        self.join_entry = ctk.CTkEntry(jrow, placeholder_text=t("lr_join_ph"), height=30, font=theme.font_mono(13), **theme.entry_style())
+        self.join_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.join_entry.bind("<Return>", lambda _e: self._join_group())
+        ctk.CTkButton(
+            jrow,
+            text=t("lr_join_btn"),
+            width=112,
+            height=30,
+            fg_color=theme.ACCENT,
+            hover_color=theme.ACCENT_HOVER,
+            text_color="white",
+            corner_radius=7,
+            font=theme.font_body(11, bold=True),
+            command=self._join_group,
+        ).pack(side="right")
+
+        # Прокручувана зона груп, пиров и VRF
+        self.scroll = ctk.CTkScrollableFrame(wrap, fg_color="transparent")
+        self.scroll.pack(fill="both", expand=True)
+
+        self.groups_lbl = ctk.CTkLabel(self.scroll, text=t("lr_groups_heading"), font=theme.font_body(10, bold=True), text_color=theme.TEXT_SECONDARY)
+        self.groups_lbl.pack(anchor="w", pady=(2, 4))
+        self.groups_box = ctk.CTkFrame(self.scroll, fg_color="transparent")
+        self.groups_box.pack(fill="x", pady=(0, 10))
+
+        self.vrf_lbl = ctk.CTkLabel(self.scroll, text=t("lr_vrf_heading"), font=theme.font_body(10, bold=True), text_color=theme.TEXT_SECONDARY)
+        self.vrf_lbl.pack(anchor="w", pady=(2, 4))
+        self.vrf_box = ctk.CTkFrame(self.scroll, fg_color="transparent")
+        self.vrf_box.pack(fill="x", pady=(0, 6))
+
+        self.bypass_lbl = ctk.CTkLabel(wrap, text="", font=theme.font_body(10), text_color=theme.SUCCESS)
+        self.bypass_lbl.pack(anchor="w", pady=(4, 0))
+
+    def _copy_ip(self) -> None:
+        vip = self._agent.snapshot().virtual_ip
+        if vip:
+            set_clipboard_text(vip)
+            self._app._flash_status(f"{t('copied')} {vip}")
+
+    def _on_gateway_toggle(self) -> None:
+        val = bool(self.gw_var.get())
+        self._app.config.lanrelay_is_gateway = val
+        self._app.config.save()
+        self._agent.set_gateway(val)
+
+    def _refresh_async(self) -> None:
+        def worker() -> None:
+            snap = self._agent.refresh_now()
+            self._post_ui(lambda s=snap: self._safe_render(s))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _safe_render(self, snap: LanRelaySnapshot) -> None:
+        if not self._closed and self.winfo_exists():
+            self.render_snapshot(snap)
+
+    def _toggle_tunnel(self) -> None:
+        snap = self._agent.snapshot()
+        if snap.tunnel_state == "active":
+            self._agent.stop_tunnel()
+            self._app.config.lanrelay_enabled = False
+            self._app.config.save()
+            self.render_snapshot(self._agent.snapshot())
+            return
+
+        self.tunnel_btn.configure(state="disabled")
+
+        def worker() -> None:
+            ok, err = self._agent.start_tunnel()
+            if ok:
+                self._app.config.lanrelay_enabled = True
+                self._app.config.save()
+            s = self._agent.snapshot()
+
+            def ui() -> None:
+                if not self.winfo_exists():
+                    return
+                self.tunnel_btn.configure(state="normal")
+                self.render_snapshot(s)
+                if not ok and err:
+                    low = err.lower()
+                    if "administrator" in low or "access" in low:
+                        messagebox.showwarning(t("warning"), t("lr_admin_needed"), parent=self)
+
+            self._post_ui(ui)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _join_group(self) -> None:
+        code = self.join_entry.get().strip().upper()
+        if not code:
+            return
+
+        def worker() -> None:
+            try:
+                res = self._agent.join_group(code)
+                gname = str((res.get("group") or {}).get("name") or code)
+
+                def ok_ui() -> None:
+                    if not self.winfo_exists():
+                        return
+                    self.join_entry.delete(0, "end")
+                    messagebox.showinfo(t("ok"), t("lr_join_ok", name=gname), parent=self)
+                    self.render_snapshot(self._agent.snapshot())
+
+                self._post_ui(ok_ui)
+            except LanRelayError as exc:
+                msg = str(exc)
+                self._post_ui(lambda m=msg: messagebox.showerror(t("error"), t("lr_join_err", err=m), parent=self) if self.winfo_exists() else None)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _leave_group(self, gid: str, name: str) -> None:
+        if not messagebox.askyesno(t("warning"), t("lr_leave_confirm", name=name), parent=self):
+            return
+
+        def worker() -> None:
+            try:
+                self._agent.leave_group(gid)
+            except Exception:
+                pass
+            snap = self._agent.snapshot()
+            self._post_ui(lambda s=snap: self._safe_render(s))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def render_snapshot(self, snap: LanRelaySnapshot) -> None:
+        self.ip_lbl.configure(text=snap.virtual_ip or t("lr_ip_pending"))
+        if snap.tunnel_state == "active":
+            self.state_lbl.configure(text=t("lr_tunnel_on"), text_color=theme.SUCCESS)
+            self.tunnel_btn.configure(text=t("lr_tunnel_stop"), fg_color=theme.DANGER, hover_color=theme.DANGER_HOVER)
+        else:
+            self.state_lbl.configure(text=t("lr_tunnel_off"), text_color=theme.TEXT_SECONDARY)
+            self.tunnel_btn.configure(text=t("lr_tunnel_start"), fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER)
+
+        self.err_lbl.configure(text=snap.last_error or "")
+        domains = ", ".join(snap.bypass_domains or ["*.hostnet.space"])
+        self.bypass_lbl.configure(text=f"🛡 {t('lr_bypass_badge', domains=domains)}")
+
+        # Очистка списков
+        for child in self.groups_box.winfo_children():
+            child.destroy()
+        for child in self.vrf_box.winfo_children():
+            child.destroy()
+
+        if not snap.groups:
+            ctk.CTkLabel(
+                self.groups_box,
+                text=t("lr_no_groups"),
+                font=theme.font_body(11),
+                text_color=theme.TEXT_MUTED,
+                wraplength=520,
+                justify="left",
+            ).pack(anchor="w", padx=6, pady=6)
+        else:
+            peers_by_gid: Dict[str, List[Dict]] = {}
+            for p in snap.peers:
+                for gid in p.get("group_ids") or []:
+                    peers_by_gid.setdefault(str(gid), []).append(p)
+
+            for g in snap.groups:
+                gid = str(g.get("id") or "")
+                gname = str(g.get("name") or gid)
+                gmode = str(g.get("mode") or "mesh")
+                card = ctk.CTkFrame(self.groups_box, fg_color=theme.BG_CARD, corner_radius=9, border_width=1, border_color=theme.BORDER_SUBTLE)
+                card.pack(fill="x", pady=(0, 6))
+
+                top = ctk.CTkFrame(card, fg_color="transparent")
+                top.pack(fill="x", padx=10, pady=(6, 4))
+                ctk.CTkLabel(top, text=f"{gname}  ({gmode})", font=theme.font_body(12, bold=True), text_color=theme.TEXT_PRIMARY).pack(side="left")
+                ctk.CTkButton(
+                    top,
+                    text=t("lr_leave"),
+                    width=64,
+                    height=22,
+                    **theme.secondary_btn_style(),
+                    font=theme.font_body(10),
+                    command=lambda _g=gid, _n=gname: self._leave_group(_g, _n),
+                ).pack(side="right")
+
+                for p in peers_by_gid.get(gid, []):
+                    prow = ctk.CTkFrame(card, fg_color=theme.BG_CARD_ALT, corner_radius=6)
+                    prow.pack(fill="x", padx=10, pady=(0, 4))
+                    online = bool(p.get("online"))
+                    dot_color = theme.SUCCESS if online else theme.TEXT_MUTED
+                    status_txt = t("lr_online") if online else t("lr_offline")
+                    host = str(p.get("hostname") or p.get("device_id") or "")
+                    vip = str(p.get("virtual_ip") or "")
+                    gw_tag = " [GW]" if p.get("is_gateway") else ""
+                    ctk.CTkLabel(prow, text="●", font=theme.font_body(12, bold=True), text_color=dot_color).pack(side="left", padx=(8, 4), pady=4)
+                    ctk.CTkLabel(prow, text=f"{host}{gw_tag}", font=theme.font_body(11, bold=True), text_color=theme.TEXT_PRIMARY).pack(side="left")
+                    ctk.CTkLabel(prow, text=status_txt, font=theme.font_body(10), text_color=dot_color).pack(side="left", padx=(6, 0))
+                    ctk.CTkLabel(prow, text=vip, font=theme.font_mono(11), text_color=theme.RELAY_TEXT).pack(side="right", padx=8)
+
+        if not snap.vrf_routes:
+            ctk.CTkLabel(
+                self.vrf_box,
+                text=t("lr_vrf_none"),
+                font=theme.font_body(10),
+                text_color=theme.TEXT_MUTED,
+                wraplength=520,
+                justify="left",
+            ).pack(anchor="w", padx=6, pady=4)
+        else:
+            kind_labels = {
+                "domain": t("lr_vrf_domain"),
+                "subnet": t("lr_vrf_subnet"),
+                "exit": t("lr_vrf_exit"),
+            }
+            for rt in snap.vrf_routes:
+                rcard = ctk.CTkFrame(self.vrf_box, fg_color=theme.BG_CARD, corner_radius=7, border_width=1, border_color=theme.BORDER_SUBTLE)
+                rcard.pack(fill="x", pady=(0, 4))
+                kind = str(rt.get("kind") or "")
+                klbl = kind_labels.get(kind, kind)
+                target = str(rt.get("target") or "")
+                pip = str(rt.get("primary_ip") or rt.get("primary_device_id") or "")
+                bip = str(rt.get("backup_ip") or "")
+                route_txt = f"{klbl}: {target}  →  {pip}"
+                if bip:
+                    route_txt += f"  ({t('lr_vrf_failover')}: {bip})"
+                ctk.CTkLabel(rcard, text=route_txt, font=theme.font_mono(11), text_color=theme.TEXT_PRIMARY).pack(anchor="w", padx=10, pady=5)

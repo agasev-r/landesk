@@ -404,7 +404,9 @@ function ld_now(): string
 function ld_external_relay_base(array $cfg): string
 {
     if (array_key_exists('external_relay_url', $cfg)) {
-        return rtrim(trim((string)$cfg['external_relay_url']), '/');
+        $u = rtrim(trim((string)$cfg['external_relay_url']), '/');
+        $u = preg_replace('#/relay\.php$#i', '', $u) ?? $u;
+        return rtrim($u, '/');
     }
     if (PHP_SAPI === 'cli' || PHP_SAPI === 'cli-server') {
         return '';

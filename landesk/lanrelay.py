@@ -1,0 +1,565 @@
+"""Клиент и агент LanRelay (100.64.0.0/10, Zero-Trust Join-коды, X25519+AES-256-GCM, VRF)."""
+
+from __future__ import annotations
+
+import base64
+import http.client
+import json
+import os
+import platform
+import socket
+import threading
+import time
+import urllib.parse
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+from .config import SecretBox, get_data_dir
+from .fqdn_dns import DEFAULT_BYPASS_DOMAINS, FqdnDnsProxy, VrfRouterTable
+from .network import get_primary_local_ip
+from .relay import _create_ssl_context
+from .wintun_drv import (
+    WintunAdapter,
+    WintunError,
+    apply_route,
+    bind_socket_to_interface,
+    configure_adapter_ip,
+    get_physical_interface_index,
+    remove_route,
+)
+
+UDP_MAGIC = b"LDR1"
+UDP_TYPE_REGISTER = 0x01
+UDP_TYPE_REG_RESP = 0x02
+UDP_TYPE_RELAY = 0x03
+UDP_TYPE_PUNCH_REQ = 0x04
+UDP_TYPE_PUNCH_RES = 0x05
+
+
+class LanRelayError(RuntimeError):
+    """Ошибка API или туннеля LanRelay."""
+
+
+class PeerCrypto:
+    """E2E-шифрование пакетов между пирами: X25519 + HKDF-SHA256 + AES-256-GCM."""
+
+    def __init__(self, private_key_raw: Optional[bytes] = None) -> None:
+        if private_key_raw and len(private_key_raw) == 32:
+            self._priv = X25519PrivateKey.from_private_bytes(private_key_raw)
+        else:
+            self._priv = X25519PrivateKey.generate()
+        self._pub = self._priv.public_key()
+        self._lock = threading.Lock()
+        self._key_cache: Dict[str, AESGCM] = {}
+
+    @classmethod
+    def load_or_create(cls, box: SecretBox, key_file: Optional[Path] = None) -> "PeerCrypto":
+        path = Path(key_file) if key_file is not None else (get_data_dir() / "lanrelay_key.enc")
+        if path.exists():
+            try:
+                raw = box.decrypt_bytes(path.read_bytes())
+                if len(raw) == 32:
+                    return cls(raw)
+            except Exception:
+                pass
+        inst = cls()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(box.encrypt_bytes(inst.private_key_bytes()))
+        except Exception:
+            pass
+        return inst
+
+    def private_key_bytes(self) -> bytes:
+        return self._priv.private_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PrivateFormat.Raw,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+
+    def public_key_b64(self) -> str:
+        raw = self._pub.public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+        return base64.b64encode(raw).decode("ascii")
+
+    def _derive_aead(self, peer_pub_b64: str) -> AESGCM:
+        with self._lock:
+            cached = self._key_cache.get(peer_pub_b64)
+            if cached is not None:
+                return cached
+        peer_raw = base64.b64decode(peer_pub_b64)
+        peer_pub = X25519PublicKey.from_public_bytes(peer_raw)
+        shared = self._priv.exchange(peer_pub)
+        key = HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=None,
+            info=b"LanDesk-LanRelay-v1",
+        ).derive(shared)
+        aead = AESGCM(key)
+        with self._lock:
+            self._key_cache[peer_pub_b64] = aead
+        return aead
+
+    def encrypt_for_peer(self, peer_pub_b64: str, plaintext: bytes) -> bytes:
+        aead = self._derive_aead(peer_pub_b64)
+        nonce = os.urandom(12)
+        return nonce + aead.encrypt(nonce, plaintext, None)
+
+    def decrypt_from_peer(self, peer_pub_b64: str, blob: bytes) -> bytes:
+        if len(blob) < 28:
+            raise ValueError("Ciphertext too short")
+        aead = self._derive_aead(peer_pub_b64)
+        return aead.decrypt(blob[:12], blob[12:], None)
+
+
+def _derive_base_origin(relay_url: str) -> Tuple[str, str, int]:
+    url = (relay_url or "").strip() or "https://relay.hostnet.space/relay.php"
+    if not url.lower().startswith(("http://", "https://")):
+        url = "https://" + url
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname or "relay.hostnet.space"
+    port = parsed.port or (443 if scheme == "https" else 80)
+    return scheme, host, port
+
+
+class LanRelayApiClient:
+    """HTTP-клиент управления LanRelay API (/lanrelay/...)."""
+
+    def __init__(self, relay_url: str, token: str, timeout: float = 6.0) -> None:
+        self.scheme, self.host, self.port = _derive_base_origin(relay_url)
+        self.token = token or ""
+        self.timeout = timeout
+
+    def _req(self, method: str, path: str, payload: Optional[Dict] = None) -> Dict:
+        headers = {"X-Relay-Token": self.token, "Connection": "close"}
+        body = None
+        if payload is not None:
+            body = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+
+        conn: Optional[http.client.HTTPConnection] = None
+        try:
+            if self.scheme == "https":
+                conn = http.client.HTTPSConnection(
+                    self.host,
+                    self.port,
+                    timeout=self.timeout,
+                    context=_create_ssl_context(),
+                )
+            else:
+                conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+        except Exception as exc:
+            raise LanRelayError(str(exc)) from exc
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        try:
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+        except Exception as exc:
+            raise LanRelayError(f"Invalid server response ({resp.status})") from exc
+        if resp.status >= 400 or not data.get("ok"):
+            raise LanRelayError(str(data.get("error") or f"HTTP {resp.status}"))
+        return data
+
+    def register_device_key(
+        self,
+        device_id: str,
+        pub_key_b64: str,
+        hostname: str = "",
+        local_ip: str = "",
+        is_gateway: bool = False,
+    ) -> Dict:
+        dev = "".join(ch for ch in device_id if ch.isdigit())
+        return self._req(
+            "POST",
+            f"/lanrelay/device/{dev}/key",
+            {
+                "pub_key": pub_key_b64,
+                "hostname": hostname or platform.node(),
+                "local_ip": local_ip or get_primary_local_ip(),
+                "is_gateway": bool(is_gateway),
+            },
+        )
+
+    def get_device_config(self, device_id: str) -> Dict:
+        dev = "".join(ch for ch in device_id if ch.isdigit())
+        return self._req("GET", f"/lanrelay/device/{dev}/config")
+
+    def join_group(self, device_id: str, join_code: str, role: str = "member") -> Dict:
+        dev = "".join(ch for ch in device_id if ch.isdigit())
+        return self._req(
+            "POST",
+            "/lanrelay/join",
+            {"device_id": dev, "join_code": join_code.strip().upper(), "role": role},
+        )
+
+    def leave_group(self, device_id: str, group_id: str) -> Dict:
+        dev = "".join(ch for ch in device_id if ch.isdigit())
+        return self._req("POST", "/lanrelay/leave", {"device_id": dev, "group_id": group_id})
+
+
+@dataclass
+class LanRelaySnapshot:
+    virtual_ip: str = ""
+    tunnel_state: str = "stopped"  # "stopped" | "starting" | "active" | "error"
+    last_error: str = ""
+    groups: List[Dict] = field(default_factory=list)
+    peers: List[Dict] = field(default_factory=list)
+    vrf_routes: List[Dict] = field(default_factory=list)
+    bypass_domains: List[str] = field(default_factory=lambda: list(DEFAULT_BYPASS_DOMAINS))
+    udp_endpoint: str = ""
+
+
+class LanRelayAgent:
+    """Фоновый агент виртуальной сети LanRelay (конфиг, STUN, Wintun, FQDN DNS)."""
+
+    def __init__(
+        self,
+        device_id: str,
+        relay_url: str,
+        token: str,
+        secret_box: SecretBox,
+        udp_host: str = "relay.hostnet.space",
+        udp_port: int = 5981,
+        is_gateway: bool = False,
+        on_update: Optional[Callable[[LanRelaySnapshot], None]] = None,
+    ) -> None:
+        self.device_id = "".join(ch for ch in device_id if ch.isdigit())
+        self.api = LanRelayApiClient(relay_url, token)
+        self.crypto = PeerCrypto.load_or_create(secret_box)
+        self.udp_host = udp_host or "relay.hostnet.space"
+        self.udp_port = int(udp_port or 5981)
+        self.is_gateway = bool(is_gateway)
+        self.on_update = on_update
+
+        self.router = VrfRouterTable(self_device_id=self.device_id)
+        self._lock = threading.RLock()
+        self._snap = LanRelaySnapshot()
+        self._stop = threading.Event()
+        self._poll_thread: Optional[threading.Thread] = None
+        self._udp_sock: Optional[socket.socket] = None
+        self._udp_addr: Optional[Tuple[str, int]] = None
+        self._adapter: Optional[WintunAdapter] = None
+        self._dns_proxy: Optional[FqdnDnsProxy] = None
+        self._phys_if: Optional[int] = None
+        self._applied_routes: List[Tuple[str, str]] = []
+        self._peer_pub_by_ip: Dict[str, str] = {}
+        self._tunnel_stop = threading.Event()
+        self._tun_threads: List[threading.Thread] = []
+
+    def snapshot(self) -> LanRelaySnapshot:
+        with self._lock:
+            return LanRelaySnapshot(
+                virtual_ip=self._snap.virtual_ip,
+                tunnel_state=self._snap.tunnel_state,
+                last_error=self._snap.last_error,
+                groups=list(self._snap.groups),
+                peers=list(self._snap.peers),
+                vrf_routes=list(self._snap.vrf_routes),
+                bypass_domains=list(self._snap.bypass_domains),
+                udp_endpoint=self._snap.udp_endpoint,
+            )
+
+    def _emit(self) -> None:
+        if self.on_update:
+            try:
+                self.on_update(self.snapshot())
+            except Exception:
+                pass
+
+    def start(self) -> None:
+        if self._poll_thread and self._poll_thread.is_alive():
+            return
+        self._stop.clear()
+        self._poll_thread = threading.Thread(target=self._poll_loop, daemon=True, name="LanRelayAgent")
+        self._poll_thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self.stop_tunnel()
+        if self._udp_sock:
+            try:
+                self._udp_sock.close()
+            except OSError:
+                pass
+            self._udp_sock = None
+        if self._poll_thread and self._poll_thread.is_alive():
+            self._poll_thread.join(timeout=2.0)
+        self._poll_thread = None
+
+    def set_gateway(self, enabled: bool) -> None:
+        self.is_gateway = bool(enabled)
+        threading.Thread(target=self.refresh_now, daemon=True).start()
+
+    def refresh_now(self) -> LanRelaySnapshot:
+        try:
+            reg = self.api.register_device_key(
+                self.device_id,
+                self.crypto.public_key_b64(),
+                hostname=platform.node(),
+                local_ip=get_primary_local_ip(),
+                is_gateway=self.is_gateway,
+            )
+            vip = str((reg.get("device") or {}).get("virtual_ip") or "")
+            cfg = self.api.get_device_config(self.device_id).get("config") or {}
+            groups = cfg.get("groups") or []
+            peers = cfg.get("peers") or []
+            vrf_routes = cfg.get("vrf_routes") or []
+            bypass = cfg.get("bypass_domains") or list(DEFAULT_BYPASS_DOMAINS)
+            if cfg.get("virtual_ip"):
+                vip = str(cfg["virtual_ip"])
+
+            self.router.update(vrf_routes, bypass_domains=bypass, peers=peers)
+            pub_map: Dict[str, str] = {}
+            for p in peers:
+                p_ip = str(p.get("virtual_ip") or "").strip()
+                p_pub = str(p.get("pub_key") or "").strip()
+                if p_ip and p_pub:
+                    pub_map[p_ip] = p_pub
+
+            with self._lock:
+                self._snap.virtual_ip = vip
+                self._snap.groups = groups
+                self._snap.peers = peers
+                self._snap.vrf_routes = vrf_routes
+                self._snap.bypass_domains = bypass
+                self._peer_pub_by_ip = pub_map
+                if self._snap.tunnel_state == "error":
+                    self._snap.last_error = ""
+            self._emit()
+        except Exception as exc:
+            with self._lock:
+                self._snap.last_error = str(exc)
+            self._emit()
+        return self.snapshot()
+
+    def join_group(self, join_code: str) -> Dict:
+        res = self.api.join_group(self.device_id, join_code)
+        self.refresh_now()
+        return res
+
+    def leave_group(self, group_id: str) -> Dict:
+        res = self.api.leave_group(self.device_id, group_id)
+        self.refresh_now()
+        return res
+
+    def _ensure_udp_stun(self) -> None:
+        if len(self.device_id) != 9:
+            return
+        try:
+            resolved_ip = socket.gethostbyname(self.udp_host)
+            self._phys_if = get_physical_interface_index(resolved_ip)
+            addr = (resolved_ip, self.udp_port)
+            self._udp_addr = addr
+            if self._udp_sock is None:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                bind_socket_to_interface(s, self._phys_if)
+                s.settimeout(1.0)
+                s.bind(("0.0.0.0", 0))
+                self._udp_sock = s
+            pkt = UDP_MAGIC + bytes([UDP_TYPE_REGISTER]) + self.device_id.encode("ascii")
+            self._udp_sock.sendto(pkt, addr)
+            if self._snap.tunnel_state != "active":
+                try:
+                    resp, _ = self._udp_sock.recvfrom(2048)
+                    if resp.startswith(UDP_MAGIC) and len(resp) > 5 and resp[4] == UDP_TYPE_REG_RESP:
+                        obj = json.loads(resp[5:].decode("utf-8", errors="replace"))
+                        if obj.get("ok"):
+                            with self._lock:
+                                if obj.get("virtual_ip"):
+                                    self._snap.virtual_ip = str(obj["virtual_ip"])
+                                self._snap.udp_endpoint = str(obj.get("endpoint") or "")
+                            self._emit()
+                except socket.timeout:
+                    pass
+        except Exception:
+            pass
+
+    def _poll_loop(self) -> None:
+        last_stun = 0.0
+        while not self._stop.is_set():
+            now = time.monotonic()
+            if now - last_stun >= 25.0:
+                self._ensure_udp_stun()
+                last_stun = now
+            self.refresh_now()
+            if self._snap.tunnel_state == "active":
+                self._reconcile_subnet_routes()
+            self._stop.wait(10.0)
+
+    def _reconcile_subnet_routes(self) -> None:
+        with self._lock:
+            routes = list(self._snap.vrf_routes)
+        for rt in routes:
+            kind = str(rt.get("kind") or "").lower()
+            target = str(rt.get("target") or "").strip()
+            if kind != "subnet" or not target:
+                continue
+            dec = self.router.resolve_ip_route(target.split("/")[0])
+            nh = str(dec.get("next_hop") or "")
+            if nh and (target, nh) not in self._applied_routes:
+                if apply_route(target, nh):
+                    self._applied_routes.append((target, nh))
+
+    def _on_dns_route(self, ip_str: str, next_hop: str, _domain: str) -> None:
+        cidr = f"{ip_str}/32"
+        if (cidr, next_hop) in self._applied_routes:
+            return
+        if apply_route(cidr, next_hop, metric=15):
+            self._applied_routes.append((cidr, next_hop))
+
+    def start_tunnel(self) -> Tuple[bool, str]:
+        snap = self.refresh_now()
+        if not snap.virtual_ip:
+            msg = snap.last_error or "No virtual IP assigned yet"
+            with self._lock:
+                self._snap.tunnel_state = "error"
+                self._snap.last_error = msg
+            self._emit()
+            return False, msg
+
+        with self._lock:
+            if self._snap.tunnel_state == "active":
+                return True, ""
+            self._snap.tunnel_state = "starting"
+            self._snap.last_error = ""
+        self._emit()
+
+        try:
+            self._ensure_udp_stun()
+            adapter = WintunAdapter()
+            adapter.open()
+            ok, err = configure_adapter_ip(adapter.name, snap.virtual_ip, prefix=10, dns_ip="100.64.0.1")
+            if not ok:
+                adapter.close()
+                raise WintunError(err)
+
+            dns_proxy = FqdnDnsProxy(
+                router=self.router,
+                listen_host="100.64.0.1",
+                listen_port=53,
+                physical_if_index=self._phys_if,
+                on_route_discovered=self._on_dns_route,
+            )
+            try:
+                dns_proxy.start()
+            except OSError:
+                dns_proxy = None
+
+            self._tunnel_stop.clear()
+            self._adapter = adapter
+            self._dns_proxy = dns_proxy
+            t1 = threading.Thread(target=self._tun_to_udp_loop, daemon=True, name="LanRelayTx")
+            t2 = threading.Thread(target=self._udp_to_tun_loop, daemon=True, name="LanRelayRx")
+            self._tun_threads = [t1, t2]
+            t1.start()
+            t2.start()
+
+            with self._lock:
+                self._snap.tunnel_state = "active"
+                self._snap.last_error = ""
+            self._reconcile_subnet_routes()
+            self._emit()
+            return True, ""
+        except Exception as exc:
+            msg = str(exc)
+            with self._lock:
+                self._snap.tunnel_state = "error"
+                self._snap.last_error = msg
+            self._emit()
+            return False, msg
+
+    def stop_tunnel(self) -> None:
+        self._tunnel_stop.set()
+        if self._dns_proxy:
+            self._dns_proxy.stop()
+            self._dns_proxy = None
+        for cidr, nh in list(self._applied_routes):
+            remove_route(cidr, nh)
+        self._applied_routes.clear()
+        if self._adapter:
+            self._adapter.close()
+            self._adapter = None
+        for th in self._tun_threads:
+            th.join(timeout=1.0)
+        self._tun_threads.clear()
+        with self._lock:
+            if self._snap.tunnel_state != "stopped":
+                self._snap.tunnel_state = "stopped"
+        self._emit()
+
+    def _tun_to_udp_loop(self) -> None:
+        while not self._tunnel_stop.is_set() and self._adapter and self._adapter.is_active:
+            pkt = self._adapter.read_packet(timeout_ms=200)
+            if not pkt or len(pkt) < 20 or (pkt[0] >> 4) != 4:
+                continue
+            src_ip = socket.inet_ntoa(pkt[12:16])
+            dst_ip = socket.inet_ntoa(pkt[16:20])
+            # Resolve next-hop for subnet/exit traffic outside 100.64.0.0/10
+            next_hop = dst_ip
+            if not dst_ip.startswith("100."):
+                dec = self.router.resolve_ip_route(dst_ip)
+                if dec.get("action") != "tunnel" or not dec.get("next_hop"):
+                    continue
+                next_hop = str(dec["next_hop"])
+
+            with self._lock:
+                peer_pub = self._peer_pub_by_ip.get(next_hop)
+            if not peer_pub or not self._udp_sock or not self._udp_addr:
+                continue
+            try:
+                enc = self.crypto.encrypt_for_peer(peer_pub, pkt)
+                hdr = UDP_MAGIC + bytes([UDP_TYPE_RELAY]) + socket.inet_aton(src_ip) + socket.inet_aton(next_hop)
+                self._udp_sock.sendto(hdr + enc, self._udp_addr)
+            except Exception:
+                pass
+
+    def _udp_to_tun_loop(self) -> None:
+        while not self._tunnel_stop.is_set() and self._udp_sock:
+            try:
+                data, _ = self._udp_sock.recvfrom(65535)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if len(data) < 14 or not data.startswith(UDP_MAGIC):
+                continue
+            ptype = data[4]
+            if ptype == UDP_TYPE_REG_RESP:
+                try:
+                    obj = json.loads(data[5:].decode("utf-8", errors="replace"))
+                    if obj.get("ok"):
+                        with self._lock:
+                            self._snap.udp_endpoint = str(obj.get("endpoint") or "")
+                except Exception:
+                    pass
+                continue
+            if ptype != UDP_TYPE_RELAY or not self._adapter or not self._adapter.is_active:
+                continue
+            src_ip = socket.inet_ntoa(data[5:9])
+            with self._lock:
+                peer_pub = self._peer_pub_by_ip.get(src_ip)
+            if not peer_pub:
+                continue
+            try:
+                plain = self.crypto.decrypt_from_peer(peer_pub, data[13:])
+                self._adapter.write_packet(plain)
+            except Exception:
+                pass

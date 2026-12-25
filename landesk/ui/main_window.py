@@ -46,9 +46,11 @@ from ..wts_sessions import is_service_running
 from .contact_dialog import ContactDialog
 from .groups_dialog import GroupsDialog
 from .install_dialog import InstallDialog
+from .lanrelay_dialog import LanRelayDialog
 from .tray_popup import TrayHoverPopup
 from .password_dialog import PasswordDialog
 from .viewer_window import ViewerWindow
+from ..lanrelay import LanRelayAgent
 
 try:
     import pystray
@@ -335,6 +337,16 @@ class MainWindow(ctk.CTk):
             on_blocked=self._on_relay_blocked,
         )
 
+        self.lanrelay_agent = LanRelayAgent(
+            device_id=self.config.relay_room_id,
+            relay_url=self.config.relay_url or DEFAULT_RELAY_URL,
+            token=self.config.get_relay_token(self.secret_box),
+            secret_box=self.secret_box,
+            udp_host=self.config.lanrelay_udp_host,
+            udp_port=self.config.lanrelay_udp_port,
+            is_gateway=self.config.lanrelay_is_gateway,
+        )
+
         self._online_status: Dict[str, Optional[bool]] = {}
         self._active_viewers: List[ViewerWindow] = []
         self._tray_popup: Optional[TrayHoverPopup] = None
@@ -389,6 +401,7 @@ class MainWindow(ctk.CTk):
 
         if (self.config.relay_url or DEFAULT_RELAY_URL) and self.config.relay_room_id:
             self.after(250, self._start_relay_agent)
+            self.after(900, self.lanrelay_agent.start)
 
         if not self._client_only:
             self.after(650, self.refresh_all_statuses)
@@ -573,6 +586,7 @@ class MainWindow(ctk.CTk):
 
         self.install_btn: Optional[ctk.CTkButton] = None
         self.account_btn: Optional[ctk.CTkButton] = None
+        self.lanrelay_btn: Optional[ctk.CTkButton] = None
         self.about_btn: Optional[ctk.CTkButton] = None
         self.mini_btn: Optional[ctk.CTkButton] = None
         self.mode_btn: Optional[ctk.CTkButton] = None
@@ -580,6 +594,17 @@ class MainWindow(ctk.CTk):
         self.tray_btn: Optional[ctk.CTkButton] = None
 
         if self._ui_mode == "user":
+            self.lanrelay_btn = ctk.CTkButton(
+                right,
+                text="🌐",
+                width=30,
+                height=28,
+                **theme.secondary_btn_style(),
+                font=theme.font_body(12),
+                command=lambda: LanRelayDialog(self),
+            )
+            self.lanrelay_btn.pack(side="left", padx=(0, 4))
+
             if self._client_only:
                 self.settings_btn = ctk.CTkButton(
                     right,
@@ -690,6 +715,17 @@ class MainWindow(ctk.CTk):
             command=self._open_account_dialog,
         )
         self.account_btn.pack(side="left", padx=(0, 4))
+
+        self.lanrelay_btn = ctk.CTkButton(
+            right,
+            text="🌐",
+            width=30,
+            height=28,
+            **theme.secondary_btn_style(),
+            font=theme.font_body(12),
+            command=lambda: LanRelayDialog(self),
+        )
+        self.lanrelay_btn.pack(side="left", padx=(0, 4))
 
         self.about_btn = ctk.CTkButton(right, text="ℹ", width=30, height=28, **theme.secondary_btn_style(), font=theme.font_body(12), command=lambda: AboutDialog(self))
         self.about_btn.pack(side="left", padx=(0, 4))
@@ -2514,6 +2550,10 @@ class MainWindow(ctk.CTk):
                 pass
         try:
             self.relay_agent.stop()
+        except Exception:
+            pass
+        try:
+            self.lanrelay_agent.stop()
         except Exception:
             pass
         try:
