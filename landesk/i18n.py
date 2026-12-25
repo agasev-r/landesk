@@ -432,6 +432,23 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "fw_comment_ph": "Коментар",
         "fw_no_rules": "Власних правил немає — діє вибраний режим вище.",
         "fw_counters": "OK: {allowed} • Блок: {blocked}",
+
+        # Стартовий діалог вибору (портативний запуск / встановлення з VPN)
+        "startup_title": "{app} v{version} — Запуск або встановлення",
+        "startup_subtitle": "Оберіть: запустити програму без встановлення чи встановити з правами адміністратора та мережевими протоколами VPN.",
+        "startup_badge_rec": "Рекомендовано",
+        "startup_install_title": "Встановити (Адміністратор + мережеві протоколи VPN)",
+        "startup_install_desc_landesk": "Встановить у Program Files, створить ярлики, налаштує драйвер Wintun, правила брандмауера та фонову службу LanRelayService (24/7). Windows запитає права лише 1 раз.",
+        "startup_install_desc_lanrelay": "Встановить LanRelay у Program Files, створить ярлики, налаштує драйвер Wintun, правила брандмауера та службу LanRelayService (24/7) без повторних запитів прав.",
+        "startup_chk_vpn": "Встановити мережеві протоколи LanRelay VPN (Wintun + служба 24/7)",
+        "startup_chk_rdp_svc": "Також встановити службу віддаленого столу 24/7 (для серверів / RDP)",
+        "startup_btn_install": "🛡 Встановити з правами адміна + VPN",
+        "startup_quick_title": "Запустити без встановлення (Швидкий старт)",
+        "startup_quick_desc": "Портативний запуск без змін у системі та без запиту прав адміністратора. Встановити можна пізніше у вікні програми.",
+        "startup_btn_quick": "▶ Запустити без встановлення",
+        "startup_skip_chk": "Більше не питати при портативному запуску",
+        "startup_installing": "Встановлення та налаштування мережевих протоколів...",
+        "startup_uac_cancelled": "Запит прав адміністратора скасовано. Ви можете спробувати ще раз або обрати «Запустити без встановлення».",
     },
     "en": {
         "app_title": "LanDesk v{version} — desk.hostnet.space",
@@ -840,6 +857,23 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "fw_comment_ph": "Comment",
         "fw_no_rules": "No custom rules — active preset above applies.",
         "fw_counters": "OK: {allowed} • Block: {blocked}",
+
+        # Startup chooser dialog (portable run / install with VPN protocols)
+        "startup_title": "{app} v{version} — Start or Install",
+        "startup_subtitle": "Choose whether to run immediately without installing or install with Administrator rights and VPN network protocols.",
+        "startup_badge_rec": "Recommended",
+        "startup_install_title": "Install (Administrator + VPN network protocols)",
+        "startup_install_desc_landesk": "Installs to Program Files, creates shortcuts, configures the Wintun driver, firewall rules, and 24/7 LanRelayService. Windows asks for Admin rights only once.",
+        "startup_install_desc_lanrelay": "Installs LanRelay to Program Files, creates shortcuts, configures the Wintun driver, firewall rules, and 24/7 LanRelayService with no future UAC prompts.",
+        "startup_chk_vpn": "Install LanRelay VPN network protocols (Wintun + 24/7 service)",
+        "startup_chk_rdp_svc": "Also install 24/7 Remote Desktop service (for servers / RDP)",
+        "startup_btn_install": "🛡 Install with Admin + VPN",
+        "startup_quick_title": "Run without installing (Quick Start)",
+        "startup_quick_desc": "Portable launch without system changes or admin prompt. You can still install later from inside the app.",
+        "startup_btn_quick": "▶ Run without installing",
+        "startup_skip_chk": "Don't ask again on portable launch",
+        "startup_installing": "Installing & configuring network protocols...",
+        "startup_uac_cancelled": "Administrator prompt was cancelled. You can try again or choose Quick Start.",
     },
 }
 

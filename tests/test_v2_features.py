@@ -2909,6 +2909,114 @@ def test_userspace_gateway_nat_udp_and_tcp(tmp_path: Path):
     assert svc_crypto.public_key_b64() == orig_crypto.public_key_b64()
 
 
+def test_startup_prompt_decision_and_config(tmp_path, monkeypatch):
+    import sys
+
+    from landesk.ui.startup_dialog import should_show_startup_prompt
+
+    cfg_path = tmp_path / "config.json"
+    cfg = AppConfig(relay_room_id="123456789", skip_startup_prompt=False)
+    cfg.save(cfg_path)
+    loaded = AppConfig.load(cfg_path)
+    assert loaded.skip_startup_prompt is False
+
+    loaded.skip_startup_prompt = True
+    loaded.save(cfg_path)
+    reloaded = AppConfig.load(cfg_path)
+    assert reloaded.skip_startup_prompt is True
+
+    # In dev/test mode (not frozen), prompt is suppressed unless forced
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    assert should_show_startup_prompt(
+        AppConfig(skip_startup_prompt=False),
+        is_installed_dir=False,
+        start_minimized=False,
+        no_prompt_flag=False,
+    ) is False
+    assert should_show_startup_prompt(
+        AppConfig(skip_startup_prompt=True),
+        is_installed_dir=True,
+        start_minimized=True,
+        no_prompt_flag=True,
+        force_prompt_flag=True,
+    ) is True
+
+    # Simulate frozen Windows portable launch
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    if sys.platform == "win32":
+        assert should_show_startup_prompt(
+            AppConfig(skip_startup_prompt=False),
+            is_installed_dir=False,
+            start_minimized=False,
+            no_prompt_flag=False,
+        ) is True
+        assert should_show_startup_prompt(
+            AppConfig(skip_startup_prompt=False),
+            is_installed_dir=True,
+            start_minimized=False,
+            no_prompt_flag=False,
+        ) is False
+        assert should_show_startup_prompt(
+            AppConfig(skip_startup_prompt=False),
+            is_installed_dir=False,
+            start_minimized=True,
+            no_prompt_flag=False,
+        ) is False
+        assert should_show_startup_prompt(
+            AppConfig(skip_startup_prompt=False),
+            is_installed_dir=False,
+            start_minimized=False,
+            no_prompt_flag=True,
+        ) is False
+        assert should_show_startup_prompt(
+            AppConfig(skip_startup_prompt=True),
+            is_installed_dir=False,
+            start_minimized=False,
+            no_prompt_flag=False,
+        ) is False
+
+
+def test_startup_installer_dialog_smoke(tmp_path):
+    from landesk.ui.startup_dialog import StartupInstallerDialog
+
+    for kind in ("landesk", "landesk_client", "lanrelay"):
+        d_dir = tmp_path / kind
+        d_dir.mkdir(parents=True, exist_ok=True)
+        cfg_path = d_dir / "config.json"
+        cfg = AppConfig(relay_room_id="123456789", language="uk", skip_startup_prompt=False)
+        cfg.save(cfg_path)
+
+        dlg = StartupInstallerDialog(app_kind=kind, config=cfg, config_path=cfg_path, data_dir=d_dir)
+        try:
+            dlg.withdraw()
+            assert dlg.result == "exit"
+            if kind == "lanrelay":
+                assert dlg.chk_vpn is None
+                assert dlg.chk_rdp_svc is None
+            else:
+                assert dlg.chk_vpn is not None
+                assert dlg.chk_rdp_svc is not None
+
+            # Language toggle switches live and persists
+            dlg._toggle_language()
+            assert dlg.config.language == "en"
+            assert "Start or Install" in dlg.title()
+
+            # Check skip preference & invoke Quick Start
+            dlg.skip_var.set(True)
+            dlg._on_quick_start()
+            assert dlg.result == "quick"
+        finally:
+            try:
+                dlg.destroy()
+            except Exception:
+                pass
+
+        saved = AppConfig.load(cfg_path)
+        assert saved.skip_startup_prompt is True
+        assert saved.language == "en"
+
+
 
 
 

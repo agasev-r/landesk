@@ -279,6 +279,7 @@ class AppConfig:
     lanrelay_fw_default_in: str = "allow"
     lanrelay_fw_allow_icmp: bool = True
     lanrelay_fw_rules: List[dict] = field(default_factory=list)
+    skip_startup_prompt: bool = False
 
     def get_custom_password(self, box: SecretBox) -> str:
         if not self.custom_password_enc:
@@ -386,6 +387,7 @@ class AppConfig:
             cfg.lanrelay_fw_default_in = "allow"
         if not isinstance(cfg.lanrelay_fw_rules, list):
             cfg.lanrelay_fw_rules = []
+        cfg.skip_startup_prompt = bool(cfg.skip_startup_prompt)
         relay_url_clean = (cfg.relay_url or "").strip()
         if not relay_url_clean or relay_url_clean.lower() in (
             "https://desk.hostnet.space/relay.php",

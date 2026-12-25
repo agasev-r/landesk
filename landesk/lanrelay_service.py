@@ -106,6 +106,32 @@ def _start_menu_dir(all_users: bool = False) -> Path:
     return Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
 
 
+def ensure_vpn_network_protocols() -> None:
+    """Настраивает правила брандмауэра Windows для протокола LDR1 (UDP 5981) и транзита 100.64.0.0/10."""
+    if sys.platform != "win32" or not is_user_admin():
+        return
+    rules = (
+        ("LanRelay UDP 5981", ["netsh", "advfirewall", "firewall", "add", "rule", "name=LanRelay UDP 5981", "dir=in", "action=allow", "protocol=UDP", "localport=5981"]),
+        ("LanRelay Gateway Transit", ["netsh", "advfirewall", "firewall", "add", "rule", "name=LanRelay Gateway Transit", "dir=in", "action=allow", "remoteip=100.64.0.0/10"]),
+    )
+    for name, add_cmd in rules:
+        try:
+            subprocess.run(
+                ["netsh", "advfirewall", "firewall", "delete", "rule", f"name={name}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+            subprocess.run(
+                add_cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+        except Exception:
+            pass
+
+
 def elevate_lanrelay_install(
     *,
     scope: str,
@@ -113,10 +139,14 @@ def elevate_lanrelay_install(
     create_start_menu: bool = True,
     enable_autostart: bool = True,
     autostart_mode: str = "tray",
+    source_data_dir: Optional[Path] = None,
+    wait: bool = False,
 ) -> bool:
     if sys.platform != "win32":
         return False
     args = ["--install-service" if scope == "service" else "--install-all-users"]
+    src_dir = Path(source_data_dir) if source_data_dir is not None else get_data_dir()
+    args.extend(["--source-data", str(src_dir)])
     if not create_desktop:
         args.append("--no-desktop")
     if not create_start_menu:
@@ -126,12 +156,17 @@ def elevate_lanrelay_install(
     if autostart_mode:
         args.extend(["--autostart-mode", autostart_mode])
     if getattr(sys, "frozen", False):
-        exe = sys.executable
-        params = " ".join(args)
+        exe = str(Path(sys.executable).resolve())
+        params = subprocess.list2cmdline(args)
     else:
-        exe = sys.executable
+        exe = str(Path(sys.executable).resolve())
         script = str(Path(__file__).resolve().parent.parent / "lanrelay_main.py")
-        params = f'"{script}" ' + " ".join(args)
+        params = subprocess.list2cmdline([script, *args])
+    if wait:
+        from .installer import run_elevated_and_wait
+
+        ok, rc = run_elevated_and_wait(exe, params)
+        return bool(ok and rc == 0)
     rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, None, 1)
     return int(rc) > 32
 
@@ -229,6 +264,7 @@ def install_lanrelay_service(
     _grant_service_status_read_acl(svc_dir)
     if source_data_dir is not None:
         sync_user_config_to_service_dir(source_data_dir, svc_dir)
+    ensure_vpn_network_protocols()
     bin_path = f'"{exe_path}" {service_arg}'
     if is_lanrelay_service_installed():
         subprocess.run(["sc", "stop", LANRELAY_SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_CREATE_NO_WINDOW)
@@ -279,6 +315,7 @@ def install_lanrelay_application(
     enable_autostart: bool = True,
     autostart_mode: str = "tray",
     scope: str = "user",
+    source_data_dir: Optional[Path] = None,
 ) -> Path:
     all_users = scope in ("all_users", "service")
     if all_users and sys.platform == "win32" and not is_user_admin():
@@ -319,7 +356,7 @@ def install_lanrelay_application(
             pass
 
     if scope == "service":
-        install_lanrelay_service(target_exe)
+        install_lanrelay_service(target_exe, source_data_dir=source_data_dir)
     elif enable_autostart:
         set_autostart(True, mode=autostart_mode, exe_path=target_exe)
 

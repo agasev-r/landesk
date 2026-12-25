@@ -227,6 +227,62 @@ def uninstall_windows_service(service_name: str = SERVICE_NAME) -> None:
     subprocess.run(["sc.exe", "delete", service_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creationflags)
 
 
+def run_elevated_and_wait(exe: str, params: str, timeout_ms: int = 120000) -> tuple[bool, int]:
+    """Запускает процесс с запросом UAC (runas) и ждёт его завершения."""
+    if sys.platform != "win32":
+        return False, -1
+    import ctypes
+    from ctypes import wintypes
+
+    SEE_MASK_NOCLOSEPROCESS = 0x00000040
+
+    class SHELLEXECUTEINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("fMask", wintypes.ULONG),
+            ("hwnd", wintypes.HWND),
+            ("lpVerb", wintypes.LPCWSTR),
+            ("lpFile", wintypes.LPCWSTR),
+            ("lpParameters", wintypes.LPCWSTR),
+            ("lpDirectory", wintypes.LPCWSTR),
+            ("nShow", ctypes.c_int),
+            ("hInstApp", wintypes.HINSTANCE),
+            ("lpIDList", ctypes.c_void_p),
+            ("lpClass", wintypes.LPCWSTR),
+            ("hkeyClass", wintypes.HKEY),
+            ("dwHotKey", wintypes.DWORD),
+            ("hIcon", wintypes.HANDLE),
+            ("hProcess", wintypes.HANDLE),
+        ]
+
+    sei = SHELLEXECUTEINFOW()
+    sei.cbSize = ctypes.sizeof(SHELLEXECUTEINFOW)
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS
+    sei.lpVerb = "runas"
+    sei.lpFile = exe
+    sei.lpParameters = params
+    sei.nShow = 1  # SW_SHOWNORMAL
+
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(SHELLEXECUTEINFOW)]
+    shell32.ShellExecuteExW.restype = wintypes.BOOL
+
+    if not shell32.ShellExecuteExW(ctypes.byref(sei)):
+        return False, int(ctypes.get_last_error())
+
+    h_proc = sei.hProcess
+    if not h_proc:
+        return True, 0
+    try:
+        kernel32.WaitForSingleObject(h_proc, wintypes.DWORD(timeout_ms))
+        exit_code = wintypes.DWORD(0)
+        kernel32.GetExitCodeProcess(h_proc, ctypes.byref(exit_code))
+        return True, int(exit_code.value)
+    finally:
+        kernel32.CloseHandle(h_proc)
+
+
 def launch_elevated_install(
     scope: str,
     *,
@@ -234,14 +290,22 @@ def launch_elevated_install(
     create_start_menu: bool = True,
     enable_autostart: bool = True,
     autostart_mode: str = "tray",
+    install_vpn: bool = False,
+    source_data_dir: Optional[Path] = None,
+    wait: bool = False,
+    script_name: str = "main.py",
 ) -> bool:
-    """Перезапускает текущий EXE с запросом UAC для установки в Program Files / как службу."""
+    """Перезапускает текущий EXE с запросом UAC для установки в Program Files / как службу / с VPN."""
     if sys.platform != "win32":
         return False
     import ctypes
     from ctypes import wintypes
 
     args = ["--install-service" if scope == "service" else "--install-all-users"]
+    if install_vpn:
+        args.append("--with-vpn")
+    src_dir = Path(source_data_dir) if source_data_dir is not None else get_data_dir()
+    args.extend(["--source-data", str(src_dir)])
     if not create_desktop:
         args.append("--no-desktop")
     if not create_start_menu:
@@ -256,8 +320,12 @@ def launch_elevated_install(
         params = subprocess.list2cmdline(args)
     else:
         exe = str(Path(sys.executable).resolve())
-        script = str(Path(__file__).resolve().parent.parent / "main.py")
+        script = str(Path(__file__).resolve().parent.parent / script_name)
         params = subprocess.list2cmdline([script, *args])
+
+    if wait:
+        ok, rc = run_elevated_and_wait(exe, params)
+        return bool(ok and rc == 0)
 
     shell32 = ctypes.WinDLL("shell32", use_last_error=True)
     shell32.ShellExecuteW.argtypes = [
@@ -281,8 +349,10 @@ def install_application(
     autostart_mode: str = "tray",
     scope: str = "user",
     install_service: bool = False,
+    install_vpn: bool = False,
+    source_data_dir: Optional[Path] = None,
 ) -> Path:
-    """Устанавливает LanDesk в выбранном режиме: user / all_users (AD Domain) / service (Windows Server RDS)."""
+    """Устанавливает LanDesk в выбранном режиме: user / all_users (AD Domain) / service (Windows Server RDS) + опционально VPN."""
     if sys.platform != "win32":
         raise OSError("Установка поддерживается только на Windows.")
 
@@ -290,6 +360,8 @@ def install_application(
         scope = "service"
     if scope not in ("user", "all_users", "service"):
         scope = "user"
+    if install_vpn and scope == "user":
+        raise PermissionError("Для установки сетевых протоколов LanRelay VPN требуются права администратора.")
     all_users = scope in ("all_users", "service")
     if all_users and not is_user_admin():
         raise PermissionError("Для установки для всех пользователей или как службу требуются права администратора.")
@@ -375,7 +447,23 @@ def install_application(
         winreg.SetValueEx(key, "NoRepair", 0, winreg.REG_DWORD, 1)
 
     if scope == "service":
+        if source_data_dir is not None:
+            try:
+                svc_dir = get_service_data_dir()
+                svc_dir.mkdir(parents=True, exist_ok=True)
+                migrate_portable_data(Path(source_data_dir), svc_dir)
+            except Exception:
+                pass
         install_windows_service(run_target)
+
+    if install_vpn and is_user_admin():
+        from .lanrelay_service import install_lanrelay_service
+
+        install_lanrelay_service(
+            run_target,
+            service_arg="--lanrelay-service",
+            source_data_dir=Path(source_data_dir) if source_data_dir is not None else get_data_dir(),
+        )
 
     return install_dir
 

@@ -8,6 +8,7 @@ from typing import Callable, Optional
 import customtkinter as ctk
 
 from ..assets_util import apply_window_icon
+from ..config import get_data_dir
 from ..i18n import t
 from ..installer import (
     get_all_users_install_dir,
@@ -38,7 +39,7 @@ class InstallDialog(ctk.CTkToplevel):
         sw = self.winfo_screenwidth()
         sh = self.winfo_screenheight()
         w = min(490, max(360, sw - 40))
-        h = min(510, max(400, sh - 80))
+        h = min(545, max(420, sh - 80))
         x = max(0, (sw - w) // 2)
         y = max(0, (sh - h) // 2)
         self.geometry(f"{w}x{h}+{x}+{y}")
@@ -140,6 +141,15 @@ class InstallDialog(ctk.CTkToplevel):
             text_color=theme.TEXT_PRIMARY,
         ).pack(anchor="w", padx=20, pady=4)
 
+        self.vpn_var = ctk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            card,
+            text=t("startup_chk_vpn"),
+            variable=self.vpn_var,
+            font=theme.font_body(11, bold=True),
+            text_color=theme.TEXT_PRIMARY,
+        ).pack(anchor="w", padx=20, pady=4)
+
         btn_row = ctk.CTkFrame(card, fg_color="transparent")
         btn_row.pack(fill="x", side="bottom", padx=20, pady=(12, 16))
 
@@ -193,6 +203,10 @@ class InstallDialog(ctk.CTkToplevel):
         create_desktop = bool(self.desktop_var.get())
         create_startmenu = bool(self.startmenu_var.get())
         enable_autostart = bool(self.autostart_var.get())
+        install_vpn = bool(self.vpn_var.get())
+        if install_vpn and scope == "user":
+            scope = "all_users"
+        src_data = get_data_dir()
 
         if scope in ("all_users", "service") and not is_user_admin():
             try:
@@ -202,6 +216,8 @@ class InstallDialog(ctk.CTkToplevel):
                     create_start_menu=create_startmenu,
                     enable_autostart=enable_autostart,
                     autostart_mode=self._autostart_mode,
+                    install_vpn=install_vpn,
+                    source_data_dir=src_data,
                 )
                 if launched:
                     messagebox.showinfo(t("install_title"), t("install_uac_started"), parent=self)
@@ -219,6 +235,8 @@ class InstallDialog(ctk.CTkToplevel):
                 autostart_mode=self._autostart_mode,
                 scope=scope,
                 install_service=(scope == "service"),
+                install_vpn=install_vpn,
+                source_data_dir=src_data,
             )
         except Exception as exc:
             messagebox.showerror(t("install_title"), t("install_err", err=exc), parent=self)
