@@ -166,6 +166,22 @@ def write_lanrelay_runtime_prefs(
         return False
 
 
+def stop_lanrelay_service_tunnel(wait_sec: float = 2.5) -> bool:
+    """Сигнализирует службе LanRelayService остановить туннель и ждёт перехода в stopped."""
+    if not is_lanrelay_service_active():
+        return False
+    write_lanrelay_runtime_prefs(tunnel_enabled=False)
+    deadline = time.monotonic() + max(0.2, float(wait_sec))
+    while time.monotonic() < deadline:
+        if not is_lanrelay_service_active():
+            return True
+        st = read_lanrelay_service_status() or {}
+        if str(st.get("tunnel_state") or "").lower() == "stopped":
+            return True
+        time.sleep(0.15)
+    return False
+
+
 def is_lanrelay_service_active(*, max_age_sec: float = 30.0) -> bool:
     """True, если служба LanRelayService работает (по SCM или по свежему heartbeat service_status.json)."""
     if is_lanrelay_service_running():
@@ -640,6 +656,7 @@ def run_lanrelay_service() -> int:
 
     prefs_path = get_lanrelay_runtime_prefs_path()
     last_mtimes: Dict[str, float] = {"prefs": 0.0, "cfg": 0.0}
+    desired_tunnel: List[Optional[bool]] = [None]
 
     def _reload_live_prefs() -> None:
         changed_cfg = False
@@ -673,10 +690,9 @@ def run_lanrelay_service() -> int:
                             agent.set_routing_prefs(exit_mode=new_em, local_routes=new_lr)
                         if "tunnel_enabled" in prefs:
                             want_on = bool(prefs["tunnel_enabled"])
+                            desired_tunnel[0] = want_on
                             cur_state = agent.snapshot().tunnel_state
-                            if not want_on and cur_state in ("active", "starting"):
-                                threading.Thread(target=agent.stop_tunnel, daemon=True).start()
-                            elif want_on and cur_state not in ("active", "starting"):
+                            if want_on and cur_state not in ("active", "starting"):
                                 threading.Thread(target=agent.start_tunnel, daemon=True).start()
                         fw_dict = prefs.get("firewall")
                         if isinstance(fw_dict, dict):
@@ -687,6 +703,10 @@ def run_lanrelay_service() -> int:
                             cfg.lanrelay_fw_allow_icmp = bool(fw_dict.get("allow_icmp", True))
                             cfg.lanrelay_fw_rules = list(fw_dict.get("rules") or [])
                             changed_cfg = True
+            if desired_tunnel[0] is False:
+                cur_state = agent.snapshot().tunnel_state
+                if cur_state in ("active", "starting"):
+                    agent.stop_tunnel()
         except Exception:
             pass
 
@@ -804,7 +824,7 @@ def run_lanrelay_service() -> int:
                 _start_agent_and_tunnel()
                 _set_state(SERVICE_RUNNING, accepted=SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN)
                 while not stop_ev.is_set():
-                    stop_ev.wait(1.0)
+                    stop_ev.wait(0.35)
                     if not stop_ev.is_set():
                         _reload_live_prefs()
                         _maybe_publish_metrics()
@@ -828,7 +848,7 @@ def run_lanrelay_service() -> int:
     _start_agent_and_tunnel()
     try:
         while not stop_ev.is_set():
-            stop_ev.wait(1.0)
+            stop_ev.wait(0.35)
             if not stop_ev.is_set():
                 _reload_live_prefs()
                 _maybe_publish_metrics()

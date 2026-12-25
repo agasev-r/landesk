@@ -1,33 +1,33 @@
 {
-  "latest_version": "2.2.0",
-  "updated_at": "2026-12-25T21:17:07Z",
+  "latest_version": "2.2.1",
+  "updated_at": "2026-12-25T21:23:58Z",
   "apps": {
     "landesk": {
-      "version": "2.2.0",
+      "version": "2.2.1",
       "file": "LanDesk.exe",
       "url": "https://desk.hostnet.space/downloads/LanDesk.exe",
-      "sha256": "a2ee5a6864693e511402d2a9553575b9bba37a2f221966282748fe668b5216e1",
-      "size": 27128391,
-      "changelog_uk": "Автоматична перевірка оновлень, виправлено повне видалення служб і тунелю LanRelay, оптимізація long-poll (Relay v3.2).",
-      "changelog_en": "Automatic update check, fixed full removal of LanDesk/LanRelay services and tunnel, long-poll scaling (Relay v3.2)."
+      "sha256": "c089f64f75ba418decfc367aeadacc230b9c24661e0c0d91c2a71e9db4273753",
+      "size": 27128511,
+      "changelog_uk": "Зупинка VPN-тунелю LanRelay при закритті програми (LanRelay X / вихід з LanDesk), виправлено відключення адаптера «LanDesk LanRelay» при видаленні.",
+      "changelog_en": "Stop LanRelay VPN tunnel on app close/exit (LanRelay X / LanDesk quit), fixed 'LanDesk LanRelay' Wintun adapter cleanup on uninstall."
     },
     "landesk_client": {
-      "version": "2.2.0",
+      "version": "2.2.1",
       "file": "LanDeskClient.exe",
       "url": "https://desk.hostnet.space/downloads/LanDeskClient.exe",
-      "sha256": "336a6ebb30c2e4d17c074372093ae11392e8c8f9a32c3bc64da9da6fa3324763",
-      "size": 27126888,
-      "changelog_uk": "Автоматична перевірка оновлень, виправлено повне видалення служб і тунелю LanRelay, оптимізація long-poll (Relay v3.2).",
-      "changelog_en": "Automatic update check, fixed full removal of LanDesk/LanRelay services and tunnel, long-poll scaling (Relay v3.2)."
+      "sha256": "05d680e6c2955229ceecacf75950db9d43bb2e7c34ecebbc79bee7cfe7683249",
+      "size": 27127712,
+      "changelog_uk": "Зупинка VPN-тунелю LanRelay при закритті програми (LanRelay X / вихід з LanDesk), виправлено відключення адаптера «LanDesk LanRelay» при видаленні.",
+      "changelog_en": "Stop LanRelay VPN tunnel on app close/exit (LanRelay X / LanDesk quit), fixed 'LanDesk LanRelay' Wintun adapter cleanup on uninstall."
     },
     "lanrelay": {
-      "version": "2.2.0",
+      "version": "2.2.1",
       "file": "LanRelay.exe",
       "url": "https://desk.hostnet.space/downloads/LanRelay.exe",
-      "sha256": "ddf050d7c5dbc316a7174c6c8265649e2f607b0b508dcee9031a20cbd91f7bd6",
-      "size": 25948483,
-      "changelog_uk": "Автоматична перевірка оновлень, виправлено повне видалення служб і тунелю LanRelay, оптимізація long-poll (Relay v3.2).",
-      "changelog_en": "Automatic update check, fixed full removal of LanDesk/LanRelay services and tunnel, long-poll scaling (Relay v3.2)."
+      "sha256": "621aa4ebded5417ed61185b856c7b49cbe317560d5e339efaec3a4e7c9ee1ed7",
+      "size": 25947245,
+      "changelog_uk": "Зупинка VPN-тунелю LanRelay при закритті програми (LanRelay X / вихід з LanDesk), виправлено відключення адаптера «LanDesk LanRelay» при видаленні.",
+      "changelog_en": "Stop LanRelay VPN tunnel on app close/exit (LanRelay X / LanDesk quit), fixed 'LanDesk LanRelay' Wintun adapter cleanup on uninstall."
     },
     "landesk_apk": {
       "version": "2.1.0",

@@ -29,6 +29,7 @@ from ..lanrelay_service import (
     is_lanrelay_running_from_install_dir,
     is_lanrelay_service_active,
     read_lanrelay_service_status,
+    stop_lanrelay_service_tunnel,
     uninstall_lanrelay_application,
     write_lanrelay_runtime_prefs,
 )
@@ -136,6 +137,10 @@ class LanRelayInstallDialog(ctk.CTkToplevel):
             agent = getattr(self.master, "agent", None)
             if agent is not None:
                 agent.stop()
+        except Exception:
+            pass
+        try:
+            stop_lanrelay_service_tunnel(wait_sec=2.0)
         except Exception:
             pass
         uninstall_lanrelay_application()
@@ -278,6 +283,8 @@ class LanRelayWindow(ctk.CTk):
             if svc.get("virtual_ip"):
                 self._lanrelay_ip = str(svc["virtual_ip"])
                 self.ip_lbl.configure(text=self._lanrelay_ip)
+            if self.config.lanrelay_auto_connect:
+                write_lanrelay_runtime_prefs(tunnel_enabled=True)
             self.agent.start()
             return
         self.agent.start()
@@ -552,9 +559,6 @@ class LanRelayWindow(ctk.CTk):
         self.focus_force()
 
     def _on_close(self) -> None:
-        if self._enable_tray and not self._quitting:
-            self.withdraw()
-            return
         self.quit_app()
 
     def quit_app(self) -> None:
@@ -563,6 +567,10 @@ class LanRelayWindow(ctk.CTk):
         self._quitting = True
         try:
             self.agent.stop()
+        except Exception:
+            pass
+        try:
+            stop_lanrelay_service_tunnel(wait_sec=2.5)
         except Exception:
             pass
         if self._tray_icon is not None:

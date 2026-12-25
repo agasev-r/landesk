@@ -1,6 +1,6 @@
 """LanDesk — клиент-сервер удалённого рабочего стола (LAN + desk.hostnet.space)."""
 
-__version__ = "2.2.0"
+__version__ = "2.2.1"
 APP_NAME = "LanDesk"
 DEFAULT_PORT = 5980
 DEFAULT_RELAY_URL = "https://relay.hostnet.space/relay.php"

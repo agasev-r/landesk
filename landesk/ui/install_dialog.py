@@ -258,6 +258,12 @@ class InstallDialog(ctk.CTkToplevel):
                 agent.stop()
         except Exception:
             pass
+        try:
+            from ..lanrelay_service import stop_lanrelay_service_tunnel
+
+            stop_lanrelay_service_tunnel(wait_sec=2.0)
+        except Exception:
+            pass
         uninstall_application()
         if self._on_changed:
             try:

@@ -4076,6 +4076,78 @@ def test_index_php_displays_versions_from_versions_json(tmp_path: Path):
         assert want in out, f"Missing {want} in index.php output"
 
 
+def test_stop_lanrelay_service_tunnel_waits_for_stopped(monkeypatch):
+    """Перевіряє, що stop_lanrelay_service_tunnel() пише tunnel_enabled=False і чекає переходу у stopped."""
+    from landesk import lanrelay_service
+
+    prefs_calls = []
+    states = iter([{"tunnel_state": "active"}, {"tunnel_state": "starting"}, {"tunnel_state": "stopped"}])
+    monkeypatch.setattr(lanrelay_service, "is_lanrelay_service_active", lambda: True)
+    monkeypatch.setattr(lanrelay_service, "write_lanrelay_runtime_prefs", lambda **kw: prefs_calls.append(kw) or True)
+    monkeypatch.setattr(lanrelay_service, "read_lanrelay_service_status", lambda: next(states, {"tunnel_state": "stopped"}))
+
+    assert lanrelay_service.stop_lanrelay_service_tunnel(wait_sec=1.5) is True
+    assert prefs_calls == [{"tunnel_enabled": False}]
+
+    prefs_calls.clear()
+    monkeypatch.setattr(lanrelay_service, "is_lanrelay_service_active", lambda: False)
+    assert lanrelay_service.stop_lanrelay_service_tunnel(wait_sec=0.5) is False
+    assert prefs_calls == []
+
+
+def test_quit_app_stops_service_tunnel_and_lanrelay_close_quits(monkeypatch, tmp_path: Path):
+    """Перевіряє, що закриття LanRelay (X) і quit_app() у LanDesk/LanRelay зупиняють тунель служби."""
+    from types import SimpleNamespace
+    from landesk import installer, lanrelay_service
+    from landesk.ui import lanrelay_app, main_window
+
+    svc_stops = []
+    monkeypatch.setattr(lanrelay_app, "stop_lanrelay_service_tunnel", lambda wait_sec=2.5: svc_stops.append(("lanrelay", wait_sec)) or True)
+    monkeypatch.setattr(lanrelay_service, "stop_lanrelay_service_tunnel", lambda wait_sec=2.5: svc_stops.append(("main", wait_sec)) or True)
+
+    # LanRelayWindow._on_close має викликати quit_app, а не ховати у трей
+    closed = []
+    dummy_lr = SimpleNamespace(
+        _quitting=False,
+        _enable_tray=True,
+        _tray_icon=None,
+        agent=SimpleNamespace(stop=lambda: closed.append("lr_agent")),
+        destroy=lambda: closed.append("lr_destroy"),
+    )
+    dummy_lr.quit_app = lambda: lanrelay_app.LanRelayWindow.quit_app(dummy_lr)
+    lanrelay_app.LanRelayWindow._on_close(dummy_lr)
+    assert "lr_agent" in closed and "lr_destroy" in closed
+    assert ("lanrelay", 2.5) in svc_stops
+
+    # LanDesk MainWindow.quit_app має викликати stop_lanrelay_service_tunnel
+    mw_closed = []
+    dummy_mw = SimpleNamespace(
+        _quitting=False,
+        relay_agent=SimpleNamespace(_on_status=None, stop=lambda: mw_closed.append("relay")),
+        _hide_tray_popup=lambda: None,
+        _tray_popup=None,
+        _active_viewers=[],
+        lanrelay_agent=SimpleNamespace(stop=lambda: mw_closed.append("lr_agent")),
+        server=SimpleNamespace(stop=lambda: mw_closed.append("server")),
+        contacts=SimpleNamespace(close=lambda: mw_closed.append("contacts")),
+        _tray_icon=None,
+        destroy=lambda: mw_closed.append("mw_destroy"),
+    )
+    main_window.MainWindow.quit_app(dummy_mw)
+    assert "lr_agent" in mw_closed and "mw_destroy" in mw_closed
+    assert ("main", 2.5) in svc_stops
+
+    # cleanup_lanrelay_artifacts має вимикати обидва імена адаптера ("LanDesk LanRelay" і "LanRelay")
+    netsh_cmds = []
+    monkeypatch.setenv("PROGRAMDATA", str(tmp_path))
+    monkeypatch.setattr(installer.sys, "platform", "win32")
+    monkeypatch.setattr(installer.subprocess, "run", lambda cmd, **kw: netsh_cmds.append(list(cmd)))
+    installer.cleanup_lanrelay_artifacts()
+    ifaces = [c[4] for c in netsh_cmds if len(c) >= 6 and c[:4] == ["netsh", "interface", "set", "interface"]]
+    assert "LanDesk LanRelay" in ifaces
+    assert "LanRelay" in ifaces
+
+
 
 
 

@@ -276,23 +276,28 @@ def cleanup_lanrelay_artifacts() -> None:
     """Удаляет временные файлы статуса служб и пробует отключить адаптер LanRelay (best-effort)."""
     if sys.platform == "win32":
         programdata = Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData")
-        for rel in (("LanRelay", "service_status.json"), ("LanDesk", "service_status.json")):
+        for rel in (
+            ("LanRelay", "service_status.json"),
+            ("LanRelay", "runtime_prefs.json"),
+            ("LanDesk", "service_status.json"),
+        ):
             p = programdata / rel[0] / rel[1]
             try:
                 p.unlink(missing_ok=True)
             except OSError:
                 pass
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        try:
-            subprocess.run(
-                ["netsh", "interface", "set", "interface", "LanRelay", "admin=disabled"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=creationflags,
-                timeout=6,
-            )
-        except Exception:
-            pass
+        for iface_name in ("LanDesk LanRelay", "LanRelay"):
+            try:
+                subprocess.run(
+                    ["netsh", "interface", "set", "interface", iface_name, "admin=disabled"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=creationflags,
+                    timeout=6,
+                )
+            except Exception:
+                pass
 
 
 def launch_elevated_uninstall(script_name: str = "main.py") -> bool:

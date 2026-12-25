@@ -482,7 +482,7 @@ class MainWindow(ctk.CTk):
 
         if (self.config.relay_url or DEFAULT_RELAY_URL) and self.config.relay_room_id:
             self.after(250, self._start_relay_agent)
-            self.after(350, self.lanrelay_agent.start)
+            self.after(350, self._start_lanrelay_backend)
 
         if not self._client_only:
             self.after(650, self.refresh_all_statuses)
@@ -490,6 +490,16 @@ class MainWindow(ctk.CTk):
         if not self._client_only and self.config.get_cloud_token(self.secret_box):
             self.after(450, self._restore_cloud_session_async)
         self.after(5000, self._check_update_async)
+
+    def _start_lanrelay_backend(self) -> None:
+        self.lanrelay_agent.start()
+        try:
+            from ..lanrelay_service import is_lanrelay_service_active, write_lanrelay_runtime_prefs
+
+            if self.config.lanrelay_auto_connect and is_lanrelay_service_active():
+                write_lanrelay_runtime_prefs(tunnel_enabled=True)
+        except Exception:
+            pass
 
     def _check_update_async(self) -> None:
         if getattr(self, "_quitting", False) or not self.winfo_exists():
@@ -2708,6 +2718,12 @@ class MainWindow(ctk.CTk):
             pass
         try:
             self.lanrelay_agent.stop()
+        except Exception:
+            pass
+        try:
+            from ..lanrelay_service import stop_lanrelay_service_tunnel
+
+            stop_lanrelay_service_tunnel(wait_sec=2.5)
         except Exception:
             pass
         try:
