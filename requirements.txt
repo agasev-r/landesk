@@ -1,0 +1,4 @@
+customtkinter>=6.0.0
+pillow>=12.0.0
+cryptography>=44.0.0
+pystray>=0.19.5

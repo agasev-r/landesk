@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LanDesk</string>
+    <string name="accessibility_label">LanDesk — Віддалене керування</string>
+    <string name="accessibility_desc">Дозволяє виконувати натискання, свайпи, прокрутку та введення тексту під час сеансу віддаленого доступу LanDesk з вашого ПК.</string>
+</resources>

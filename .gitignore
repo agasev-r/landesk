@@ -1,0 +1,51 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+
+# Build outputs & large binaries / archives
+build/
+dist/
+*.exe
+*.apk
+*.aab
+*.zip
+desk_hostnet_space_hestia.zip
+
+# Local runtime data & secrets
+data/
+secret.key
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.jks
+*.keystore
+
+# Web site runtime & deployed binaries
+web_site/downloads/*.exe
+web_site/downloads/*.apk
+web_site/downloads/*.aab
+web_site/storage/config.php
+web_site/storage/installed.lock
+web_site/storage/relay_queue/
+web_site/storage/captcha_used/
+web_site/storage/blocked/
+
+# Android build artifacts & local SDK config
+android_app/.gradle/
+android_app/.idea/
+android_app/local.properties
+android_app/app/build/
+android_app/build/
+android_app/*.jks
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+.vscode/

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <item
+        android:id="@+id/nav_device"
+        android:icon="@android:drawable/ic_menu_view"
+        android:title="Мій пристрій" />
+    <item
+        android:id="@+id/nav_connect"
+        android:icon="@android:drawable/ic_menu_share"
+        android:title="Підключення" />
+    <item
+        android:id="@+id/nav_contacts"
+        android:icon="@android:drawable/ic_menu_agenda"
+        android:title="Контакти" />
+</menu>

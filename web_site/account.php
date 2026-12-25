@@ -1,0 +1,1271 @@
+<?php
+/**
+ * Особистий кабінет і хмарний довідник LanDesk v2.0 (UA / EN):
+ * реєстрація, підтвердження Email, контакти (CRUD + онлайн + паролі),
+ * групи (CRUD + спільний доступ із блокуванням/видаленням),
+ * зміна пароля та Email із підтвердженням.
+ */
+
+declare(strict_types=1);
+
+define('LANDESK_APP', true);
+require_once __DIR__ . '/lib/db.php';
+require_once __DIR__ . '/lib/auth.php';
+require_once __DIR__ . '/lib/lang.php';
+
+if (!ld_is_installed()) {
+    header('Location: install.php');
+    exit;
+}
+
+ld_security_headers();
+ld_start_session();
+$lang = ld_site_lang();
+$uk = ($lang === 'uk');
+$cfg = ld_config();
+$siteTitle = (string)($cfg['site_title'] ?? 'desk.hostnet.space');
+$pdo = ld_pdo();
+
+$flash = '';
+$flashType = 'ok';
+$mode = (string)($_GET['mode'] ?? 'login'); // login | register | verify
+$tab = (string)($_GET['tab'] ?? 'contacts');
+if (!in_array($tab, ['contacts', 'groups', 'settings'], true)) {
+    $tab = 'contacts';
+}
+$groupFilterInit = trim((string)($_GET['group'] ?? ''));
+
+if (isset($_GET['logout'])) {
+    unset($_SESSION['ld_user_id'], $_SESSION['ld_user_name'], $_SESSION['ld_user_csrf']);
+    header('Location: account.php');
+    exit;
+}
+
+// Підтвердження Email при реєстрації за посиланням (?verify=TOKEN)
+if (!empty($_GET['verify'])) {
+    $vtok = trim((string)$_GET['verify']);
+    $stmt = $pdo->prepare('SELECT id, username, is_verified, verify_expires FROM users WHERE verify_token = ? LIMIT 1');
+    $stmt->execute([$vtok]);
+    $u = $stmt->fetch();
+    if ($u === false) {
+        $flash = $uk ? 'Посилання підтвердження недійсне або вже використане.' : 'Verification link is invalid or already used.';
+        $flashType = 'err';
+    } elseif ((string)$u['verify_expires'] !== '' && (string)$u['verify_expires'] < ld_now()) {
+        $flash = $uk ? 'Термін дії посилання минув.' : 'Verification link has expired.';
+        $flashType = 'err';
+    } else {
+        $upd = $pdo->prepare("UPDATE users SET is_verified = 1, verify_code = '', verify_token = '' WHERE id = ?");
+        $upd->execute([(int)$u['id']]);
+        $flash = $uk ? 'Email успішно підтверджено! Тепер можна увійти.' : 'Email verified! You can now sign in.';
+        $mode = 'login';
+    }
+}
+
+// Підтвердження зміни Email за посиланням (?confirm_email=TOKEN)
+if (!empty($_GET['confirm_email'])) {
+    $ctok = trim((string)$_GET['confirm_email']);
+    $stmt = $pdo->prepare("SELECT id, pending_email, email_change_expires FROM users WHERE email_change_token = ? AND pending_email <> '' LIMIT 1");
+    $stmt->execute([$ctok]);
+    $u = $stmt->fetch();
+    if ($u === false) {
+        $flash = $uk ? 'Посилання зміни Email недійсне або вже використане.' : 'Email change link is invalid or already used.';
+        $flashType = 'err';
+    } elseif ((string)$u['email_change_expires'] !== '' && (string)$u['email_change_expires'] < ld_now()) {
+        $flash = $uk ? 'Термін дії посилання зміни Email минув.' : 'Email change link has expired.';
+        $flashType = 'err';
+    } else {
+        $newEmail = strtolower(trim((string)$u['pending_email']));
+        $dup = $pdo->prepare('SELECT id FROM users WHERE LOWER(email) = LOWER(?) AND id <> ? LIMIT 1');
+        $dup->execute([$newEmail, (int)$u['id']]);
+        if ($dup->fetch() !== false) {
+            $flash = $uk ? 'Цей Email уже зайнятий іншим користувачем.' : 'This Email is already used by another account.';
+            $flashType = 'err';
+        } else {
+            $upd = $pdo->prepare("UPDATE users SET email = ?, pending_email = '', email_change_code = '', email_change_token = '', email_change_expires = '' WHERE id = ?");
+            $upd->execute([$newEmail, (int)$u['id']]);
+            $flash = $uk ? 'Email успішно змінено!' : 'Email updated successfully!';
+            if (!empty($_SESSION['ld_user_id'])) {
+                $tab = 'settings';
+            }
+        }
+    }
+}
+
+// Завантаження поточного авторизованого користувача
+function ld_load_session_user(PDO $pdo): ?array
+{
+    if (empty($_SESSION['ld_user_id'])) {
+        return null;
+    }
+    $stmt = $pdo->prepare('SELECT * FROM users WHERE id = ? LIMIT 1');
+    $stmt->execute([(int)$_SESSION['ld_user_id']]);
+    $u = $stmt->fetch();
+    if ($u === false || (int)$u['is_blocked'] === 1) {
+        unset($_SESSION['ld_user_id'], $_SESSION['ld_user_name'], $_SESSION['ld_user_csrf']);
+        return null;
+    }
+    return $u;
+}
+
+$curUser = ld_load_session_user($pdo);
+if ($curUser !== null && empty($_SESSION['ld_user_csrf'])) {
+    $_SESSION['ld_user_csrf'] = bin2hex(random_bytes(24));
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    $act = (string)($_POST['act'] ?? '');
+
+    // Публічні дії (вхід, реєстрація, підтвердження)
+    if ($act === 'register') {
+        $mode = 'register';
+        $username = trim((string)($_POST['username'] ?? ''));
+        $email = strtolower(trim((string)($_POST['email'] ?? '')));
+        $pw = (string)($_POST['password'] ?? '');
+        $pw2 = (string)($_POST['password2'] ?? '');
+        $capTok = (string)($_POST['captcha_token'] ?? '');
+        $capAns = (string)($_POST['captcha_answer'] ?? '');
+
+        if (!ld_captcha_verify($cfg, $capTok, $capAns)) {
+            $flash = $uk ? 'Невірна відповідь на капчу.' : 'Incorrect CAPTCHA answer.';
+            $flashType = 'err';
+        } elseif (!preg_match('/^[A-Za-z0-9._-]{3,32}$/', $username)) {
+            $flash = $uk ? 'Логін: 3–32 символи (латиниця, цифри, . _ -).' : 'Username: 3-32 chars (letters, digits, . _ -).';
+            $flashType = 'err';
+        } elseif (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            $flash = $uk ? 'Вкажіть коректний Email.' : 'Please enter a valid Email.';
+            $flashType = 'err';
+        } elseif (strlen($pw) < 6) {
+            $flash = $uk ? 'Пароль має містити мінімум 6 символів.' : 'Password must be at least 6 characters.';
+            $flashType = 'err';
+        } elseif ($pw !== $pw2) {
+            $flash = $uk ? 'Паролі не співпадають.' : 'Passwords do not match.';
+            $flashType = 'err';
+        } else {
+            $chk = $pdo->prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?) LIMIT 1');
+            $chk->execute([$username, $email]);
+            if ($chk->fetch() !== false) {
+                $flash = $uk ? 'Користувач із таким логіном або Email вже існує.' : 'Username or Email already exists.';
+                $flashType = 'err';
+            } else {
+                $code = str_pad((string)random_int(0, 999999), 6, '0', STR_PAD_LEFT);
+                $vTok = bin2hex(random_bytes(24));
+                $exp = date('Y-m-d H:i:s', time() + 86400);
+                $ins = $pdo->prepare('
+                    INSERT INTO users (username, email, password_hash, is_verified, verify_code, verify_token, verify_expires, is_blocked, created_at)
+                    VALUES (?, ?, ?, 0, ?, ?, ?, 0, ?)
+                ');
+                $ins->execute([$username, $email, password_hash($pw, PASSWORD_DEFAULT), $code, $vTok, $exp, ld_now()]);
+                ld_ensure_user_default_group($pdo, (int)$pdo->lastInsertId());
+                $sent = ld_send_verification_email($email, $username, $code, $vTok, $cfg);
+                $flash = $sent
+                    ? ($uk ? 'Реєстрація успішна! Код підтвердження надіслано на ваш Email.' : 'Registered! Verification code sent to your Email.')
+                    : ($uk ? 'Акаунт створено. Якщо лист не надійшов, адміністратор може підтвердити його вручну.' : 'Account created. If email did not arrive, an admin can verify it manually.');
+                $mode = 'verify';
+            }
+        }
+    } elseif ($act === 'verify') {
+        $mode = 'verify';
+        $login = trim((string)($_POST['login'] ?? ''));
+        $code = trim((string)($_POST['code'] ?? ''));
+        $stmt = $pdo->prepare('SELECT * FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?) LIMIT 1');
+        $stmt->execute([$login, $login]);
+        $u = $stmt->fetch();
+        if ($u === false || (string)$u['verify_code'] === '' || !hash_equals((string)$u['verify_code'], $code)) {
+            $flash = $uk ? 'Невірний логін/Email або код підтвердження.' : 'Invalid username/email or verification code.';
+            $flashType = 'err';
+        } elseif ((int)$u['is_blocked'] === 1) {
+            $flash = $uk ? 'Акаунт заблоковано адміністратором.' : 'Account is blocked by administrator.';
+            $flashType = 'err';
+        } else {
+            $upd = $pdo->prepare("UPDATE users SET is_verified = 1, verify_code = '', verify_token = '' WHERE id = ?");
+            $upd->execute([(int)$u['id']]);
+            $flash = $uk ? 'Email підтверджено! Можете увійти.' : 'Email verified! You can now sign in.';
+            $mode = 'login';
+        }
+    } elseif ($act === 'login') {
+        $mode = 'login';
+        $login = trim((string)($_POST['login'] ?? ''));
+        $pw = (string)($_POST['password'] ?? '');
+        $stmt = $pdo->prepare('SELECT * FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?) LIMIT 1');
+        $stmt->execute([$login, $login]);
+        $u = $stmt->fetch();
+        if ($u === false || !password_verify($pw, (string)$u['password_hash'])) {
+            $flash = $uk ? 'Невірний логін або пароль.' : 'Invalid login or password.';
+            $flashType = 'err';
+        } elseif ((int)$u['is_blocked'] === 1) {
+            $flash = $uk ? 'Акаунт заблоковано адміністратором.' : 'Account is blocked.';
+            $flashType = 'err';
+        } elseif ((int)$u['is_verified'] !== 1) {
+            $flash = $uk ? 'Спочатку підтвердьте Email.' : 'Please verify your Email first.';
+            $flashType = 'err';
+            $mode = 'verify';
+        } else {
+            session_regenerate_id(true);
+            $_SESSION['ld_user_id'] = (int)$u['id'];
+            $_SESSION['ld_user_name'] = (string)$u['username'];
+            $_SESSION['ld_user_csrf'] = bin2hex(random_bytes(24));
+            $upd = $pdo->prepare('UPDATE users SET last_login = ? WHERE id = ?');
+            $upd->execute([ld_now(), (int)$u['id']]);
+            header('Location: account.php');
+            exit;
+        }
+    } elseif ($curUser !== null) {
+        // Авторизовані дії з перевіркою CSRF
+        $postedCsrf = (string)($_POST['csrf'] ?? '');
+        $sessionCsrf = (string)($_SESSION['ld_user_csrf'] ?? '');
+        if ($sessionCsrf === '' || $postedCsrf === '' || !hash_equals($sessionCsrf, $postedCsrf)) {
+            $flash = $uk ? 'Помилка безпеки (CSRF). Оновіть сторінку та спробуйте ще раз.' : 'Security token mismatch (CSRF). Please refresh and try again.';
+            $flashType = 'err';
+        } else {
+            $uid = (int)$curUser['id'];
+            try {
+                if ($act === 'contact_save') {
+                    $tab = 'contacts';
+                    $cid = trim((string)($_POST['contact_id'] ?? ''));
+                    if (strpos($cid, 'shared:') === 0) {
+                        throw new RuntimeException($uk ? 'Не можна змінювати спільний пристрій.' : 'Cannot edit a shared device.');
+                    }
+                    $host = trim((string)($_POST['host'] ?? ''));
+                    if ($host === '') {
+                        throw new RuntimeException($uk ? 'Вкажіть ID або IP пристрою.' : 'Please enter device ID or IP.');
+                    }
+                    $name = trim((string)($_POST['name'] ?? '')) ?: $host;
+                    $port = max(1, min(65535, (int)($_POST['port'] ?? 5980)));
+                    $pwEnc = ld_encrypt_contact_pw((string)($_POST['password'] ?? ''), $cfg);
+                    $group = ld_ensure_user_group($pdo, $uid, (string)($_POST['group_name'] ?? 'Загальні'));
+                    $notes = ld_substr(trim((string)($_POST['notes'] ?? '')), 0, 1000);
+                    $now = ld_now();
+
+                    if ($cid !== '') {
+                        $chk = $pdo->prepare('SELECT id FROM user_contacts WHERE id = ? AND user_id = ? LIMIT 1');
+                        $chk->execute([$cid, $uid]);
+                        if ($chk->fetch() === false) {
+                            throw new RuntimeException($uk ? 'Пристрій не знайдено.' : 'Device not found.');
+                        }
+                        $upd = $pdo->prepare('
+                            UPDATE user_contacts
+                            SET name = ?, host = ?, port = ?, password_enc = ?, group_name = ?, notes = ?, updated_at = ?
+                            WHERE id = ? AND user_id = ?
+                        ');
+                        $upd->execute([$name, $host, $port, $pwEnc, $group, $notes, $now, $cid, $uid]);
+                        $flash = $uk ? "Пристрій «{$name}» оновлено." : "Device \"{$name}\" updated.";
+                    } else {
+                        $newId = bin2hex(random_bytes(16));
+                        $ins = $pdo->prepare('
+                            INSERT INTO user_contacts (id, user_id, name, host, port, password_enc, group_name, notes, last_connected, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, \'\', ?, ?)
+                        ');
+                        $ins->execute([$newId, $uid, $name, $host, $port, $pwEnc, $group, $notes, $now, $now]);
+                        $flash = $uk ? "Пристрій «{$name}» додано." : "Device \"{$name}\" added.";
+                    }
+                } elseif ($act === 'contact_delete') {
+                    $tab = 'contacts';
+                    $cid = trim((string)($_POST['contact_id'] ?? ''));
+                    $del = $pdo->prepare('DELETE FROM user_contacts WHERE id = ? AND user_id = ?');
+                    $del->execute([$cid, $uid]);
+                    $flash = $uk ? 'Пристрій видалено.' : 'Device deleted.';
+                } elseif ($act === 'group_create') {
+                    $tab = 'groups';
+                    $gName = ld_substr(trim((string)($_POST['name'] ?? '')), 0, 120);
+                    if ($gName === '' || in_array(ld_lower($gName), ['усі', 'все', 'all'], true)) {
+                        throw new RuntimeException($uk ? 'Некоректна назва групи.' : 'Invalid group name.');
+                    }
+                    $chk = $pdo->prepare('SELECT name FROM user_groups WHERE user_id = ?');
+                    $chk->execute([$uid]);
+                    foreach ($chk->fetchAll() as $r) {
+                        if (ld_lower((string)$r['name']) === ld_lower($gName)) {
+                            throw new RuntimeException($uk ? 'Така група вже існує.' : 'Group already exists.');
+                        }
+                    }
+                    $ins = $pdo->prepare('INSERT INTO user_groups (user_id, name, created_at) VALUES (?, ?, ?)');
+                    $ins->execute([$uid, $gName, ld_now()]);
+                    $flash = $uk ? "Групу «{$gName}» створено." : "Group \"{$gName}\" created.";
+                } elseif ($act === 'group_rename') {
+                    $tab = 'groups';
+                    $gid = (int)($_POST['group_id'] ?? 0);
+                    $newName = ld_substr(trim((string)($_POST['new_name'] ?? '')), 0, 120);
+                    if ($newName === '' || in_array(ld_lower($newName), ['усі', 'все', 'all'], true)) {
+                        throw new RuntimeException($uk ? 'Некоректна назва групи.' : 'Invalid group name.');
+                    }
+                    $gStmt = $pdo->prepare('SELECT id, name FROM user_groups WHERE id = ? AND user_id = ? LIMIT 1');
+                    $gStmt->execute([$gid, $uid]);
+                    $row = $gStmt->fetch();
+                    if ($row === false) {
+                        throw new RuntimeException($uk ? 'Групу не знайдено.' : 'Group not found.');
+                    }
+                    $allG = $pdo->prepare('SELECT id, name FROM user_groups WHERE user_id = ?');
+                    $allG->execute([$uid]);
+                    foreach ($allG->fetchAll() as $other) {
+                        if ((int)$other['id'] !== $gid && ld_lower((string)$other['name']) === ld_lower($newName)) {
+                            throw new RuntimeException($uk ? 'Група з такою назвою вже існує.' : 'Another group already has this name.');
+                        }
+                    }
+                    $oldName = (string)$row['name'];
+                    $pdo->prepare('UPDATE user_groups SET name = ? WHERE id = ? AND user_id = ?')->execute([$newName, $gid, $uid]);
+                    $pdo->prepare('UPDATE user_contacts SET group_name = ? WHERE user_id = ? AND group_name = ?')->execute([$newName, $uid, $oldName]);
+                    $flash = $uk ? "Групу перейменовано на «{$newName}»." : "Group renamed to \"{$newName}\".";
+                } elseif ($act === 'group_delete') {
+                    $tab = 'groups';
+                    $gid = (int)($_POST['group_id'] ?? 0);
+                    $allStmt = $pdo->prepare('SELECT id, name FROM user_groups WHERE user_id = ? ORDER BY id ASC');
+                    $allStmt->execute([$uid]);
+                    $rows = $allStmt->fetchAll();
+                    if (count($rows) <= 1) {
+                        throw new RuntimeException($uk ? 'Не можна видалити останню групу.' : 'Cannot delete the last group.');
+                    }
+                    $target = null;
+                    $fallback = null;
+                    foreach ($rows as $r) {
+                        if ((int)$r['id'] === $gid) {
+                            $target = $r;
+                        } elseif ($fallback === null || ld_lower((string)$r['name']) === 'загальні') {
+                            $fallback = $r;
+                        }
+                    }
+                    if ($target === null) {
+                        throw new RuntimeException($uk ? 'Групу не знайдено.' : 'Group not found.');
+                    }
+                    $pdo->prepare('UPDATE user_contacts SET group_name = ? WHERE user_id = ? AND group_name = ?')
+                        ->execute([(string)$fallback['name'], $uid, (string)$target['name']]);
+                    $pdo->prepare('DELETE FROM user_group_shares WHERE group_id = ? AND owner_user_id = ?')->execute([$gid, $uid]);
+                    $pdo->prepare('DELETE FROM user_groups WHERE id = ? AND user_id = ?')->execute([$gid, $uid]);
+                    $flash = $uk
+                        ? "Групу «{$target['name']}» видалено. Пристрої перенесено до «{$fallback['name']}»."
+                        : "Group \"{$target['name']}\" deleted. Devices moved to \"{$fallback['name']}\".";
+                } elseif ($act === 'share_create') {
+                    $tab = 'groups';
+                    $gid = (int)($_POST['group_id'] ?? 0);
+                    $targetLogin = trim((string)($_POST['target_login'] ?? ''));
+                    if ($targetLogin === '') {
+                        throw new RuntimeException($uk ? 'Вкажіть логін або Email користувача.' : 'Enter username or Email.');
+                    }
+                    $gStmt = $pdo->prepare('SELECT id, name FROM user_groups WHERE id = ? AND user_id = ? LIMIT 1');
+                    $gStmt->execute([$gid, $uid]);
+                    $grp = $gStmt->fetch();
+                    if ($grp === false) {
+                        throw new RuntimeException($uk ? 'Групу не знайдено.' : 'Group not found.');
+                    }
+                    $tStmt = $pdo->prepare('SELECT id, username, is_verified, is_blocked FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?) LIMIT 1');
+                    $tStmt->execute([$targetLogin, $targetLogin]);
+                    $target = $tStmt->fetch();
+                    if ($target === false) {
+                        throw new RuntimeException($uk ? 'Користувача не знайдено.' : 'User not found.');
+                    }
+                    if ((int)$target['id'] === $uid) {
+                        throw new RuntimeException($uk ? 'Не можна поділитися групою із самим собою.' : 'Cannot share a group with yourself.');
+                    }
+                    if ((int)$target['is_verified'] !== 1 || (int)$target['is_blocked'] === 1) {
+                        throw new RuntimeException($uk ? 'Цей користувач ще не підтвердив Email або заблокований.' : 'Target user is unverified or blocked.');
+                    }
+                    $ex = $pdo->prepare('SELECT id, is_blocked FROM user_group_shares WHERE group_id = ? AND target_user_id = ? LIMIT 1');
+                    $ex->execute([$gid, (int)$target['id']]);
+                    $exRow = $ex->fetch();
+                    if ($exRow !== false) {
+                        if ((int)$exRow['is_blocked'] === 1) {
+                            $pdo->prepare('UPDATE user_group_shares SET is_blocked = 0 WHERE id = ? AND owner_user_id = ?')->execute([(int)$exRow['id'], $uid]);
+                            $flash = $uk ? "Доступ до групи «{$grp['name']}» для {$target['username']} знову дозволено." : "Access to \"{$grp['name']}\" for {$target['username']} restored.";
+                        } else {
+                            $flash = $uk ? "Група «{$grp['name']}» вже доступна для {$target['username']}." : "Group \"{$grp['name']}\" is already shared with {$target['username']}.";
+                        }
+                    } else {
+                        $ins = $pdo->prepare('INSERT INTO user_group_shares (owner_user_id, group_id, target_user_id, is_blocked, created_at) VALUES (?, ?, ?, 0, ?)');
+                        $ins->execute([$uid, $gid, (int)$target['id'], ld_now()]);
+                        $flash = $uk ? "Групою «{$grp['name']}» поділилися з {$target['username']}." : "Shared \"{$grp['name']}\" with {$target['username']}.";
+                    }
+                } elseif ($act === 'share_toggle') {
+                    $tab = 'groups';
+                    $sid = (int)($_POST['share_id'] ?? 0);
+                    $blk = ((int)($_POST['block'] ?? 0)) === 1 ? 1 : 0;
+                    $pdo->prepare('UPDATE user_group_shares SET is_blocked = ? WHERE id = ? AND owner_user_id = ?')->execute([$blk, $sid, $uid]);
+                    $flash = $blk === 1
+                        ? ($uk ? 'Доступ до групи заборонено.' : 'Group share blocked.')
+                        : ($uk ? 'Доступ до групи дозволено.' : 'Group share allowed.');
+                } elseif ($act === 'share_delete') {
+                    $tab = 'groups';
+                    $sid = (int)($_POST['share_id'] ?? 0);
+                    $pdo->prepare('DELETE FROM user_group_shares WHERE id = ? AND owner_user_id = ?')->execute([$sid, $uid]);
+                    $flash = $uk ? 'Спільний доступ видалено.' : 'Share removed.';
+                } elseif ($act === 'share_leave') {
+                    $tab = 'groups';
+                    $sid = (int)($_POST['share_id'] ?? 0);
+                    $pdo->prepare('DELETE FROM user_group_shares WHERE id = ? AND target_user_id = ?')->execute([$sid, $uid]);
+                    $flash = $uk ? 'Ви відписалися від спільної групи.' : 'Left shared group.';
+                } elseif ($act === 'change_password') {
+                    $tab = 'settings';
+                    $curPw = (string)($_POST['current_password'] ?? '');
+                    $newPw = (string)($_POST['new_password'] ?? '');
+                    $newPw2 = (string)($_POST['new_password2'] ?? '');
+                    if (!password_verify($curPw, (string)$curUser['password_hash'])) {
+                        throw new RuntimeException($uk ? 'Невірний поточний пароль.' : 'Incorrect current password.');
+                    }
+                    if (strlen($newPw) < 6) {
+                        throw new RuntimeException($uk ? 'Новий пароль має містити мінімум 6 символів.' : 'New password must be at least 6 characters.');
+                    }
+                    if ($newPw !== $newPw2) {
+                        throw new RuntimeException($uk ? 'Нові паролі не співпадають.' : 'New passwords do not match.');
+                    }
+                    $pdo->prepare('UPDATE users SET password_hash = ? WHERE id = ?')->execute([password_hash($newPw, PASSWORD_DEFAULT), $uid]);
+                    $curUser = ld_load_session_user($pdo);
+                    $flash = $uk ? 'Пароль успішно змінено.' : 'Password changed successfully.';
+                } elseif ($act === 'request_email_change') {
+                    $tab = 'settings';
+                    $newEmail = strtolower(trim((string)($_POST['new_email'] ?? '')));
+                    $curPw = (string)($_POST['current_password'] ?? '');
+                    if (!password_verify($curPw, (string)$curUser['password_hash'])) {
+                        throw new RuntimeException($uk ? 'Невірний поточний пароль.' : 'Incorrect current password.');
+                    }
+                    if (!filter_var($newEmail, FILTER_VALIDATE_EMAIL)) {
+                        throw new RuntimeException($uk ? 'Вкажіть коректний новий Email.' : 'Please enter a valid new Email.');
+                    }
+                    if ($newEmail === strtolower((string)$curUser['email'])) {
+                        throw new RuntimeException($uk ? 'Новий Email збігається з поточним.' : 'New Email is the same as current.');
+                    }
+                    $dup = $pdo->prepare('SELECT id FROM users WHERE LOWER(email) = LOWER(?) AND id <> ? LIMIT 1');
+                    $dup->execute([$newEmail, $uid]);
+                    if ($dup->fetch() !== false) {
+                        throw new RuntimeException($uk ? 'Цей Email уже використовується іншим акаунтом.' : 'This Email is already in use.');
+                    }
+                    $code = str_pad((string)random_int(0, 999999), 6, '0', STR_PAD_LEFT);
+                    $tok = bin2hex(random_bytes(24));
+                    $exp = date('Y-m-d H:i:s', time() + 86400);
+                    $pdo->prepare('UPDATE users SET pending_email = ?, email_change_code = ?, email_change_token = ?, email_change_expires = ? WHERE id = ?')
+                        ->execute([$newEmail, $code, $tok, $exp, $uid]);
+                    $sent = ld_send_email_change_verification($newEmail, (string)$curUser['username'], $code, $tok, $cfg);
+                    $curUser = ld_load_session_user($pdo);
+                    $flash = $sent
+                        ? ($uk ? "Код підтвердження надіслано на {$newEmail}." : "Confirmation code sent to {$newEmail}.")
+                        : ($uk ? "Запит створено для {$newEmail}. Перевірте налаштування SMTP, якщо лист не надійшов." : "Request created for {$newEmail}. Check SMTP if the email did not arrive.");
+                } elseif ($act === 'confirm_email_change') {
+                    $tab = 'settings';
+                    $code = trim((string)($_POST['code'] ?? ''));
+                    $pending = strtolower(trim((string)($curUser['pending_email'] ?? '')));
+                    $expected = (string)($curUser['email_change_code'] ?? '');
+                    $expires = (string)($curUser['email_change_expires'] ?? '');
+                    if ($pending === '' || $expected === '') {
+                        throw new RuntimeException($uk ? 'Немає активного запиту на зміну Email.' : 'No pending Email change request.');
+                    }
+                    if ($expires !== '' && $expires < ld_now()) {
+                        throw new RuntimeException($uk ? 'Термін дії коду минув. Створіть запит ще раз.' : 'Code has expired. Please request again.');
+                    }
+                    if (!hash_equals($expected, $code)) {
+                        throw new RuntimeException($uk ? 'Невірний код підтвердження.' : 'Invalid confirmation code.');
+                    }
+                    $dup = $pdo->prepare('SELECT id FROM users WHERE LOWER(email) = LOWER(?) AND id <> ? LIMIT 1');
+                    $dup->execute([$pending, $uid]);
+                    if ($dup->fetch() !== false) {
+                        throw new RuntimeException($uk ? 'Цей Email уже зайнятий.' : 'This Email is already in use.');
+                    }
+                    $pdo->prepare("UPDATE users SET email = ?, pending_email = '', email_change_code = '', email_change_token = '', email_change_expires = '' WHERE id = ?")
+                        ->execute([$pending, $uid]);
+                    $curUser = ld_load_session_user($pdo);
+                    $flash = $uk ? "Email успішно змінено на {$pending}." : "Email updated to {$pending}.";
+                } elseif ($act === 'cancel_email_change') {
+                    $tab = 'settings';
+                    $pdo->prepare("UPDATE users SET pending_email = '', email_change_code = '', email_change_token = '', email_change_expires = '' WHERE id = ?")
+                        ->execute([$uid]);
+                    $curUser = ld_load_session_user($pdo);
+                    $flash = $uk ? 'Запит на зміну Email скасовано.' : 'Email change request cancelled.';
+                }
+            } catch (Throwable $e) {
+                $flash = $e->getMessage();
+                $flashType = 'err';
+            }
+        }
+    }
+}
+
+$userContacts = [];
+$ownGroups = [];
+$outgoingShares = [];
+$incomingShares = [];
+$onlineCount = 0;
+$csrfToken = (string)($_SESSION['ld_user_csrf'] ?? '');
+
+if ($curUser !== null) {
+    header('Cache-Control: no-store, no-cache, must-revalidate');
+    header('Pragma: no-cache');
+
+    $uid = (int)$curUser['id'];
+    ld_ensure_user_default_group($pdo, $uid);
+    $storageDir = (string)($cfg['relay_storage'] ?? (LANDESK_STORAGE . '/relay_queue'));
+    $roomTtl = (int)($cfg['room_ttl_sec'] ?? 45);
+
+    // Допоміжна функція збагачення контакту статусом онлайн та розшифрованим паролем
+    $enrichContact = function (array $c, bool $shared, string $ownerName, string $groupKey, string $groupLabel, int $shareId = 0) use ($pdo, $storageDir, $roomTtl, $cfg, &$onlineCount): array {
+        $hostRaw = trim((string)($c['host'] ?? ''));
+        $stripped = preg_replace('/^relay:/i', '', $hostRaw) ?? $hostRaw;
+        $cleaned = preg_replace('/[\s-]+/', '', $stripped) ?? '';
+        $id9 = preg_match('/^\d{9}$/', $cleaned) ? $cleaned : '';
+        if ($id9 !== '') {
+            $isOnline = !ld_is_blocked_fast($pdo, $storageDir, $id9) && ld_is_room_online($storageDir, $id9, $roomTtl);
+            $status = $isOnline ? 'online' : 'offline';
+            if ($isOnline) {
+                $onlineCount++;
+            }
+            $displayHost = ld_format_id($id9);
+            $copyHost = $id9;
+        } else {
+            $status = 'lan';
+            $displayHost = $hostRaw;
+            $copyHost = $hostRaw;
+        }
+        $pwPlain = ld_decrypt_contact_pw((string)($c['password_enc'] ?? ''), $cfg);
+        $notes = (string)($c['notes'] ?? '');
+        $name = (string)($c['name'] ?? '');
+        $cid = (string)($c['id'] ?? '');
+        $searchText = ld_lower(implode(' ', [$name, $hostRaw, $id9, $groupLabel, $notes, $ownerName]));
+        return [
+            'id' => $cid,
+            'contact_param' => $shared ? ('shared:' . $shareId . ':' . $cid) : $cid,
+            'name' => $name,
+            'host' => $hostRaw,
+            'port' => (int)($c['port'] ?? 5980),
+            'display_host' => $displayHost,
+            'copy_host' => $copyHost,
+            'status' => $status,
+            'password' => $pwPlain,
+            'group_name' => (string)($c['group_name'] ?? 'Загальні'),
+            'group_key' => $groupKey,
+            'group_label' => $groupLabel,
+            'notes' => $notes,
+            'last_connected' => (string)($c['last_connected'] ?? ''),
+            'shared' => $shared,
+            'owner' => $ownerName,
+            'search' => $searchText,
+        ];
+    };
+
+    // Власні групи
+    $gStmt = $pdo->prepare('SELECT id, name, created_at FROM user_groups WHERE user_id = ? ORDER BY id ASC');
+    $gStmt->execute([$uid]);
+    $ownGroupCounts = [];
+    $ownShareCounts = [];
+    foreach ($gStmt->fetchAll() as $g) {
+        $ownGroups[] = [
+            'id' => (int)$g['id'],
+            'name' => (string)$g['name'],
+            'created_at' => (string)$g['created_at'],
+        ];
+    }
+
+    // Власні контакти
+    $cStmt = $pdo->prepare('SELECT id, name, host, port, password_enc, group_name, notes, last_connected FROM user_contacts WHERE user_id = ? ORDER BY LOWER(name), LOWER(host)');
+    $cStmt->execute([$uid]);
+    foreach ($cStmt->fetchAll() as $c) {
+        $gn = (string)($c['group_name'] ?: 'Загальні');
+        $gk = 'own:' . ld_lower($gn);
+        $ownGroupCounts[ld_lower($gn)] = ($ownGroupCounts[ld_lower($gn)] ?? 0) + 1;
+        $userContacts[] = $enrichContact($c, false, '', $gk, $gn);
+    }
+
+    // Вихідні спільні доступи
+    $outgoingShares = ld_get_outgoing_group_shares($pdo, $uid);
+    foreach ($outgoingShares as $sh) {
+        if ((int)$sh['is_blocked'] === 0) {
+            $sgid = (int)$sh['group_id'];
+            $ownShareCounts[$sgid] = ($ownShareCounts[$sgid] ?? 0) + 1;
+        }
+    }
+
+    // Вхідні спільні групи та їх пристрої
+    $rawIncoming = ld_get_incoming_group_shares($pdo, $uid);
+    if (!empty($rawIncoming)) {
+        $scStmt = $pdo->prepare('SELECT id, name, host, port, password_enc, group_name, notes, last_connected FROM user_contacts WHERE user_id = ? AND group_name = ? ORDER BY LOWER(name), LOWER(host)');
+        foreach ($rawIncoming as $s) {
+            $sid = (int)$s['share_id'];
+            $ownerId = (int)$s['owner_user_id'];
+            $ownerName = (string)$s['owner_username'];
+            $origGroup = (string)$s['group_name'];
+            $gKey = 'shared:' . $sid;
+            $gLabel = '🤝 ' . $ownerName . ': ' . $origGroup;
+            $scStmt->execute([$ownerId, $origGroup]);
+            $rows = $scStmt->fetchAll();
+            $shOnline = 0;
+            foreach ($rows as $c) {
+                $enriched = $enrichContact($c, true, $ownerName, $gKey, $gLabel, $sid);
+                if ($enriched['status'] === 'online') {
+                    $shOnline++;
+                }
+                $userContacts[] = $enriched;
+            }
+            $incomingShares[] = [
+                'share_id' => $sid,
+                'owner_username' => $ownerName,
+                'group_name' => $origGroup,
+                'group_key' => $gKey,
+                'group_label' => $gLabel,
+                'device_count' => count($rows),
+                'online_count' => $shOnline,
+            ];
+        }
+    }
+}
+
+$captcha = ld_captcha_create($cfg);
+?>
+<!DOCTYPE html>
+<html lang="<?= ld_h($lang) ?>">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title><?= $uk ? 'Особистий кабінет' : 'Account' ?> — LanDesk</title>
+    <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+    <link rel="icon" type="image/x-icon" href="assets/favicon.ico">
+    <link rel="stylesheet" href="assets/style.css?v=<?= (int)@filemtime(__DIR__ . '/assets/style.css') ?>">
+</head>
+<body>
+<header class="topbar">
+    <div class="topbar-inner">
+        <a class="brand" href="index.php">
+            <img src="assets/favicon.svg" alt="LanDesk" width="34" height="34" style="border-radius:9px;">
+            <span>LanDesk</span>
+            <span class="badge-lan"><?= ld_h($siteTitle) ?></span>
+        </a>
+        <div class="nav-links">
+            <a class="btn btn-secondary btn-sm" href="index.php"><?= $uk ? 'На головну' : 'Home' ?></a>
+            <a class="btn btn-secondary btn-sm" href="<?= ld_h(ld_lang_url($uk ? 'en' : 'uk')) ?>"><?= $uk ? 'EN' : 'UA' ?></a>
+            <?php if ($curUser): ?>
+                <a class="btn btn-danger btn-sm" href="account.php?logout=1"><?= $uk ? 'Вийти' : 'Sign out' ?></a>
+            <?php endif; ?>
+        </div>
+    </div>
+</header>
+
+<main class="container" style="max-width:<?= $curUser ? '1180px' : '500px' ?>;">
+    <?php if ($flash): ?>
+        <div class="alert <?= $flashType === 'err' ? 'alert-err' : 'alert-ok' ?>"><?= ld_h($flash) ?></div>
+    <?php endif; ?>
+
+    <?php if ($curUser): ?>
+        <nav class="admin-tabs">
+            <a class="admin-tab <?= $tab === 'contacts' ? 'active' : '' ?>" href="account.php?tab=contacts">
+                📒 <?= $uk ? 'Контакти' : 'Contacts' ?>
+                <span class="tab-badge"><?= count($userContacts) ?></span>
+            </a>
+            <a class="admin-tab <?= $tab === 'groups' ? 'active' : '' ?>" href="account.php?tab=groups">
+                📁 <?= $uk ? 'Групи та доступ' : 'Groups &amp; Sharing' ?>
+                <span class="tab-badge"><?= count($ownGroups) + count($incomingShares) ?></span>
+            </a>
+            <a class="admin-tab <?= $tab === 'settings' ? 'active' : '' ?>" href="account.php?tab=settings">
+                ⚙ <?= $uk ? 'Акаунт' : 'Account' ?>
+            </a>
+        </nav>
+
+        <?php if ($tab === 'contacts'): ?>
+            <div class="card">
+                <div class="toolbar">
+                    <div>
+                        <h2 style="margin:0 0 4px;"><?= $uk ? 'Хмарний довідник' : 'Cloud Address Book' ?> — <?= ld_h((string)$curUser['username']) ?></h2>
+                        <div style="color:var(--text-sec);font-size:13px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                            <span>Email: <strong><?= ld_h((string)$curUser['email']) ?></strong></span>
+                            <span>•</span>
+                            <span><?= $uk ? 'Записів' : 'Entries' ?>: <strong><?= count($userContacts) ?></strong></span>
+                            <span class="pill pill-online">● <?= $uk ? 'Онлайн' : 'Online' ?>: <?= $onlineCount ?></span>
+                        </div>
+                    </div>
+                    <div class="toolbar-group">
+                        <select id="groupFilter" onchange="ldFilterContacts()" style="width:auto;min-width:150px;padding:6px 10px;font-size:13px;">
+                            <option value=""><?= $uk ? 'Усі групи' : 'All groups' ?></option>
+                            <?php foreach ($ownGroups as $g): ?>
+                                <?php $optKey = 'own:' . ld_lower($g['name']); ?>
+                                <option value="<?= ld_h($optKey) ?>" <?= $groupFilterInit === $optKey ? 'selected' : '' ?>><?= ld_h($g['name']) ?></option>
+                            <?php endforeach; ?>
+                            <?php foreach ($incomingShares as $sh): ?>
+                                <option value="<?= ld_h($sh['group_key']) ?>" <?= $groupFilterInit === $sh['group_key'] ? 'selected' : '' ?>><?= ld_h($sh['group_label']) ?></option>
+                            <?php endforeach; ?>
+                        </select>
+                        <input type="text" id="contactSearch" oninput="ldFilterContacts()" placeholder="<?= $uk ? 'Пошук...' : 'Search...' ?>" style="width:170px;padding:6px 10px;font-size:13px;">
+                        <button type="button" class="btn btn-primary btn-sm" onclick="ldOpenAddContact()">+ <?= $uk ? 'Додати пристрій' : 'Add device' ?></button>
+                        <a class="btn btn-secondary btn-sm" href="account.php?tab=contacts">↻ <?= $uk ? 'Оновити' : 'Refresh' ?></a>
+                    </div>
+                </div>
+
+                <form method="get" action="viewer.php" target="_blank" class="inline-panel" style="padding:10px 14px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                    <span style="font-size:12.5px;font-weight:700;color:var(--text-sec);">🌐 <?= $uk ? 'Швидке підключення в браузері:' : 'Quick browser connect:' ?></span>
+                    <input type="text" name="room" class="mono" placeholder="<?= $uk ? 'ID (9 цифр, напр. 482 910 345)' : 'ID (9 digits, e.g. 482 910 345)' ?>" required style="width:230px;padding:5px 10px;font-size:13px;">
+                    <label style="display:inline-flex;align-items:center;gap:5px;font-size:12.5px;color:var(--text-sec);cursor:pointer;">
+                        <input type="checkbox" name="view_only" value="1">
+                        <span>👁 <?= $uk ? 'Тільки перегляд' : 'View only' ?></span>
+                    </label>
+                    <button type="submit" class="btn btn-success btn-sm">▶ <?= $uk ? 'Підкл.' : 'Connect' ?></button>
+                </form>
+
+                <div id="contactFormCard" class="inline-panel" style="display:none;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+                        <strong id="contactFormTitle"><?= $uk ? 'Додати пристрій' : 'Add device' ?></strong>
+                        <button type="button" class="btn btn-secondary btn-xs" onclick="ldCloseContactForm()">✕</button>
+                    </div>
+                    <form method="post">
+                        <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                        <input type="hidden" name="act" value="contact_save">
+                        <input type="hidden" name="contact_id" id="cf_id" value="">
+                        <div class="form-row-3">
+                            <div class="form-group">
+                                <label><?= $uk ? 'Назва' : 'Name' ?></label>
+                                <input type="text" name="name" id="cf_name" placeholder="<?= $uk ? 'Напр. Бухгалтер' : 'e.g. Office PC' ?>" required>
+                            </div>
+                            <div class="form-group">
+                                <label>ID (9 <?= $uk ? 'цифр' : 'digits' ?>) / IP</label>
+                                <input type="text" name="host" id="cf_host" class="mono" placeholder="482 910 345" required>
+                            </div>
+                            <div class="form-group">
+                                <label><?= $uk ? 'Пароль' : 'Password' ?></label>
+                                <input type="text" name="password" id="cf_password" class="mono" placeholder="<?= $uk ? 'Необов\'язково' : 'Optional' ?>">
+                            </div>
+                        </div>
+                        <div class="form-row-3">
+                            <div class="form-group">
+                                <label><?= $uk ? 'Група' : 'Group' ?></label>
+                                <select name="group_name" id="cf_group">
+                                    <?php foreach ($ownGroups as $g): ?>
+                                        <option value="<?= ld_h($g['name']) ?>"><?= ld_h($g['name']) ?></option>
+                                    <?php endforeach; ?>
+                                </select>
+                            </div>
+                            <div class="form-group">
+                                <label><?= $uk ? 'Нотатка' : 'Notes' ?></label>
+                                <input type="text" name="notes" id="cf_notes" placeholder="<?= $uk ? 'Коментар...' : 'Comment...' ?>">
+                            </div>
+                            <div class="form-group">
+                                <label><?= $uk ? 'Порт (LAN)' : 'Port (LAN)' ?></label>
+                                <input type="number" name="port" id="cf_port" value="5980" min="1" max="65535">
+                            </div>
+                        </div>
+                        <div class="toolbar-group">
+                            <button type="submit" class="btn btn-primary btn-sm"><?= $uk ? 'Зберегти' : 'Save' ?></button>
+                            <button type="button" class="btn btn-secondary btn-sm" onclick="ldCloseContactForm()"><?= $uk ? 'Скасувати' : 'Cancel' ?></button>
+                        </div>
+                    </form>
+                </div>
+
+                <div class="sheet-wrap">
+                    <table class="sheet-table" id="contactsTable">
+                        <thead>
+                        <tr>
+                            <th><?= $uk ? 'Статус' : 'Status' ?></th>
+                            <th><?= $uk ? 'Назва' : 'Name' ?></th>
+                            <th>ID / IP</th>
+                            <th><?= $uk ? 'Пароль' : 'Password' ?></th>
+                            <th><?= $uk ? 'Група' : 'Group' ?></th>
+                            <th><?= $uk ? 'Нотатка' : 'Notes' ?></th>
+                            <th><?= $uk ? 'Останній вхід' : 'Last seen' ?></th>
+                            <th><?= $uk ? 'Дії' : 'Actions' ?></th>
+                        </tr>
+                        </thead>
+                        <tbody>
+                        <?php if (empty($userContacts)): ?>
+                            <tr><td colspan="8" style="text-align:center;color:var(--text-muted);padding:22px;">
+                                <?= $uk ? 'Довідник порожній. Натисніть «+ Додати пристрій» або увійдіть у LanDesk v2.0 під цим акаунтом.' : 'Empty. Click "+ Add device" or sign in inside LanDesk v2.0 app.' ?>
+                            </td></tr>
+                        <?php else: ?>
+                            <?php foreach ($userContacts as $c): ?>
+                                <tr data-search="<?= ld_h($c['search']) ?>" data-group="<?= ld_h($c['group_key']) ?>">
+                                    <td>
+                                        <?php if ($c['status'] === 'online'): ?>
+                                            <span class="pill pill-online">● <?= $uk ? 'Онлайн' : 'Online' ?></span>
+                                        <?php elseif ($c['status'] === 'offline'): ?>
+                                            <span class="pill pill-offline">○ <?= $uk ? 'Офлайн' : 'Offline' ?></span>
+                                        <?php else: ?>
+                                            <span class="pill pill-lan">LAN</span>
+                                        <?php endif; ?>
+                                    </td>
+                                    <td style="font-weight:600;"><?= ld_h($c['name']) ?></td>
+                                    <td>
+                                        <span class="id-copy-cell">
+                                            <span class="mono"><?= ld_h($c['display_host']) ?></span>
+                                            <button type="button" class="btn-icon" data-copy="<?= ld_h($c['copy_host']) ?>" onclick="ldCopy(this)" title="<?= $uk ? 'Копіювати' : 'Copy' ?>">📋</button>
+                                        </span>
+                                    </td>
+                                    <td>
+                                        <?php if ($c['password'] !== ''): ?>
+                                            <span class="pw-cell">
+                                                <span class="mono pw-val" data-pw="<?= ld_h($c['password']) ?>" data-shown="0">••••••••</span>
+                                                <button type="button" class="btn-icon" onclick="ldTogglePw(this)" title="<?= $uk ? 'Показати / сховати' : 'Show / hide' ?>">👁</button>
+                                                <button type="button" class="btn-icon" data-copy="<?= ld_h($c['password']) ?>" onclick="ldCopy(this)" title="<?= $uk ? 'Копіювати пароль' : 'Copy password' ?>">📋</button>
+                                            </span>
+                                        <?php else: ?>
+                                            <span style="color:var(--text-muted);">—</span>
+                                        <?php endif; ?>
+                                    </td>
+                                    <td>
+                                        <?php if ($c['shared']): ?>
+                                            <span class="pill pill-shared"><?= ld_h($c['group_label']) ?></span>
+                                        <?php else: ?>
+                                            <span class="ver-tag" style="margin-left:0;"><?= ld_h($c['group_name']) ?></span>
+                                        <?php endif; ?>
+                                    </td>
+                                    <td style="color:var(--text-sec);"><?= ld_h($c['notes']) ?></td>
+                                    <td class="mono" style="color:var(--text-muted);"><?= ld_h($c['last_connected'] !== '' ? $c['last_connected'] : '—') ?></td>
+                                    <td>
+                                        <span class="sheet-actions">
+                                            <?php if ($c['status'] !== 'lan'): ?>
+                                                <a class="btn <?= $c['status'] === 'online' ? 'btn-success' : 'btn-secondary' ?> btn-xs"
+                                                    href="viewer.php?contact=<?= urlencode($c['contact_param']) ?>"
+                                                    target="_blank"
+                                                    title="<?= $uk ? 'Підключитися в браузері' : 'Connect in browser' ?>">▶</a>
+                                                <a class="btn btn-secondary btn-xs"
+                                                    href="viewer.php?contact=<?= urlencode($c['contact_param']) ?>&amp;view_only=1"
+                                                    target="_blank"
+                                                    title="<?= $uk ? 'Тільки перегляд у браузері' : 'View only in browser' ?>">👁</a>
+                                            <?php endif; ?>
+                                            <?php if ($c['shared']): ?>
+                                                <span style="font-size:11px;color:var(--text-muted);margin-left:4px;"><?= $uk ? 'Спільний' : 'Shared' ?></span>
+                                            <?php else: ?>
+                                                <button type="button" class="btn-icon"
+                                                    data-id="<?= ld_h($c['id']) ?>"
+                                                    data-name="<?= ld_h($c['name']) ?>"
+                                                    data-host="<?= ld_h($c['host']) ?>"
+                                                    data-port="<?= (int)$c['port'] ?>"
+                                                    data-password="<?= ld_h($c['password']) ?>"
+                                                    data-group="<?= ld_h($c['group_name']) ?>"
+                                                    data-notes="<?= ld_h($c['notes']) ?>"
+                                                    onclick="ldEditContact(this)"
+                                                    title="<?= $uk ? 'Редагувати' : 'Edit' ?>">✎</button>
+                                                <form method="post" style="display:inline;" onsubmit="return confirm('<?= $uk ? 'Видалити цей пристрій?' : 'Delete this device?' ?>');">
+                                                    <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                                                    <input type="hidden" name="act" value="contact_delete">
+                                                    <input type="hidden" name="contact_id" value="<?= ld_h($c['id']) ?>">
+                                                    <button type="submit" class="btn-icon" title="<?= $uk ? 'Видалити' : 'Delete' ?>">🗑</button>
+                                                </form>
+                                            <?php endif; ?>
+                                        </span>
+                                    </td>
+                                </tr>
+                            <?php endforeach; ?>
+                        <?php endif; ?>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+            <script>
+            function ldOpenAddContact() {
+                document.getElementById('contactFormTitle').textContent = '<?= $uk ? 'Додати пристрій' : 'Add device' ?>';
+                document.getElementById('cf_id').value = '';
+                document.getElementById('cf_name').value = '';
+                document.getElementById('cf_host').value = '';
+                document.getElementById('cf_password').value = '';
+                document.getElementById('cf_notes').value = '';
+                document.getElementById('cf_port').value = '5980';
+                document.getElementById('contactFormCard').style.display = 'block';
+                document.getElementById('cf_name').focus();
+            }
+            function ldEditContact(btn) {
+                document.getElementById('contactFormTitle').textContent = '<?= $uk ? 'Редагувати пристрій' : 'Edit device' ?>';
+                document.getElementById('cf_id').value = btn.getAttribute('data-id') || '';
+                document.getElementById('cf_name').value = btn.getAttribute('data-name') || '';
+                document.getElementById('cf_host').value = btn.getAttribute('data-host') || '';
+                document.getElementById('cf_password').value = btn.getAttribute('data-password') || '';
+                document.getElementById('cf_notes').value = btn.getAttribute('data-notes') || '';
+                document.getElementById('cf_port').value = btn.getAttribute('data-port') || '5980';
+                var grpSel = document.getElementById('cf_group');
+                var gVal = btn.getAttribute('data-group') || '';
+                if (grpSel) {
+                    for (var i = 0; i < grpSel.options.length; i++) {
+                        if (grpSel.options[i].value === gVal) {
+                            grpSel.selectedIndex = i;
+                            break;
+                        }
+                    }
+                }
+                document.getElementById('contactFormCard').style.display = 'block';
+                document.getElementById('cf_name').focus();
+            }
+            function ldCloseContactForm() {
+                document.getElementById('contactFormCard').style.display = 'none';
+            }
+            function ldTogglePw(btn) {
+                var wrap = btn.parentElement;
+                if (!wrap) return;
+                var span = wrap.querySelector('.pw-val');
+                if (!span) return;
+                if (span.getAttribute('data-shown') === '1') {
+                    span.textContent = '••••••••';
+                    span.setAttribute('data-shown', '0');
+                    btn.textContent = '👁';
+                } else {
+                    span.textContent = span.getAttribute('data-pw') || '';
+                    span.setAttribute('data-shown', '1');
+                    btn.textContent = '🙈';
+                }
+            }
+            function ldCopy(btn) {
+                var val = btn.getAttribute('data-copy') || '';
+                if (!val) return;
+                var prev = btn.textContent;
+                var done = function() {
+                    btn.textContent = '✓';
+                    setTimeout(function() { btn.textContent = prev; }, 1100);
+                };
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    navigator.clipboard.writeText(val).then(done).catch(function() { ldCopyFallback(val, done); });
+                } else {
+                    ldCopyFallback(val, done);
+                }
+            }
+            function ldCopyFallback(val, cb) {
+                var ta = document.createElement('textarea');
+                ta.value = val;
+                ta.style.position = 'fixed';
+                ta.style.left = '-9999px';
+                document.body.appendChild(ta);
+                ta.select();
+                try { document.execCommand('copy'); } catch (e) {}
+                document.body.removeChild(ta);
+                cb();
+            }
+            function ldFilterContacts() {
+                var inp = document.getElementById('contactSearch');
+                var grp = document.getElementById('groupFilter');
+                var q = inp ? inp.value.trim().toLowerCase() : '';
+                var g = grp ? grp.value : '';
+                var rows = document.querySelectorAll('#contactsTable tbody tr[data-search]');
+                for (var i = 0; i < rows.length; i++) {
+                    var hay = rows[i].getAttribute('data-search') || '';
+                    var rg = rows[i].getAttribute('data-group') || '';
+                    var okQ = (q === '' || hay.indexOf(q) !== -1);
+                    var okG = (g === '' || rg === g);
+                    rows[i].style.display = (okQ && okG) ? '' : 'none';
+                }
+            }
+            document.addEventListener('DOMContentLoaded', ldFilterContacts);
+            </script>
+
+        <?php elseif ($tab === 'groups'): ?>
+            <div class="card">
+                <div class="toolbar">
+                    <h2 style="margin:0;"><?= $uk ? 'Мої групи' : 'My Groups' ?></h2>
+                    <form method="post" class="toolbar-group">
+                        <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                        <input type="hidden" name="act" value="group_create">
+                        <input type="text" name="name" placeholder="<?= $uk ? 'Назва нової групи...' : 'New group name...' ?>" required maxlength="120" style="width:220px;padding:6px 10px;font-size:13px;">
+                        <button type="submit" class="btn btn-primary btn-sm">+ <?= $uk ? 'Створити' : 'Create' ?></button>
+                    </form>
+                </div>
+                <div class="sheet-wrap">
+                    <table class="sheet-table">
+                        <thead>
+                        <tr>
+                            <th><?= $uk ? 'Назва групи' : 'Group name' ?></th>
+                            <th><?= $uk ? 'Пристроїв' : 'Devices' ?></th>
+                            <th><?= $uk ? 'Спільний доступ' : 'Active shares' ?></th>
+                            <th><?= $uk ? 'Дії' : 'Actions' ?></th>
+                        </tr>
+                        </thead>
+                        <tbody>
+                        <?php foreach ($ownGroups as $g): ?>
+                            <?php
+                            $gc = (int)($ownGroupCounts[ld_lower($g['name'])] ?? 0);
+                            $sc = (int)($ownShareCounts[(int)$g['id']] ?? 0);
+                            ?>
+                            <tr>
+                                <td class="sheet-comment-cell">
+                                    <form method="post" class="sheet-comment-form">
+                                        <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                                        <input type="hidden" name="act" value="group_rename">
+                                        <input type="hidden" name="group_id" value="<?= (int)$g['id'] ?>">
+                                        <input type="text" name="new_name" value="<?= ld_h($g['name']) ?>" required maxlength="120">
+                                        <button type="submit" class="btn btn-secondary btn-xs" title="<?= $uk ? 'Перейменувати' : 'Rename' ?>">✓</button>
+                                    </form>
+                                </td>
+                                <td class="mono"><?= $gc ?></td>
+                                <td class="mono"><?= $sc ?></td>
+                                <td>
+                                    <span class="sheet-actions">
+                                        <a class="btn btn-secondary btn-xs" href="account.php?tab=contacts&amp;group=<?= urlencode('own:' . ld_lower($g['name'])) ?>"><?= $uk ? 'Відкрити' : 'Open' ?></a>
+                                        <form method="post" style="display:inline;" onsubmit="return confirm('<?= $uk ? 'Видалити групу? Пристрої перенесуться до іншої групи.' : 'Delete group? Devices will move to another group.' ?>');">
+                                            <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                                            <input type="hidden" name="act" value="group_delete">
+                                            <input type="hidden" name="group_id" value="<?= (int)$g['id'] ?>">
+                                            <button type="submit" class="btn btn-danger btn-xs" <?= count($ownGroups) <= 1 ? 'disabled' : '' ?>><?= $uk ? 'Видалити' : 'Delete' ?></button>
+                                        </form>
+                                    </span>
+                                </td>
+                            </tr>
+                        <?php endforeach; ?>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div class="card">
+                <div class="toolbar">
+                    <div>
+                        <h2 style="margin:0 0 2px;"><?= $uk ? 'Поділитися групою' : 'Share a Group' ?></h2>
+                        <span style="font-size:12.5px;color:var(--text-sec);">
+                            <?= $uk ? 'Вкажіть логін або Email іншого користувача — він бачитиме пристрої групи у своєму довіднику та в програмі.' : 'Enter another user login or Email to grant read/connect access to the group.' ?>
+                        </span>
+                    </div>
+                </div>
+                <form method="post" class="inline-panel">
+                    <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                    <input type="hidden" name="act" value="share_create">
+                    <div class="toolbar-group">
+                        <select name="group_id" style="width:auto;min-width:190px;padding:7px 10px;font-size:13px;" required>
+                            <?php foreach ($ownGroups as $g): ?>
+                                <option value="<?= (int)$g['id'] ?>"><?= ld_h($g['name']) ?></option>
+                            <?php endforeach; ?>
+                        </select>
+                        <input type="text" name="target_login" placeholder="<?= $uk ? 'Логін або Email користувача...' : 'User login or Email...' ?>" required style="width:260px;padding:7px 10px;font-size:13px;">
+                        <button type="submit" class="btn btn-primary btn-sm">🤝 <?= $uk ? 'Поділитися' : 'Share' ?></button>
+                    </div>
+                </form>
+
+                <div class="sheet-wrap">
+                    <table class="sheet-table">
+                        <thead>
+                        <tr>
+                            <th><?= $uk ? 'Група' : 'Group' ?></th>
+                            <th><?= $uk ? 'Користувач' : 'User' ?></th>
+                            <th><?= $uk ? 'Статус' : 'Status' ?></th>
+                            <th><?= $uk ? 'Дата' : 'Created' ?></th>
+                            <th><?= $uk ? 'Дії' : 'Actions' ?></th>
+                        </tr>
+                        </thead>
+                        <tbody>
+                        <?php if (empty($outgoingShares)): ?>
+                            <tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:18px;">
+                                <?= $uk ? 'Ви ще ні з ким не ділилися групами.' : 'No outgoing group shares yet.' ?>
+                            </td></tr>
+                        <?php else: ?>
+                            <?php foreach ($outgoingShares as $sh): ?>
+                                <?php $isBlk = ((int)$sh['is_blocked'] === 1); ?>
+                                <tr>
+                                    <td style="font-weight:600;"><?= ld_h((string)$sh['group_name']) ?></td>
+                                    <td>
+                                        <strong><?= ld_h((string)$sh['target_username']) ?></strong>
+                                        <span style="color:var(--text-muted);font-size:11.5px;">(<?= ld_h((string)$sh['target_email']) ?>)</span>
+                                    </td>
+                                    <td>
+                                        <?php if ($isBlk): ?>
+                                            <span class="pill pill-blocked">⊘ <?= $uk ? 'Заборонено' : 'Blocked' ?></span>
+                                        <?php else: ?>
+                                            <span class="pill pill-online">● <?= $uk ? 'Дозволено' : 'Allowed' ?></span>
+                                        <?php endif; ?>
+                                    </td>
+                                    <td class="mono" style="color:var(--text-muted);"><?= ld_h((string)$sh['created_at']) ?></td>
+                                    <td>
+                                        <span class="sheet-actions">
+                                            <form method="post" style="display:inline;">
+                                                <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                                                <input type="hidden" name="act" value="share_toggle">
+                                                <input type="hidden" name="share_id" value="<?= (int)$sh['share_id'] ?>">
+                                                <input type="hidden" name="block" value="<?= $isBlk ? '0' : '1' ?>">
+                                                <button type="submit" class="btn <?= $isBlk ? 'btn-success' : 'btn-secondary' ?> btn-xs">
+                                                    <?= $isBlk ? ($uk ? 'Дозволити' : 'Allow') : ($uk ? 'Заборонити' : 'Block') ?>
+                                                </button>
+                                            </form>
+                                            <form method="post" style="display:inline;" onsubmit="return confirm('<?= $uk ? 'Видалити спільний доступ?' : 'Remove this share?' ?>');">
+                                                <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                                                <input type="hidden" name="act" value="share_delete">
+                                                <input type="hidden" name="share_id" value="<?= (int)$sh['share_id'] ?>">
+                                                <button type="submit" class="btn btn-danger btn-xs"><?= $uk ? 'Видалити' : 'Delete' ?></button>
+                                            </form>
+                                        </span>
+                                    </td>
+                                </tr>
+                            <?php endforeach; ?>
+                        <?php endif; ?>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div class="card">
+                <h2 style="margin:0 0 12px;"><?= $uk ? 'Доступні мені групи' : 'Shared with Me' ?></h2>
+                <div class="sheet-wrap">
+                    <table class="sheet-table">
+                        <thead>
+                        <tr>
+                            <th><?= $uk ? 'Власник' : 'Owner' ?></th>
+                            <th><?= $uk ? 'Група' : 'Group' ?></th>
+                            <th><?= $uk ? 'Пристроїв' : 'Devices' ?></th>
+                            <th><?= $uk ? 'Онлайн' : 'Online' ?></th>
+                            <th><?= $uk ? 'Дії' : 'Actions' ?></th>
+                        </tr>
+                        </thead>
+                        <tbody>
+                        <?php if (empty($incomingShares)): ?>
+                            <tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:18px;">
+                                <?= $uk ? 'З вами поки що ніхто не поділився групами.' : 'No groups shared with you yet.' ?>
+                            </td></tr>
+                        <?php else: ?>
+                            <?php foreach ($incomingShares as $sh): ?>
+                                <tr>
+                                    <td style="font-weight:600;"><?= ld_h($sh['owner_username']) ?></td>
+                                    <td><span class="pill pill-shared">🤝 <?= ld_h($sh['group_name']) ?></span></td>
+                                    <td class="mono"><?= (int)$sh['device_count'] ?></td>
+                                    <td><span class="pill pill-online">● <?= (int)$sh['online_count'] ?></span></td>
+                                    <td>
+                                        <span class="sheet-actions">
+                                            <a class="btn btn-secondary btn-xs" href="account.php?tab=contacts&amp;group=<?= urlencode($sh['group_key']) ?>"><?= $uk ? 'Відкрити' : 'Open' ?></a>
+                                            <form method="post" style="display:inline;" onsubmit="return confirm('<?= $uk ? 'Відписатися від цієї групи?' : 'Leave this shared group?' ?>');">
+                                                <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                                                <input type="hidden" name="act" value="share_leave">
+                                                <input type="hidden" name="share_id" value="<?= (int)$sh['share_id'] ?>">
+                                                <button type="submit" class="btn btn-danger btn-xs"><?= $uk ? 'Відписатися' : 'Leave' ?></button>
+                                            </form>
+                                        </span>
+                                    </td>
+                                </tr>
+                            <?php endforeach; ?>
+                        <?php endif; ?>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+        <?php else: ?>
+            <div class="form-row-2" style="align-items:start;">
+                <div class="card">
+                    <h2 style="margin:0 0 6px;"><?= $uk ? 'Зміна пароля' : 'Change Password' ?></h2>
+                    <p style="margin:0 0 14px;font-size:13px;color:var(--text-sec);">
+                        <?= $uk ? 'Акаунт' : 'Account' ?>: <strong><?= ld_h((string)$curUser['username']) ?></strong>
+                    </p>
+                    <form method="post">
+                        <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                        <input type="hidden" name="act" value="change_password">
+                        <div class="form-group">
+                            <label><?= $uk ? 'Поточний пароль' : 'Current password' ?></label>
+                            <input type="password" name="current_password" required>
+                        </div>
+                        <div class="form-group">
+                            <label><?= $uk ? 'Новий пароль (мін. 6 символів)' : 'New password (min 6 chars)' ?></label>
+                            <input type="password" name="new_password" required minlength="6">
+                        </div>
+                        <div class="form-group">
+                            <label><?= $uk ? 'Повторіть новий пароль' : 'Confirm new password' ?></label>
+                            <input type="password" name="new_password2" required minlength="6">
+                        </div>
+                        <button type="submit" class="btn btn-primary" style="width:100%;"><?= $uk ? 'Оновити пароль' : 'Update password' ?></button>
+                    </form>
+                </div>
+
+                <div class="card">
+                    <h2 style="margin:0 0 6px;"><?= $uk ? 'Зміна Email' : 'Change Email' ?></h2>
+                    <p style="margin:0 0 14px;font-size:13px;color:var(--text-sec);">
+                        <?= $uk ? 'Поточний Email' : 'Current Email' ?>: <strong><?= ld_h((string)$curUser['email']) ?></strong>
+                    </p>
+
+                    <?php $pendingEmail = trim((string)($curUser['pending_email'] ?? '')); ?>
+                    <?php if ($pendingEmail !== ''): ?>
+                        <div class="alert alert-info">
+                            <?= $uk
+                                ? 'Очікується підтвердження нового Email: <strong>' . ld_h($pendingEmail) . '</strong>. Введіть 6-значний код із листа.'
+                                : 'Pending Email confirmation: <strong>' . ld_h($pendingEmail) . '</strong>. Enter the 6-digit code from email.' ?>
+                        </div>
+                        <form method="post" style="margin-bottom:12px;">
+                            <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                            <input type="hidden" name="act" value="confirm_email_change">
+                            <div class="form-group">
+                                <label><?= $uk ? '6-значний код підтвердження' : '6-digit confirmation code' ?></label>
+                                <input type="text" name="code" class="mono" maxlength="6" required>
+                            </div>
+                            <button type="submit" class="btn btn-primary" style="width:100%;"><?= $uk ? 'Підтвердити новий Email' : 'Confirm new Email' ?></button>
+                        </form>
+                        <form method="post">
+                            <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                            <input type="hidden" name="act" value="cancel_email_change">
+                            <button type="submit" class="btn btn-secondary btn-sm" style="width:100%;"><?= $uk ? 'Скасувати зміну' : 'Cancel change' ?></button>
+                        </form>
+                    <?php else: ?>
+                        <form method="post">
+                            <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                            <input type="hidden" name="act" value="request_email_change">
+                            <div class="form-group">
+                                <label><?= $uk ? 'Новий Email' : 'New Email' ?></label>
+                                <input type="text" name="new_email" placeholder="new@example.com" required>
+                            </div>
+                            <div class="form-group">
+                                <label><?= $uk ? 'Поточний пароль (для підтвердження)' : 'Current password (to confirm)' ?></label>
+                                <input type="password" name="current_password" required>
+                            </div>
+                            <button type="submit" class="btn btn-primary" style="width:100%;"><?= $uk ? 'Надіслати код на новий Email' : 'Send confirmation code' ?></button>
+                        </form>
+                    <?php endif; ?>
+                </div>
+            </div>
+        <?php endif; ?>
+
+    <?php else: ?>
+        <div class="admin-tabs" style="justify-content:center;">
+            <a class="admin-tab <?= $mode === 'login' ? 'active' : '' ?>" href="account.php?mode=login"><?= $uk ? 'Вхід' : 'Sign in' ?></a>
+            <a class="admin-tab <?= $mode === 'register' ? 'active' : '' ?>" href="account.php?mode=register"><?= $uk ? 'Реєстрація' : 'Register' ?></a>
+            <a class="admin-tab <?= $mode === 'verify' ? 'active' : '' ?>" href="account.php?mode=verify"><?= $uk ? 'Код Email' : 'Verify' ?></a>
+        </div>
+
+        <div class="card">
+            <?php if ($mode === 'register'): ?>
+                <h2 style="margin:0 0 6px;"><?= $uk ? 'Реєстрація акаунту' : 'Create account' ?></h2>
+                <p style="margin:0 0 14px;font-size:13px;color:var(--text-sec);">
+                    <?= $uk ? 'Потрібна для збереження вашої книги контактів на сервері (як у Supremo).' : 'Stores your address book securely on the server.' ?>
+                </p>
+                <form method="post">
+                    <input type="hidden" name="act" value="register">
+                    <input type="hidden" name="captcha_token" value="<?= ld_h($captcha['token']) ?>">
+                    <div class="form-group">
+                        <label><?= $uk ? 'Логін' : 'Username' ?></label>
+                        <input type="text" name="username" required minlength="3" maxlength="32">
+                    </div>
+                    <div class="form-group">
+                        <label>Email</label>
+                        <input type="text" name="email" required>
+                    </div>
+                    <div class="form-row-2">
+                        <div class="form-group">
+                            <label><?= $uk ? 'Пароль' : 'Password' ?></label>
+                            <input type="password" name="password" required minlength="6">
+                        </div>
+                        <div class="form-group">
+                            <label><?= $uk ? 'Повторіть пароль' : 'Confirm' ?></label>
+                            <input type="password" name="password2" required minlength="6">
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label><?= $uk ? 'Перевірка (капча)' : 'CAPTCHA check' ?></label>
+                        <div class="captcha-row">
+                            <span class="captcha-box"><?= ld_h($captcha['question']) ?></span>
+                            <input type="number" name="captcha_answer" placeholder="?" required style="max-width:110px;">
+                        </div>
+                    </div>
+                    <button type="submit" class="btn btn-primary" style="width:100%;"><?= $uk ? 'Зареєструватися' : 'Register' ?></button>
+                </form>
+            <?php elseif ($mode === 'verify'): ?>
+                <h2 style="margin:0 0 6px;"><?= $uk ? 'Підтвердження Email' : 'Verify Email' ?></h2>
+                <p style="margin:0 0 14px;font-size:13px;color:var(--text-sec);">
+                    <?= $uk ? 'Введіть ваш логін або Email та 6-значний код із листа.' : 'Enter your username/email and the 6-digit code from the email.' ?>
+                </p>
+                <form method="post">
+                    <input type="hidden" name="act" value="verify">
+                    <div class="form-group">
+                        <label><?= $uk ? 'Логін або Email' : 'Username or Email' ?></label>
+                        <input type="text" name="login" required>
+                    </div>
+                    <div class="form-group">
+                        <label><?= $uk ? '6-значний код' : '6-digit code' ?></label>
+                        <input type="text" name="code" class="mono" maxlength="6" required>
+                    </div>
+                    <button type="submit" class="btn btn-primary" style="width:100%;"><?= $uk ? 'Підтвердити' : 'Verify' ?></button>
+                </form>
+            <?php else: ?>
+                <h2 style="margin:0 0 6px;"><?= $uk ? 'Вхід в акаунт' : 'Sign in' ?></h2>
+                <p style="margin:0 0 14px;font-size:13px;color:var(--text-sec);">
+                    <?= $uk ? 'Перегляд і керування вашою хмарною книгою контактів.' : 'View and manage your cloud address book.' ?>
+                </p>
+                <form method="post">
+                    <input type="hidden" name="act" value="login">
+                    <div class="form-group">
+                        <label><?= $uk ? 'Логін або Email' : 'Username or Email' ?></label>
+                        <input type="text" name="login" required autofocus>
+                    </div>
+                    <div class="form-group">
+                        <label><?= $uk ? 'Пароль' : 'Password' ?></label>
+                        <input type="password" name="password" required>
+                    </div>
+                    <button type="submit" class="btn btn-primary" style="width:100%;"><?= $uk ? 'Увійти' : 'Sign in' ?></button>
+                </form>
+            <?php endif; ?>
+        </div>
+    <?php endif; ?>
+</main>
+</body>
+</html>

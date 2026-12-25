@@ -1,0 +1,1401 @@
+"""Тести LanDesk v2.0: збереження ID, миттєве блокування, історія 30 дн., капча, реєстрація, хмарні контакти та адміни."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import socket
+import sqlite3
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from landesk import __version__
+from landesk.cloud_contacts import CloudApiClient, CloudApiError, CloudContactManager
+from landesk.config import AppConfig, SecretBox
+from landesk.contacts import Contact, ContactManager
+from landesk.installer import migrate_portable_data
+
+WEB_SITE_DIR = Path(__file__).resolve().parent.parent / "web_site"
+
+
+def _free_port() -> int:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def _http_req(url: str, token: str, method: str = "GET", body: bytes | None = None):
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"X-Relay-Token": token, "Content-Type": "application/octet-stream"},
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read()
+
+
+def test_version_is_2_1_0():
+    assert __version__ == "2.1.0"
+
+
+def test_migrate_portable_data_preserves_id_and_contacts(tmp_path: Path):
+    src = tmp_path / "portable_data"
+    dst = tmp_path / "install_data"
+    src.mkdir()
+    box = SecretBox(src / "secret.key")
+    cfg = AppConfig(relay_room_id="123456789")
+    cfg.save(src / "config.json")
+    mgr = ContactManager(src / "landesk.db", box)
+    mgr.add(Contact(name="Офіс-1", host="482910345", password="9999"))
+    mgr.close()
+
+    # Перша міграція копіює все
+    copied = migrate_portable_data(src, dst)
+    assert copied == 3
+    loaded_cfg = AppConfig.load(dst / "config.json")
+    assert loaded_cfg.relay_room_id == "123456789"
+
+    # Повторна міграція НЕ перезаписує існуючу установку
+    cfg2 = AppConfig(relay_room_id="987654321")
+    cfg2.save(src / "config.json")
+    assert migrate_portable_data(src, dst) == 0
+    assert AppConfig.load(dst / "config.json").relay_room_id == "123456789"
+
+
+def _solve_math(q: str) -> str:
+    expr = q.replace("=", "").replace("?", "").strip()
+    parts = expr.split()
+    a, op, b = int(parts[0]), parts[1], int(parts[2])
+    return str(a + b if op == "+" else a - b)
+
+
+@pytest.mark.skipif(shutil.which("php") is None, reason="PHP CLI не установлен")
+def test_v2_blocking_history_captcha_cloud_contacts_and_admins(tmp_path: Path):
+    site = tmp_path / "site"
+    shutil.copytree(WEB_SITE_DIR, site)
+    storage = site / "storage"
+    storage.mkdir(exist_ok=True)
+    token = "v2-test-token-abcdef123456"
+    db_file = storage / "landesk.sqlite"
+    queue_dir = storage / "relay_queue"
+    db_php = str(site / "lib" / "db.php").replace("\\", "/")
+    auth_php = str(site / "lib" / "auth.php").replace("\\", "/")
+
+    # Створюємо хеш пароля для першого адміна
+    hash_res = subprocess.run(
+        ["php", "-r", "echo password_hash('AdminPass123', PASSWORD_DEFAULT);"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    adm_hash = hash_res.stdout.strip()
+
+    cfg_php = (
+        "<?php\n"
+        "if (!defined('LANDESK_APP')) exit;\n"
+        "return [\n"
+        "  'site_title' => 'desk.hostnet.space',\n"
+        "  'db_driver' => 'sqlite',\n"
+        f"  'sqlite_path' => {json.dumps(str(db_file))},\n"
+        "  'admin_user' => 'rootadmin',\n"
+        f"  'admin_pass_hash' => '{adm_hash}',\n"
+        f"  'relay_secret' => {json.dumps(token)},\n"
+        f"  'relay_storage' => {json.dumps(str(queue_dir))},\n"
+        "  'room_ttl_sec' => 45,\n"
+        "  'session_ttl_sec' => 120,\n"
+        "];\n"
+    )
+    (storage / "config.php").write_text(cfg_php, encoding="utf-8")
+    (storage / "installed.lock").write_text("ok", encoding="utf-8")
+
+    # Ініціалізація v2 схеми та перевірка auto-seed адміна
+    init_code = (
+        f"define('LANDESK_APP', true); require '{db_php}'; require '{auth_php}'; "
+        "$pdo = ld_pdo(); ld_init_schema($pdo, 'sqlite'); "
+        "$a = ld_verify_admin_login($pdo, 'rootadmin', 'AdminPass123'); "
+        "if (!$a) { exit(2); } "
+        "$pdo->prepare('INSERT INTO admins (username, password_hash, role, is_active, created_at) VALUES (?,?,?,1,?)')"
+        "->execute(['helper', password_hash('Helper999', PASSWORD_DEFAULT), 'admin', ld_now()]); "
+        "if (!ld_verify_admin_login($pdo, 'helper', 'Helper999')) { exit(3); } "
+        "echo 'ADMINS_OK';"
+    )
+    r_init = subprocess.run(["php", "-r", init_code], capture_output=True, text=True, check=True)
+    assert "ADMINS_OK" in r_init.stdout
+
+    port = _free_port()
+    proc = subprocess.Popen(
+        ["php", "-S", f"127.0.0.1:{port}", "-t", str(site)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    relay_url = f"http://127.0.0.1:{port}/relay.php"
+    api_url = f"http://127.0.0.1:{port}/api.php"
+    try:
+        # Очікуємо запуску php -S
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            st, _ = _http_req(f"{relay_url}?action=ping", token)
+            if st == 200:
+                break
+            time.sleep(0.1)
+
+        # 1. Блокування пристроїв: хост, клієнт-ініціатор і жива сесія
+        target_id = "111222333"
+        caller_id = "444555666"
+        assert _http_req(f"{relay_url}?action=host_poll&room={target_id}&wait=0&hostname=TGT", token)[0] == 200
+        assert _http_req(f"{relay_url}?action=host_poll&room={caller_id}&wait=0&hostname=CLR", token)[0] == 200
+
+        st_c, body_c = _http_req(
+            f"{relay_url}?action=client_connect&room={target_id}&caller={caller_id}",
+            token,
+            method="POST",
+        )
+        assert st_c == 200
+        sid = json.loads(body_c)["sid"]
+        assert _http_req(f"{relay_url}?action=push&sid={sid}&dir=c2s", token, method="POST", body=b"PING")[0] == 200
+
+        # Блокуємо цільовий пристрій через ld_set_device_blocked
+        blk_code = (
+            f"define('LANDESK_APP', true); require '{db_php}'; "
+            f"ld_set_device_blocked(ld_pdo(), {json.dumps(str(queue_dir))}, '{target_id}', true); echo 'BLK_OK';"
+        )
+        assert "BLK_OK" in subprocess.run(["php", "-r", blk_code], capture_output=True, text=True, check=True).stdout
+
+        # Активна сесія одразу повертає 410 (обірвана), check_online -> false, host_poll / client_connect -> 403
+        assert _http_req(f"{relay_url}?action=push&sid={sid}&dir=c2s", token, method="POST", body=b"PING2")[0] == 410
+        assert _http_req(f"{relay_url}?action=pull&sid={sid}&dir=c2s&wait=0", token)[0] == 410
+        st_on, body_on = _http_req(f"{relay_url}?action=check_online&rooms={target_id},{caller_id}", token)
+        assert st_on == 200
+        on_map = json.loads(body_on)["online"]
+        assert on_map[target_id] is False
+        assert on_map[caller_id] is True
+        assert _http_req(f"{relay_url}?action=host_poll&room={target_id}&wait=0", token)[0] == 403
+        assert _http_req(f"{relay_url}?action=client_connect&room={target_id}&caller={caller_id}", token, method="POST")[0] == 403
+
+        # Блокування caller_id не дозволяє йому підключатися до незаблокованих ПК
+        unblk_and_blk_caller = (
+            f"define('LANDESK_APP', true); require '{db_php}'; $pdo = ld_pdo(); $sd = {json.dumps(str(queue_dir))}; "
+            f"ld_set_device_blocked($pdo, $sd, '{target_id}', false); "
+            f"ld_set_device_blocked($pdo, $sd, '{caller_id}', true);"
+        )
+        subprocess.run(["php", "-r", unblk_and_blk_caller], check=True)
+        assert _http_req(f"{relay_url}?action=host_poll&room={target_id}&wait=0", token)[0] == 200
+        assert _http_req(f"{relay_url}?action=client_connect&room={target_id}&caller={caller_id}", token, method="POST")[0] == 403
+
+        # 2. Історія підключень зберігається 30 днів (старіші видаляються)
+        conn = sqlite3.connect(str(db_file))
+        try:
+            row = conn.execute("SELECT target_id, caller_id FROM connection_logs ORDER BY id DESC LIMIT 1").fetchone()
+            assert row == (target_id, caller_id)
+            conn.execute(
+                "INSERT INTO connection_logs (target_id, caller_id, client_ip, created_at) VALUES (?, ?, ?, ?)",
+                ("999888777", "111000222", "1.2.3.4", "2020-01-01 00:00:00"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        prune_code = (
+            f"define('LANDESK_APP', true); require '{db_php}'; echo ld_prune_old_connection_logs(ld_pdo(), 30);"
+        )
+        assert subprocess.run(["php", "-r", prune_code], capture_output=True, text=True, check=True).stdout.strip() == "1"
+
+        # 3. Капча (невірна, правильна, повторне використання відхиляється)
+        api = CloudApiClient(api_url, token)
+        q, cap_tok = api.get_captcha()
+        ans = _solve_math(q)
+        with pytest.raises(CloudApiError):
+            api.register("ivan", "ivan@example.com", "Secret123", cap_tok, "99999")
+
+        # Правильна капча
+        q2, cap_tok2 = api.get_captcha()
+        ans2 = _solve_math(q2)
+        reg = api.register("ivan", "ivan@example.com", "Secret123", cap_tok2, ans2)
+        assert reg["ok"] is True
+
+        # Повторне використання тієї ж капчі відхиляється
+        with pytest.raises(CloudApiError):
+            api.register("petro", "petro@example.com", "Secret123", cap_tok2, ans2)
+
+        # Читаємо код підтвердження з БД
+        conn = sqlite3.connect(str(db_file))
+        try:
+            vcode = conn.execute("SELECT verify_code FROM users WHERE username = 'ivan'").fetchone()[0]
+            assert len(vcode) == 6
+        finally:
+            conn.close()
+
+        # До підтвердження вхід відхиляється
+        with pytest.raises(CloudApiError) as exc_info:
+            api.login("ivan", "Secret123")
+        assert exc_info.value.payload.get("need_verify") is True
+
+        assert api.verify("ivan", vcode)["ok"] is True
+        login_data = api.login("ivan", "Secret123")
+        user_tok = login_data["token"]
+
+        # 4. Хмарна книга контактів і груп (CloudContactManager)
+        cloud = CloudContactManager(api, user_tok, username="ivan", email="ivan@example.com")
+        cloud._apply_book_payload(login_data)
+        g = cloud.create_group("Клієнти")
+        c = cloud.add(Contact(name="Склад", host="555666777", password="4321", group="Клієнти"))
+        assert len(cloud.search(group="Клієнти")) == 1
+        g2 = cloud.rename_group(g.id, "Важливі")
+        assert cloud.get(c.id).group == "Важливі"
+
+        # Перенос локальних контактів у хмару
+        loc_dir = tmp_path / "loc"
+        loc_mgr = ContactManager(loc_dir / "landesk.db", SecretBox(loc_dir / "secret.key"))
+        try:
+            loc_mgr.add(Contact(name="Бухгалтер", host="192.168.1.50", password="abc"))
+            added = cloud.upload_local_contacts(loc_mgr)
+            assert added == 1
+        finally:
+            loc_mgr.close()
+
+        # Повторна синхронізація підтверджує, що пароль збережено і розшифровано
+        cloud2 = CloudContactManager(api, user_tok)
+        cloud2.sync()
+        assert len(cloud2.list_all()) == 2
+        assert cloud2.find_by_host("555666777").password == "4321"
+
+        # 5. Публічна сторінка без кнопки адмінки + веб-довідник (онлайн статус та паролі)
+        import urllib.parse
+
+        idx_st, idx_body = _http_req(f"http://127.0.0.1:{port}/index.php", token)
+        idx_html = idx_body.decode("utf-8")
+        assert idx_st == 200
+        assert "account.php" in idx_html
+        assert "admin.php" not in idx_html
+
+        # Додаємо онлайн-пристрій target_id (111222333) та оновлюємо heartbeat
+        cloud2.add(Contact(name="Онлайн-ПК", host=target_id, password="9988", group="Важливі"))
+        assert _http_req(f"{relay_url}?action=host_poll&room={target_id}&wait=0&hostname=TGT", token)[0] == 200
+
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+        login_form = urllib.parse.urlencode(
+            {"act": "login", "login": "ivan", "password": "Secret123"}
+        ).encode("utf-8")
+        login_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/account.php",
+            data=login_form,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with opener.open(login_req, timeout=5.0) as resp:
+            acc_html = resp.read().decode("utf-8")
+            cache_ctrl = resp.headers.get("Cache-Control", "")
+        assert "no-store" in cache_ctrl
+        assert "admin.php" not in acc_html
+        assert "111 222 333" in acc_html
+        assert "● Онлайн" in acc_html
+        assert "○ Офлайн" in acc_html
+        assert ">LAN<" in acc_html
+        assert 'data-pw="9988"' in acc_html
+        assert 'data-pw="4321"' in acc_html
+        assert 'data-pw="abc"' in acc_html
+        assert "••••••••" in acc_html
+
+        cloud2.delete_group(g2.id)
+        assert cloud2.find_by_host("555666777").group == "Загальні"
+
+        # Блокування користувача одразу відкликає токен
+        blk_u_code = (
+            f"define('LANDESK_APP', true); require '{db_php}'; require '{auth_php}'; "
+            "$pdo = ld_pdo(); $pdo->exec('UPDATE users SET is_blocked = 1'); "
+            "$uid = (int)$pdo->query(\"SELECT id FROM users WHERE username='ivan'\")->fetchColumn(); "
+            "ld_revoke_user_sessions($pdo, $uid);"
+        )
+        subprocess.run(["php", "-r", blk_u_code], check=True)
+        with pytest.raises(CloudApiError) as exc_blk:
+            cloud2.sync()
+        assert exc_blk.value.status == 401
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def _x25519_ladder_py(k_bytes: bytes, u_bytes: bytes) -> bytes:
+    """Точна дзеркальна копія JS RFC 7748 X25519 Montgomery ladder з assets/web_viewer.js."""
+    p = (1 << 255) - 19
+    a24 = 121665
+    k = bytearray(k_bytes)
+    k[0] &= 248
+    k[31] &= 127
+    k[31] |= 64
+    k_int = int.from_bytes(k, "little")
+    u = bytearray(u_bytes)
+    u[31] &= 127
+    x1 = int.from_bytes(u, "little") % p
+    x2, z2, x3, z3, swap = 1, 0, x1, 1, 0
+    for t in range(254, -1, -1):
+        kt = (k_int >> t) & 1
+        swap ^= kt
+        if swap:
+            x2, x3 = x3, x2
+            z2, z3 = z3, z2
+        swap = kt
+        a = (x2 + z2) % p
+        aa = (a * a) % p
+        b = (x2 - z2) % p
+        bb = (b * b) % p
+        e = (aa - bb) % p
+        c = (x3 + z3) % p
+        d = (x3 - z3) % p
+        da = (d * a) % p
+        cb = (c * b) % p
+        x3 = pow((da + cb) % p, 2, p)
+        z3 = (x1 * pow((da - cb) % p, 2, p)) % p
+        x2 = (aa * bb) % p
+        z2 = (e * ((aa + a24 * e) % p)) % p
+    if swap:
+        x2, x3 = x3, x2
+        z2, z3 = z3, z2
+    return ((x2 * pow(z2, p - 2, p)) % p).to_bytes(32, "little")
+
+
+def test_x25519_montgomery_ladder_matches_cryptography():
+    import os
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import x25519
+
+    # RFC 7748 Section 6.1 official test vector
+    alice_priv = bytes.fromhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    alice_pub_expected = bytes.fromhex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+    bob_priv = bytes.fromhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+    bob_pub_expected = bytes.fromhex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+    shared_expected = bytes.fromhex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+
+    base = bytes([9]) + b"\x00" * 31
+    assert _x25519_ladder_py(alice_priv, base) == alice_pub_expected
+    assert _x25519_ladder_py(bob_priv, base) == bob_pub_expected
+    assert _x25519_ladder_py(alice_priv, bob_pub_expected) == shared_expected
+
+    # Random cross-check with cryptography library
+    srv_priv = x25519.X25519PrivateKey.generate()
+    srv_pub = srv_priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    cli_priv = os.urandom(32)
+    cli_pub = _x25519_ladder_py(cli_priv, base)
+    shared_js = _x25519_ladder_py(cli_priv, srv_pub)
+    shared_py = srv_priv.exchange(x25519.X25519PublicKey.from_public_bytes(cli_pub))
+    assert shared_js == shared_py
+
+
+@pytest.mark.skipif(shutil.which("php") is None, reason="PHP CLI не установлен")
+def test_web_viewer_and_web_relay_e2e_with_real_host_server(tmp_path: Path):
+    """E2E тест браузерного мосту web_relay.php + viewer.php із реальним HostServer."""
+    import re
+    import struct
+    import threading
+    import urllib.parse
+    from PIL import Image, ImageDraw
+    from landesk.capture import MonitorInfo
+    from landesk.network import ConnectionClosedError, EncryptedChannel, MsgType
+    from landesk.relay import RelayHostAgent
+    from landesk.server import HostServer
+
+    class _FakeCapturer:
+        def capture(self, monitor: MonitorInfo, scale: float = 1.0, draw_cursor: bool = True) -> Image.Image:
+            img = Image.new("RGB", (160, 120), (240, 245, 250))
+            ImageDraw.Draw(img).rectangle([10, 10, 60, 60], fill=(229, 57, 53))
+            return img
+
+        def close(self) -> None:
+            pass
+
+    class _FakeInput:
+        def __init__(self) -> None:
+            self.mouse = []
+
+        def handle_mouse(self, event: dict, monitor: MonitorInfo) -> None:
+            self.mouse.append(event)
+
+        def handle_key(self, event: dict) -> None:
+            pass
+
+    class _WebRelayTransport:
+        def __init__(self, opener, base_url: str, csrf: str, sid: str) -> None:
+            self.opener = opener
+            self.base_url = base_url
+            self.csrf = csrf
+            self.sid = sid
+            self._buf = bytearray()
+            self._closed = False
+
+        def send_raw_frame(self, data: bytes) -> None:
+            framed = struct.pack("!I", len(data)) + data
+            req = urllib.request.Request(
+                f"{self.base_url}?action=push&sid={self.sid}",
+                data=framed,
+                headers={"Content-Type": "application/octet-stream", "X-CSRF-Token": self.csrf},
+                method="POST",
+            )
+            try:
+                with self.opener.open(req, timeout=5.0) as resp:
+                    resp.read()
+            except urllib.error.HTTPError as exc:
+                raise ConnectionClosedError(f"HTTP {exc.code}") from exc
+
+        def _pull(self) -> None:
+            deadline = time.monotonic() + 8.0
+            while not self._closed and time.monotonic() < deadline:
+                req = urllib.request.Request(
+                    f"{self.base_url}?action=pull&sid={self.sid}&wait=0.2",
+                    method="GET",
+                )
+                try:
+                    with self.opener.open(req, timeout=5.0) as resp:
+                        chunk = resp.read()
+                        if resp.status == 200 and chunk:
+                            self._buf.extend(chunk)
+                            return
+                except urllib.error.HTTPError as exc:
+                    if exc.code == 410:
+                        raise ConnectionClosedError("closed") from exc
+                    raise
+                time.sleep(0.03)
+            raise ConnectionClosedError("timeout")
+
+        def recv_raw_frame(self) -> bytes:
+            while len(self._buf) < 4:
+                self._pull()
+            (length,) = struct.unpack("!I", self._buf[:4])
+            while len(self._buf) < 4 + length:
+                self._pull()
+            payload = bytes(self._buf[4 : 4 + length])
+            del self._buf[: 4 + length]
+            return payload
+
+        def close(self) -> None:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                req = urllib.request.Request(
+                    f"{self.base_url}?action=close&sid={self.sid}&csrf={urllib.parse.quote(self.csrf)}",
+                    data=b"",
+                    method="POST",
+                )
+                self.opener.open(req, timeout=2.0).read()
+            except Exception:
+                pass
+
+    site = tmp_path / "site"
+    shutil.copytree(WEB_SITE_DIR, site)
+    storage = site / "storage"
+    storage.mkdir(exist_ok=True)
+    token = "super-secret-relay-token-xyz987"
+    db_file = storage / "landesk.sqlite"
+    queue_dir = storage / "relay_queue"
+    db_php = str(site / "lib" / "db.php").replace("\\", "/")
+
+    cfg_php = (
+        "<?php\n"
+        "if (!defined('LANDESK_APP')) exit;\n"
+        "return [\n"
+        "  'site_title' => 'desk.hostnet.space',\n"
+        "  'db_driver' => 'sqlite',\n"
+        f"  'sqlite_path' => {json.dumps(str(db_file))},\n"
+        "  'admin_user' => 'rootadmin',\n"
+        "  'admin_pass_hash' => '',\n"
+        f"  'relay_secret' => {json.dumps(token)},\n"
+        f"  'relay_storage' => {json.dumps(str(queue_dir))},\n"
+        "  'room_ttl_sec' => 45,\n"
+        "  'session_ttl_sec' => 120,\n"
+        "  'smtp_host' => '',\n"
+        "];\n"
+    )
+    (storage / "config.php").write_text(cfg_php, encoding="utf-8")
+    (storage / "installed.lock").write_text("ok", encoding="utf-8")
+    subprocess.run(
+        ["php", "-r", f"define('LANDESK_APP', true); require '{db_php}'; ld_init_schema(ld_pdo(), 'sqlite');"],
+        check=True,
+    )
+
+    port = _free_port()
+    proc = subprocess.Popen(
+        ["php", "-S", f"127.0.0.1:{port}", "-t", str(site)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    base_url = f"http://127.0.0.1:{port}"
+    relay_url = f"{base_url}/relay.php"
+    web_relay_url = f"{base_url}/web_relay.php"
+    api_url = f"{base_url}/api.php"
+    acc_url = f"{base_url}/account.php"
+    viewer_url = f"{base_url}/viewer.php"
+
+    fake_input = _FakeInput()
+    box = SecretBox(tmp_path / "secret.key")
+    host_cfg = AppConfig(password_mode="custom", allow_input=True, default_fps=10)
+    host_cfg.set_custom_password("webpin", box)
+    server = HostServer(
+        host_cfg,
+        box,
+        capture_factory=_FakeCapturer,
+        input_controller=fake_input,
+        monitors_provider=lambda: [MonitorInfo(0, "Монітор 1", 0, 0, 160, 120, True)],
+        downloads_dir=tmp_path / "dl",
+    )
+    room_id = "777888999"
+    agent = RelayHostAgent(
+        on_incoming_session=server.handle_external_transport,
+        poll_wait=0.2,
+    )
+
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if _http_req(f"{relay_url}?action=ping", token)[0] == 200:
+                break
+            time.sleep(0.1)
+
+        # Реєструємо ivan та olena
+        api = CloudApiClient(api_url, token)
+        for uname, uemail, upw in [("ivan", "ivan@example.com", "IvanPass1"), ("olena", "olena@example.com", "OlenaPass1")]:
+            q, cap_tok = api.get_captcha()
+            api.register(uname, uemail, upw, cap_tok, _solve_math(q))
+            conn = sqlite3.connect(str(db_file))
+            try:
+                vc = conn.execute("SELECT verify_code FROM users WHERE username = ?", (uname,)).fetchone()[0]
+            finally:
+                conn.close()
+            api.verify(uname, vc)
+
+        # Входимо як ivan і olena у веб-сесії
+        def _login_web(uname: str, pw: str):
+            op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+            data = urllib.parse.urlencode({"act": "login", "login": uname, "password": pw}).encode("utf-8")
+            with op.open(urllib.request.Request(acc_url, data=data, method="POST"), timeout=5.0) as r:
+                html = r.read().decode("utf-8")
+            # Перевіряємо HttpOnly + SameSite=Lax на Set-Cookie (використовуємо raw request без redirect)
+            m = re.search(r'name="csrf"\s+value="([^"]+)"', html)
+            assert m
+            return op, m.group(1)
+
+        # Окремо перевіряємо Set-Cookie прапорці HttpOnly та SameSite=Lax на account.php
+        with urllib.request.urlopen(acc_url, timeout=5.0) as r_ck:
+            sc = r_ck.headers.get("Set-Cookie", "")
+            assert "HttpOnly" in sc
+            assert "SameSite=Lax" in sc
+            assert r_ck.headers.get("X-Frame-Options") == "DENY"
+            assert r_ck.headers.get("X-Content-Type-Options") == "nosniff"
+            assert r_ck.headers.get("Referrer-Policy") == "no-referrer"
+
+        ivan_op, ivan_csrf = _login_web("ivan", "IvanPass1")
+        olena_op, olena_csrf = _login_web("olena", "OlenaPass1")
+
+        # ivan додає контакт 777888999 у групу "Сервери" та ділиться з olena
+        urllib.request.Request(acc_url)
+        ivan_op.open(
+            urllib.request.Request(
+                acc_url,
+                data=urllib.parse.urlencode({"csrf": ivan_csrf, "act": "group_create", "name": "Сервери"}).encode("utf-8"),
+                method="POST",
+            ),
+            timeout=5.0,
+        ).read()
+        ivan_op.open(
+            urllib.request.Request(
+                acc_url,
+                data=urllib.parse.urlencode(
+                    {"csrf": ivan_csrf, "act": "contact_save", "name": "WebHost", "host": room_id, "password": "webpin", "group_name": "Сервери"}
+                ).encode("utf-8"),
+                method="POST",
+            ),
+            timeout=5.0,
+        ).read()
+        conn = sqlite3.connect(str(db_file))
+        try:
+            gid = conn.execute("SELECT id FROM user_groups WHERE name = 'Сервери'").fetchone()[0]
+            cid = conn.execute("SELECT id FROM user_contacts WHERE host = ?", (room_id,)).fetchone()[0]
+        finally:
+            conn.close()
+        ivan_op.open(
+            urllib.request.Request(
+                acc_url,
+                data=urllib.parse.urlencode({"csrf": ivan_csrf, "act": "share_create", "group_id": gid, "target_login": "olena"}).encode("utf-8"),
+                method="POST",
+            ),
+            timeout=5.0,
+        ).read()
+        conn = sqlite3.connect(str(db_file))
+        try:
+            share_id = conn.execute("SELECT id FROM user_group_shares WHERE group_id = ?", (gid,)).fetchone()[0]
+        finally:
+            conn.close()
+
+        # Перевіряємо кнопки у account.php та viewer.php (власний і спільний контакт)
+        with ivan_op.open(f"{acc_url}?tab=contacts", timeout=5.0) as r:
+            acc_html = r.read().decode("utf-8")
+            assert r.headers.get("X-Frame-Options") == "DENY"
+            assert r.headers.get("X-Content-Type-Options") == "nosniff"
+            assert r.headers.get("Referrer-Policy") == "no-referrer"
+        assert f"viewer.php?contact={cid}" in acc_html
+        assert f"viewer.php?contact={cid}&amp;view_only=1" in acc_html
+
+        for op, param in [(ivan_op, cid), (olena_op, f"shared:{share_id}:{cid}")]:
+            with op.open(f"{viewer_url}?contact={urllib.parse.quote(param)}", timeout=5.0) as r:
+                vw_html = r.read().decode("utf-8")
+                cc = r.headers.get("Cache-Control", "")
+                assert r.headers.get("X-Frame-Options") == "DENY"
+                assert r.headers.get("X-Content-Type-Options") == "nosniff"
+                assert r.headers.get("Referrer-Policy") == "no-referrer"
+            assert "no-store" in cc
+            assert "web_viewer.js" in vw_html
+            assert room_id in vw_html
+            assert token not in vw_html
+            assert "admin.php" not in vw_html
+
+        # Перевірка безпеки web_relay.php: 401 без сесії, 403 без CSRF
+        try:
+            urllib.request.urlopen(f"{web_relay_url}?action=connect", data=b"{}", timeout=5.0)
+            assert False, "Expected 401"
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 401
+
+        try:
+            ivan_op.open(
+                urllib.request.Request(f"{web_relay_url}?action=connect", data=json.dumps({"room": room_id}).encode(), method="POST"),
+                timeout=5.0,
+            )
+            assert False, "Expected 403 without CSRF"
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 403
+
+        # Запускаємо справжній RelayHostAgent + HostServer
+        agent.start(relay_url, token, room_id, hostname="WEB-E2E-PC")
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not agent.is_online:
+            time.sleep(0.05)
+        assert agent.is_online
+
+        # Підключення ivan через web_relay.php
+        conn_req = urllib.request.Request(
+            f"{web_relay_url}?action=connect",
+            data=json.dumps({"room": room_id}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": ivan_csrf},
+            method="POST",
+        )
+        with ivan_op.open(conn_req, timeout=5.0) as r:
+            sid = json.loads(r.read().decode("utf-8"))["sid"]
+
+        # Інший користувач (olena) не має доступу до чужої сесії
+        for bad_req in [
+            urllib.request.Request(f"{web_relay_url}?action=pull&sid={sid}&wait=0"),
+            urllib.request.Request(
+                f"{web_relay_url}?action=push&sid={sid}",
+                data=b"evil",
+                headers={"X-CSRF-Token": olena_csrf},
+                method="POST",
+            ),
+            urllib.request.Request(
+                f"{web_relay_url}?action=close&sid={sid}",
+                data=b"",
+                headers={"X-CSRF-Token": olena_csrf},
+                method="POST",
+            ),
+        ]:
+            try:
+                olena_op.open(bad_req, timeout=5.0)
+                assert False, "Expected 403 cross-user"
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 403
+
+        # Повноцінний E2E сеанс (handshake -> auth -> frame -> mouse -> block 410)
+        transport = _WebRelayTransport(ivan_op, web_relay_url, ivan_csrf, sid)
+        channel = EncryptedChannel(transport, is_server=False)
+        try:
+            channel.handshake()
+            channel.send_json(MsgType.AUTH_REQ, {"password": "webpin", "client_name": "Web:ivan"})
+            mt, resp_obj = channel.recv_json()
+            assert mt == MsgType.AUTH_RESP and resp_obj["ok"] is True
+            assert len(resp_obj["monitors"]) == 1
+
+            # Отримуємо перший реальний JPEG-кадр
+            frame_mt, _ = channel.recv()
+            assert frame_mt == MsgType.FRAME_FULL
+            channel.send(MsgType.FRAME_ACK)
+
+            # Надсилаємо подію миші та перевіряємо, що хост її отримав
+            channel.send_json(MsgType.MOUSE_EVENT, {"action": "down", "button": "left", "x": 0.5, "y": 0.5})
+            dl = time.monotonic() + 3.0
+            while time.monotonic() < dl and not fake_input.mouse:
+                time.sleep(0.05)
+            assert any(ev.get("action") == "down" for ev in fake_input.mouse)
+
+            # Блокуємо 777888999 -> активна веб-сесія обривається з 410, нове connect -> 403
+            blk_cmd = (
+                f"define('LANDESK_APP', true); require '{db_php}'; "
+                f"ld_set_device_blocked(ld_pdo(), {json.dumps(str(queue_dir))}, '{room_id}', true);"
+            )
+            subprocess.run(["php", "-r", blk_cmd], check=True)
+            try:
+                ivan_op.open(
+                    urllib.request.Request(
+                        f"{web_relay_url}?action=push&sid={sid}",
+                        data=b"after-block",
+                        headers={"X-CSRF-Token": ivan_csrf},
+                        method="POST",
+                    ),
+                    timeout=5.0,
+                )
+                assert False, "Expected 410 after device block"
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 410
+
+            try:
+                ivan_op.open(
+                    urllib.request.Request(
+                        f"{web_relay_url}?action=connect",
+                        data=json.dumps({"room": room_id}).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-CSRF-Token": ivan_csrf},
+                        method="POST",
+                    ),
+                    timeout=5.0,
+                )
+                assert False, "Expected 403 connect blocked device"
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 403
+        finally:
+            channel.close()
+    finally:
+        agent.stop()
+        server.stop()
+        proc.terminate()
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+@pytest.mark.skipif(shutil.which("php") is None, reason="PHP CLI не установлен")
+def test_php_smtp_client_auth_login_and_delivery():
+    """Перевіряє PHP ld_smtp_send() (EHLO, AUTH LOGIN, MAIL FROM, RCPT TO, UTF-8 Base64 DATA)."""
+    import base64
+    import threading
+
+    captured = {"cmds": [], "data": b""}
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    def _smtp_server() -> None:
+        conn, _ = srv.accept()
+        try:
+            conn.sendall(b"220 mock.smtp ESMTP Ready\r\n")
+            buf = b""
+            in_data = False
+            auth_step = 0
+            while True:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+                if in_data:
+                    if b"\r\n.\r\n" in buf:
+                        body, rest = buf.split(b"\r\n.\r\n", 1)
+                        captured["data"] = body
+                        in_data = False
+                        buf = rest
+                        conn.sendall(b"250 2.0.0 Ok queued\r\n")
+                    continue
+                while b"\r\n" in buf:
+                    line, buf = buf.split(b"\r\n", 1)
+                    txt = line.decode("ascii", errors="replace")
+                    captured["cmds"].append(txt)
+                    up = txt.upper()
+                    if up.startswith("EHLO"):
+                        conn.sendall(b"250-mock.smtp\r\n250 AUTH LOGIN\r\n")
+                    elif up == "AUTH LOGIN":
+                        auth_step = 1
+                        conn.sendall(b"334 VXNlcm5hbWU6\r\n")
+                    elif auth_step == 1:
+                        auth_step = 2
+                        conn.sendall(b"334 UGFzc3dvcmQ6\r\n")
+                    elif auth_step == 2:
+                        auth_step = 0
+                        conn.sendall(b"235 2.7.0 Authentication successful\r\n")
+                    elif up.startswith("MAIL FROM") or up.startswith("RCPT TO"):
+                        conn.sendall(b"250 Ok\r\n")
+                    elif up == "DATA":
+                        in_data = True
+                        conn.sendall(b"354 End data with .\r\n")
+                        break
+                    elif up == "QUIT":
+                        conn.sendall(b"221 Bye\r\n")
+                        return
+        finally:
+            conn.close()
+            srv.close()
+
+    t = threading.Thread(target=_smtp_server, daemon=True)
+    t.start()
+
+    auth_php = str(WEB_SITE_DIR / "lib" / "auth.php").replace("\\", "/")
+    code = (
+        f"define('LANDESK_APP', true); require '{auth_php}'; "
+        f"$smtp = ['host'=>'127.0.0.1','port'=>{port},'secure'=>'none','user'=>'desk@hostnet.space','pass'=>'Pass123!','from'=>'desk@hostnet.space','from_name'=>'LanDesk']; "
+        "$err = null; "
+        "$ok = ld_smtp_send($smtp, 'user@example.com', 'Код підтвердження', 'Привіт! Код: 654321', $err); "
+        "if (!$ok) { fwrite(STDERR, $err); exit(1); } echo 'SMTP_OK';"
+    )
+    res = subprocess.run(["php", "-r", code], capture_output=True, text=True, check=True)
+    t.join(timeout=3.0)
+    assert "SMTP_OK" in res.stdout
+    assert base64.b64encode(b"desk@hostnet.space").decode() in captured["cmds"]
+    assert base64.b64encode(b"Pass123!").decode() in captured["cmds"]
+    raw_mail = captured["data"].decode("utf-8", errors="replace")
+    assert "MAIL FROM:<desk@hostnet.space>" in captured["cmds"]
+    assert "RCPT TO:<user@example.com>" in captured["cmds"]
+    assert "Content-Transfer-Encoding: base64" in raw_mail
+    # Перевіряємо, що закодоване тіло містить кирилицю і код
+    body_b64 = raw_mail.split("\r\n\r\n", 1)[1].replace("\r\n", "")
+    assert "Привіт! Код: 654321" in base64.b64decode(body_b64).decode("utf-8")
+
+
+@pytest.mark.skipif(shutil.which("php") is None, reason="PHP CLI не установлен")
+def test_web_cloud_book_crud_group_sharing_and_account_settings(tmp_path: Path):
+    """Тест веб-довідника: CRUD пристроїв і груп, спільний доступ (дозвіл/заборона/видалення), зміна пароля та Email."""
+    import re
+    import urllib.parse
+
+    site = tmp_path / "site"
+    shutil.copytree(WEB_SITE_DIR, site)
+    storage = site / "storage"
+    storage.mkdir(exist_ok=True)
+    token = "v2-web-test-token-abcdef"
+    db_file = storage / "landesk.sqlite"
+    queue_dir = storage / "relay_queue"
+    db_php = str(site / "lib" / "db.php").replace("\\", "/")
+
+    adm_hash = subprocess.run(
+        ["php", "-r", "echo password_hash('AdminPass123', PASSWORD_DEFAULT);"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    cfg_php = (
+        "<?php\n"
+        "if (!defined('LANDESK_APP')) exit;\n"
+        "return [\n"
+        "  'site_title' => 'desk.hostnet.space',\n"
+        "  'db_driver' => 'sqlite',\n"
+        f"  'sqlite_path' => {json.dumps(str(db_file))},\n"
+        "  'admin_user' => 'rootadmin',\n"
+        f"  'admin_pass_hash' => '{adm_hash}',\n"
+        f"  'relay_secret' => {json.dumps(token)},\n"
+        f"  'relay_storage' => {json.dumps(str(queue_dir))},\n"
+        "  'room_ttl_sec' => 45,\n"
+        "  'session_ttl_sec' => 120,\n"
+        "  'smtp_host' => '',\n"
+        "];\n"
+    )
+    (storage / "config.php").write_text(cfg_php, encoding="utf-8")
+    (storage / "installed.lock").write_text("ok", encoding="utf-8")
+
+    subprocess.run(
+        [
+            "php",
+            "-r",
+            f"define('LANDESK_APP', true); require '{db_php}'; ld_init_schema(ld_pdo(), 'sqlite');",
+        ],
+        check=True,
+    )
+
+    port = _free_port()
+    proc = subprocess.Popen(
+        ["php", "-S", f"127.0.0.1:{port}", "-t", str(site)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    base_url = f"http://127.0.0.1:{port}"
+    acc_url = f"{base_url}/account.php"
+    api_url = f"{base_url}/api.php"
+    relay_url = f"{base_url}/relay.php"
+
+    def _extract_csrf(html: str) -> str:
+        m = re.search(r'name="csrf"\s+value="([^"]+)"', html)
+        assert m, "CSRF token not found in HTML"
+        return m.group(1)
+
+    def _web_get(opener, url: str) -> str:
+        with opener.open(url, timeout=5.0) as resp:
+            return resp.read().decode("utf-8")
+
+    def _web_post(opener, url: str, fields: dict) -> str:
+        data = urllib.parse.urlencode(fields).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with opener.open(req, timeout=5.0) as resp:
+            return resp.read().decode("utf-8")
+
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            st, _ = _http_req(f"{relay_url}?action=ping", token)
+            if st == 200:
+                break
+            time.sleep(0.1)
+
+        api = CloudApiClient(api_url, token)
+
+        # Реєструємо і підтверджуємо двох користувачів: ivan та olena
+        for uname, uemail, upw in [("ivan", "ivan@example.com", "IvanPass1"), ("olena", "olena@example.com", "OlenaPass1")]:
+            q, cap_tok = api.get_captcha()
+            api.register(uname, uemail, upw, cap_tok, _solve_math(q))
+            conn = sqlite3.connect(str(db_file))
+            try:
+                vcode = conn.execute("SELECT verify_code FROM users WHERE username = ?", (uname,)).fetchone()[0]
+            finally:
+                conn.close()
+            api.verify(uname, vcode)
+
+        # Вхід ivan через веб-сесію
+        ivan_op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+        html = _web_post(ivan_op, acc_url, {"act": "login", "login": "ivan", "password": "IvanPass1"})
+        assert "admin.php" not in html
+        csrf = _extract_csrf(html)
+
+        # 1. Веб CRUD груп: створити, перейменувати, видалити
+        html_g = _web_post(ivan_op, acc_url, {"csrf": csrf, "act": "group_create", "name": "Тимчасова"})
+        assert "Тимчасова" in html_g
+        conn = sqlite3.connect(str(db_file))
+        try:
+            tmp_gid = conn.execute("SELECT id FROM user_groups WHERE name = 'Тимчасова'").fetchone()[0]
+        finally:
+            conn.close()
+        html_g = _web_post(ivan_op, acc_url, {"csrf": csrf, "act": "group_rename", "group_id": tmp_gid, "new_name": "Офіс"})
+        assert "Офіс" in html_g
+
+        # 2. Веб CRUD пристроїв: додати, перевірити онлайн, відредагувати, видалити
+        assert _http_req(f"{relay_url}?action=host_poll&room=222333444&wait=0&hostname=OFF1", token)[0] == 200
+        html_c = _web_post(
+            ivan_op,
+            acc_url,
+            {
+                "csrf": csrf,
+                "act": "contact_save",
+                "name": "Секретар",
+                "host": "222333444",
+                "port": "5980",
+                "password": "Pin77",
+                "group_name": "Офіс",
+                "notes": "Поверх 2",
+            },
+        )
+        assert "Секретар" in html_c
+        assert "222 333 444" in html_c
+        assert "● Онлайн" in html_c
+        assert 'data-pw="Pin77"' in html_c
+
+        conn = sqlite3.connect(str(db_file))
+        try:
+            cid_sec = conn.execute("SELECT id FROM user_contacts WHERE name = 'Секретар'").fetchone()[0]
+        finally:
+            conn.close()
+
+        # Редагуємо пристрій
+        html_c = _web_post(
+            ivan_op,
+            acc_url,
+            {
+                "csrf": csrf,
+                "act": "contact_save",
+                "contact_id": cid_sec,
+                "name": "Секретар-2",
+                "host": "222333444",
+                "port": "5980",
+                "password": "Pin88",
+                "group_name": "Офіс",
+                "notes": "Оновлено",
+            },
+        )
+        assert "Секретар-2" in html_c
+        assert 'data-pw="Pin88"' in html_c
+
+        # Додамо ще один пристрій і видалимо його
+        _web_post(
+            ivan_op,
+            acc_url,
+            {"csrf": csrf, "act": "contact_save", "name": "Тимч-ПК", "host": "10.0.0.99", "password": "del", "group_name": "Офіс"},
+        )
+        conn = sqlite3.connect(str(db_file))
+        try:
+            cid_tmp = conn.execute("SELECT id FROM user_contacts WHERE name = 'Тимч-ПК'").fetchone()[0]
+        finally:
+            conn.close()
+        html_c = _web_post(ivan_op, acc_url, {"csrf": csrf, "act": "contact_delete", "contact_id": cid_tmp})
+        assert "Тимч-ПК" not in html_c
+
+        # 3. Спільний доступ до групи "Офіс" для olena
+        html_s = _web_post(ivan_op, acc_url, {"csrf": csrf, "act": "share_create", "group_id": tmp_gid, "target_login": "olena"})
+        assert "olena" in html_s
+        assert "● Дозволено" in html_s
+
+        # Перевіряємо через API для olena
+        olena_login = api.login("olena", "OlenaPass1")
+        olena_tok = olena_login["token"]
+        olena_cloud = CloudContactManager(api, olena_tok, username="olena")
+        olena_cloud.sync()
+        shared_hits = [c for c in olena_cloud.list_all() if c.host == "222333444"]
+        assert len(shared_hits) == 1
+        assert shared_hits[0].password == "Pin88"
+        assert shared_hits[0].id.startswith("shared:")
+
+        # olena не може видалити або редагувати спільний пристрій чи групу через API
+        with pytest.raises(CloudApiError) as exc_del:
+            api.call("contact_delete", {"id": shared_hits[0].id}, user_token=olena_tok)
+        assert exc_del.value.status == 403
+        with pytest.raises(CloudApiError) as exc_grp:
+            api.call("group_rename", {"id": -1, "name": "Hacked"}, user_token=olena_tok)
+        assert exc_grp.value.status == 403
+
+        # olena бачить спільну групу і пароль у веб-кабінеті
+        olena_op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+        olena_html = _web_post(olena_op, acc_url, {"act": "login", "login": "olena", "password": "OlenaPass1"})
+        assert "Секретар-2" in olena_html
+        assert 'data-pw="Pin88"' in olena_html
+        assert "ivan: Офіс" in olena_html
+
+        # ivan забороняє доступ -> olena більше не бачить групу ні на сайті, ні в API
+        conn = sqlite3.connect(str(db_file))
+        try:
+            share_id = conn.execute("SELECT id FROM user_group_shares WHERE group_id = ?", (tmp_gid,)).fetchone()[0]
+        finally:
+            conn.close()
+        html_s = _web_post(ivan_op, acc_url, {"csrf": csrf, "act": "share_toggle", "share_id": share_id, "block": "1"})
+        assert "⊘ Заборонено" in html_s
+        olena_cloud.sync()
+        assert len(olena_cloud.list_all()) == 0
+        assert "Секретар-2" not in _web_get(olena_op, acc_url)
+
+        # ivan знову дозволяє, потім видаляє спільний доступ
+        html_s = _web_post(ivan_op, acc_url, {"csrf": csrf, "act": "share_toggle", "share_id": share_id, "block": "0"})
+        assert "● Дозволено" in html_s
+        olena_cloud.sync()
+        assert len(olena_cloud.list_all()) == 1
+        _web_post(ivan_op, acc_url, {"csrf": csrf, "act": "share_delete", "share_id": share_id})
+        olena_cloud.sync()
+        assert len(olena_cloud.list_all()) == 0
+
+        # Видалення групи переносить пристрій у "Загальні"
+        _web_post(ivan_op, acc_url, {"csrf": csrf, "act": "group_delete", "group_id": tmp_gid})
+        conn = sqlite3.connect(str(db_file))
+        try:
+            grp_after = conn.execute("SELECT group_name FROM user_contacts WHERE id = ?", (cid_sec,)).fetchone()[0]
+            assert grp_after == "Загальні"
+        finally:
+            conn.close()
+
+        # 4. Зміна пароля в акаунті
+        html_set = _web_post(
+            ivan_op,
+            acc_url,
+            {"csrf": csrf, "act": "change_password", "current_password": "IvanPass1", "new_password": "NewIvanPassword2", "new_password2": "NewIvanPassword2"},
+        )
+        assert "Пароль успішно змінено" in html_set
+        with pytest.raises(CloudApiError):
+            api.login("ivan", "IvanPass1")
+        assert api.login("ivan", "NewIvanPassword2")["ok"] is True
+
+        # 5. Зміна Email із підтвердженням (код + посилання)
+        html_em = _web_post(
+            ivan_op,
+            acc_url,
+            {"csrf": csrf, "act": "request_email_change", "new_email": "ivan.new@example.com", "current_password": "NewIvanPassword2"},
+        )
+        assert "ivan.new@example.com" in html_em
+        conn = sqlite3.connect(str(db_file))
+        try:
+            ecode, etok = conn.execute(
+                "SELECT email_change_code, email_change_token FROM users WHERE username = 'ivan'"
+            ).fetchone()
+            assert len(ecode) == 6 and len(etok) == 48
+        finally:
+            conn.close()
+
+        # Невірний код відхиляється
+        html_bad = _web_post(ivan_op, acc_url, {"csrf": csrf, "act": "confirm_email_change", "code": "000000"})
+        assert "Невірний код" in html_bad
+
+        # Правильний код оновлює Email
+        html_ok = _web_post(ivan_op, acc_url, {"csrf": csrf, "act": "confirm_email_change", "code": ecode})
+        assert "Email успішно змінено" in html_ok
+        conn = sqlite3.connect(str(db_file))
+        try:
+            cur_email = conn.execute("SELECT email FROM users WHERE username = 'ivan'").fetchone()[0]
+            assert cur_email == "ivan.new@example.com"
+        finally:
+            conn.close()
+
+        # Другий сценарій: підтвердження зміни Email через посилання ?confirm_email=TOKEN
+        _web_post(
+            ivan_op,
+            acc_url,
+            {"csrf": csrf, "act": "request_email_change", "new_email": "ivan.link@example.com", "current_password": "NewIvanPassword2"},
+        )
+        conn = sqlite3.connect(str(db_file))
+        try:
+            etok2 = conn.execute("SELECT email_change_token FROM users WHERE username = 'ivan'").fetchone()[0]
+        finally:
+            conn.close()
+        link_html = _web_get(ivan_op, f"{acc_url}?confirm_email={etok2}")
+        assert "Email успішно змінено" in link_html
+        conn = sqlite3.connect(str(db_file))
+        try:
+            cur_email2 = conn.execute("SELECT email FROM users WHERE username = 'ivan'").fetchone()[0]
+            assert cur_email2 == "ivan.link@example.com"
+        finally:
+            conn.close()
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def test_desktop_viewer_russian_oem_vk_mapping():
+    """Перевіряє, що російські OEM-клавіші (ж, э, б, ю, х, ъ, ё, ., -, =, \\) коректно мапляться у Win32 VK."""
+    import sys
+    from types import SimpleNamespace
+    from landesk.ui.viewer_window import _event_to_vk
+
+    oem_cases = [
+        (0xBA, "Cyrillic_zhe"),
+        (0xBC, "Cyrillic_be"),
+        (0xBE, "Cyrillic_yu"),
+        (0xBF, "period"),
+        (0xC0, "Cyrillic_io"),
+        (0xDB, "Cyrillic_ha"),
+        (0xDD, "Cyrillic_hardsign"),
+        (0xDE, "Cyrillic_e"),
+        (0xE2, "backslash"),
+    ]
+    for vk, keysym in oem_cases:
+        ev = SimpleNamespace(keysym=keysym, keycode=vk)
+        if sys.platform == "win32":
+            assert _event_to_vk(ev) == vk
+    # Перевіряємо також пробіл і модифікатори
+    assert _event_to_vk(SimpleNamespace(keysym="space", keycode=0x20)) == 0x20
+    assert _event_to_vk(SimpleNamespace(keysym="Control_L", keycode=0x11)) == 0xA2
+    assert _event_to_vk(SimpleNamespace(keysym="Shift_L", keycode=0x10)) == 0xA0
+
+
+def test_ui_mode_config_and_headless_mainwindow_smoke(tmp_path: Path):
+    """Перевіряє ui_mode (user/admin), компактні рядки контактів, shared-бейдж та tooltip трею."""
+    from landesk.network import format_device_id
+    from landesk.ui.main_window import MainWindow
+
+    cfg_path = tmp_path / "cfg" / "config.json"
+    cfg = AppConfig(relay_room_id="482910345")
+    assert cfg.ui_mode == "user"
+    cfg.ui_mode = "admin"
+    cfg.save(cfg_path)
+    assert AppConfig.load(cfg_path).ui_mode == "admin"
+
+    # Некоректне значення відкочується на "user"
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    raw["ui_mode"] = "broken"
+    cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+    assert AppConfig.load(cfg_path).ui_mode == "user"
+
+    # Headless smoke-тест MainWindow: user -> admin -> user + tooltip
+    data_dir = tmp_path / "app_data"
+    win = MainWindow(data_dir=data_dir, enable_tray=False, port_override=0)
+    try:
+        win.withdraw()
+        win.update_idletasks()
+        assert win._ui_mode == "user"
+        tip = win._format_tray_tooltip()
+        assert f"v{__version__}" in tip
+        assert format_device_id(win.config.relay_room_id) in tip
+        assert win._selected_ip in tip
+        assert "PIN:" in tip
+        assert len(tip) <= 127
+
+        # Перемикання в режим адміна та рендер компактних рядків (власний + спільний)
+        win.set_ui_mode("admin")
+        win.update_idletasks()
+        assert win._ui_mode == "admin"
+        assert AppConfig.load(data_dir / "config.json").ui_mode == "admin"
+        win.contacts.add(Contact(name="Офіс-ПК", host="482910345", password="1234", group="Робота"))
+        win._refresh_contacts_ui()
+        # Перевіряємо рендер shared-контакту через _build_contact_row напряму
+        shared_row = win._build_contact_row(
+            Contact(id="shared:1:abc", name="Склад", host="555666777", password="9999", group="🤝 ivan: Склад"),
+            1,
+        )
+        assert shared_row is not None
+        win.update_idletasks()
+
+        # Повернення в режим користувача
+        win.set_ui_mode("user")
+        win.update_idletasks()
+        assert win._ui_mode == "user"
+        assert AppConfig.load(data_dir / "config.json").ui_mode == "user"
+    finally:
+        win.quit_app()
+
+
+def test_tray_menu_creation_and_ui_queue_thread_safety(tmp_path: Path):
+    """Регресійний тест: pystray.MenuItem (<=2 аргументи), _ui_queue, відсутність Міні-кнопки та TrayHoverPopup."""
+    import threading
+    from landesk.i18n import t
+    from landesk.network import format_device_id
+    from landesk.ui.main_window import MainWindow
+    from landesk.ui.tray_popup import TrayHoverPopup, compute_popup_position
+
+    # Геометрія картки: біля правого краю та всередині переповнення ^
+    x1, y1 = compute_popup_position(1850, 1060, TrayHoverPopup.WIDTH, TrayHoverPopup.HEIGHT, (0, 0, 1920, 1040))
+    assert 10 <= x1 <= 1920 - TrayHoverPopup.WIDTH - 12
+    assert 10 <= y1 <= 1040 - TrayHoverPopup.HEIGHT - 10
+    x2, y2 = compute_popup_position(1700, 900, TrayHoverPopup.WIDTH, TrayHoverPopup.HEIGHT, (0, 0, 1920, 1040))
+    assert y2 < 900
+    assert x2 + TrayHoverPopup.WIDTH <= 1920 - 12
+
+    data_dir = tmp_path / "tray_app"
+    win = MainWindow(data_dir=data_dir, enable_tray=True, port_override=0)
+    try:
+        win.withdraw()
+        win.update()
+        # Перевіряємо побудову меню та відсутність пункту «Міні-вікно»
+        menu = win._make_tray_menu()
+        assert menu is not None
+        menu_texts = [item.text for item in menu.items if hasattr(item, "text")]
+        assert t("tray_mini") not in menu_texts
+        assert win.mini_btn is None
+        win._update_tray_tooltip()
+
+        # Перевіряємо потокобезпечну чергу _ui_queue з фонового потоку
+        flag = []
+        t_bg = threading.Thread(target=lambda: win._enqueue_ui(lambda: flag.append("ok")))
+        t_bg.start()
+        t_bg.join(timeout=2.0)
+        for _ in range(10):
+            win.update()
+            if flag:
+                break
+            time.sleep(0.06)
+        assert flag == ["ok"]
+
+        # Повний цикл перемикань + перевірка округлої картки TrayHoverPopup (PIN та власний пароль, UK/EN)
+        win.set_ui_mode("admin")
+        win.update()
+        assert win.mini_btn is None
+
+        win._show_tray_popup(1800, 1050)
+        win.update()
+        assert win._tray_popup is not None and win._tray_popup.winfo_exists()
+        assert win._tray_popup_visible is True
+        assert win._tray_popup.id_val_lbl.cget("text") == format_device_id(win.config.relay_room_id)
+        assert win._tray_popup.ip_val_lbl.cget("text") == win._selected_ip
+        assert win._tray_popup.pw_key_lbl.cget("text") == t("mini_pin")
+
+        # Режим власного пароля + зміна мови на EN
+        win.config.password_mode = "custom"
+        win.config.set_custom_password("Secret99", win.secret_box)
+        win.switch_language("en")
+        win.update()
+        assert win._tray_popup.pw_key_lbl.cget("text") == t("mini_pw")
+        assert win._tray_popup.pw_val_lbl.cget("text") == "Secret99"
+
+        win.switch_language("uk")
+        win.update()
+        win._hide_tray_popup()
+        win.update()
+        assert win._tray_popup_visible is False
+
+        win.set_ui_mode("user")
+        win.update()
+        assert win.mini_btn is None
+    finally:
+        win.quit_app()
+
+
+def test_confirm_and_connecting_dialogs_smoke(tmp_path: Path):
+    """Smoke-тест AnyDesk-діалогів підтвердження входу та очікування підключення."""
+    from landesk.ui.confirm_dialog import ConnectingDialog, IncomingRequestDialog
+    from landesk.ui.main_window import MainWindow
+
+    win = MainWindow(data_dir=tmp_path / "dlg_app", enable_tray=False, port_override=0)
+    try:
+        win.withdraw()
+        decisions = []
+        inc = IncomingRequestDialog(
+            win,
+            client_name="Web:roman",
+            addr="relay:10.0.9.4",
+            timeout_sec=30,
+            on_decision=lambda ok: decisions.append(ok),
+        )
+        win.update()
+        inc._decide(True)
+        assert decisions == [True]
+
+        cancelled = []
+        conn = ConnectingDialog(win, target="482 910 345", on_cancel=lambda: cancelled.append(True))
+        win.update()
+        conn.set_waiting_confirmation("OFFICE-PC", 45)
+        win.update()
+        conn.finish()
+        assert cancelled == []
+    finally:
+        win.quit_app()
+
+
+def test_client_only_mode_has_settings_and_no_admin(tmp_path: Path):
+    """Клієнтська збірка (client_only=True) не має адмін-панелі, але має кнопку налаштувань і пункт у треї."""
+    from landesk.i18n import t
+    from landesk.ui.main_window import MainWindow
+
+    data_dir = tmp_path / "client_only_app"
+    data_dir.mkdir()
+    cfg = AppConfig(ui_mode="admin")
+    cfg.save(data_dir / "config.json")
+
+    win = MainWindow(data_dir=data_dir, enable_tray=True, client_only=True, port_override=0)
+    try:
+        win.withdraw()
+        win.update()
+        assert win._ui_mode == "user"
+        assert win.mode_btn is None
+        assert win.settings_btn is not None
+        assert win.footer_settings_btn is not None
+        assert "Client" in win.title()
+
+        # Спроба перемкнути в admin ігнорується
+        win.set_ui_mode("admin")
+        win.update()
+        assert win._ui_mode == "user"
+        assert win.mode_btn is None
+
+        # Меню трею містить Налаштування, але НЕ містить Панель адміна
+        menu = win._make_tray_menu()
+        labels = [str(item.text) for item in menu.items if hasattr(item, "text") and item.text]
+        assert t("tray_settings") in labels
+        assert t("tray_mode_admin") not in labels
+        assert t("tray_mode_user") not in labels
+    finally:
+        win.quit_app()
+
+
