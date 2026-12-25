@@ -128,6 +128,35 @@ $adminRelayCall = static function (string $method, string $path, ?array $payload
     return $data;
 };
 
+// JSON-ендпоінт онлайн-моніторингу (не розкриває X-Admin-Token браузеру)
+if (isset($_GET['ajax']) && $_GET['ajax'] === 'live_monitor') {
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store, no-cache, must-revalidate');
+    if ($extBase === '' || $relayAdminSecret === '') {
+        http_response_code(503);
+        echo json_encode(['ok' => false, 'error' => 'Зовнішній сервер Relay / LanRelay не налаштовано.']);
+        exit;
+    }
+    $t0 = microtime(true);
+    $lResp = ld_external_relay_http($extBase, $relayAdminSecret, 'GET', '/admin/live', null, 3.5);
+    $latencyMs = (int)round((microtime(true) - $t0) * 1000);
+    $decoded = json_decode((string)$lResp['body'], true);
+    if ($lResp['status'] !== 200 || !is_array($decoded) || empty($decoded['ok'])) {
+        http_response_code(502);
+        echo json_encode([
+            'ok' => false,
+            'error' => is_array($decoded) && !empty($decoded['error'])
+                ? (string)$decoded['error']
+                : ('Relay недоступний (HTTP ' . (int)$lResp['status'] . ')'),
+            'latency_ms' => $latencyMs,
+        ]);
+        exit;
+    }
+    $decoded['latency_ms'] = $latencyMs;
+    echo json_encode($decoded, JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
 // Періодично очищаємо історію старшу за 30 днів
 ld_prune_old_connection_logs($pdo, 30);
 
@@ -424,6 +453,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     (int)($st['groups'] ?? 0),
                     (int)($st['active_sessions'] ?? 0)
                 );
+            } elseif ($act === 'admin_close_session') {
+                $tab = 'lanrelay';
+                $sid = strtolower(trim((string)($_POST['sid'] ?? '')));
+                if (!preg_match('/^[a-f0-9]{16,64}$/', $sid)) {
+                    throw new RuntimeException('Некоректний ідентифікатор сесії.');
+                }
+                $adminRelayCall('POST', '/admin/session/close', ['sid' => $sid]);
+                $flash = 'Сесію ' . substr($sid, 0, 12) . '… примусово завершено.';
             // --- Керування LanRelay, IP-пулом та VRF ---
             } elseif ($act === 'admin_lr_set_ip') {
                 $tab = 'lanrelay';
@@ -1024,6 +1061,147 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                     </div>
                 <?php endif; ?>
             <?php endif; ?>
+        </div>
+
+        <!-- Онлайн-моніторинг портів, сесій, UDP-потоків і маршрутів -->
+        <div class="card" id="lrLiveCard">
+            <div class="toolbar" style="margin-bottom:10px;">
+                <div>
+                    <h3 style="margin:0 0 3px;">🔴 Онлайн-моніторинг сервера, портів, сесій і маршрутів</h3>
+                    <div style="font-size:12px;color:var(--text-sec);display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+                        <span id="liveBadge" class="pill pill-online">● LIVE</span>
+                        <span>Оновлено: <strong id="liveUpdatedAt" class="mono">—</strong></span>
+                        <span>Ping: <strong id="liveLatency" class="mono">—</strong></span>
+                        <span id="liveErrBox" style="color:#dc2626;font-weight:600;display:none;"></span>
+                    </div>
+                </div>
+                <div class="toolbar-group">
+                    <button type="button" id="liveToggleBtn" class="btn btn-secondary btn-sm" onclick="ldToggleLive()">⏸ Пауза</button>
+                    <button type="button" class="btn btn-primary btn-sm" onclick="ldFetchLive()">↻ Оновити зараз</button>
+                </div>
+            </div>
+
+            <!-- Живі ресурси сервера -->
+            <div class="grid-4" style="margin-bottom:10px;">
+                <div class="stat-card" style="text-align:left;">
+                    <div class="stat-label">CPU</div>
+                    <div class="mono" style="font-size:14px;font-weight:700;" id="liveCpu">—</div>
+                    <div class="mono" style="font-size:11px;color:var(--text-sec);" id="liveLoad">Load: —</div>
+                </div>
+                <div class="stat-card" style="text-align:left;">
+                    <div class="stat-label">RAM / Go Heap</div>
+                    <div class="mono" style="font-size:14px;font-weight:700;" id="liveRam">—</div>
+                    <div class="mono" style="font-size:11px;color:var(--text-sec);" id="liveGoInfo">Go: —</div>
+                </div>
+                <div class="stat-card" style="text-align:left;">
+                    <div class="stat-label">Диск / Uptime</div>
+                    <div class="mono" style="font-size:14px;font-weight:700;" id="liveDisk">—</div>
+                    <div class="mono" style="font-size:11px;color:var(--text-sec);" id="liveUptime">Uptime: —</div>
+                </div>
+                <div class="stat-card" style="text-align:left;">
+                    <div class="stat-label">Онлайн / UDP-піри / Сесії</div>
+                    <div class="mono" style="font-size:14px;font-weight:700;color:#16a34a;" id="liveCounts">—</div>
+                    <div class="mono" style="font-size:11px;color:var(--text-sec);" id="liveCountsSub">—</div>
+                </div>
+            </div>
+
+            <!-- Трафік по портах (онлайн) -->
+            <div class="grid-3" style="margin-bottom:12px;">
+                <div class="stat-card" style="text-align:left;">
+                    <div class="stat-label">UDP :5981 (LanRelay VPN)</div>
+                    <div class="mono" style="font-size:13px;font-weight:700;color:#16a34a;" id="livePortUdpRate">↓ — / ↑ —</div>
+                    <div class="mono" style="font-size:11px;color:var(--text-sec);" id="livePortUdpMeta">Всього: — • pkt/s: — • ACL drop: —</div>
+                </div>
+                <div class="stat-card" style="text-align:left;">
+                    <div class="stat-label">HTTPS/HTTP Relay (сесії RDP)</div>
+                    <div class="mono" style="font-size:13px;font-weight:700;color:#2563eb;" id="livePortHttpRate">↓ — / ↑ —</div>
+                    <div class="mono" style="font-size:11px;color:var(--text-sec);" id="livePortHttpMeta">Всього: — • Сесій: —</div>
+                </div>
+                <div class="stat-card" style="text-align:left;">
+                    <div class="stat-label">NIC VPS (загальний канал)</div>
+                    <div class="mono" style="font-size:13px;font-weight:700;color:#0f766e;" id="livePortNicRate">↓ — / ↑ —</div>
+                    <div class="mono" style="font-size:11px;color:var(--text-sec);" id="livePortNicMeta">Σ —</div>
+                </div>
+            </div>
+
+            <h4 style="margin:10px 0 6px;font-size:13px;">🖥 Активні релей-сесії (онлайн)</h4>
+            <div class="sheet-wrap" style="margin-bottom:12px;">
+                <table class="sheet-table">
+                    <thead>
+                    <tr>
+                        <th>SID</th>
+                        <th>Хто → Цільовий ПК</th>
+                        <th>Client IP</th>
+                        <th>Тривалість / Idle</th>
+                        <th>Трафік (C2S / S2C)</th>
+                        <th>Черга</th>
+                        <th>Дія</th>
+                    </tr>
+                    </thead>
+                    <tbody id="liveSessionsBody">
+                    <tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:12px;">Завантаження онлайн-даних…</td></tr>
+                    </tbody>
+                </table>
+            </div>
+
+            <h4 style="margin:10px 0 6px;font-size:13px;">⚡ Активні UDP :5981 потоки між пірами</h4>
+            <div class="sheet-wrap" style="margin-bottom:12px;">
+                <table class="sheet-table">
+                    <thead>
+                    <tr>
+                        <th>Джерело</th>
+                        <th>Призначення</th>
+                        <th>Байт</th>
+                        <th>Пакетів</th>
+                        <th>Активність</th>
+                    </tr>
+                    </thead>
+                    <tbody id="liveFlowsBody">
+                    <tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:12px;">Завантаження онлайн-даних…</td></tr>
+                    </tbody>
+                </table>
+            </div>
+
+            <h4 style="margin:10px 0 6px;font-size:13px;">🧭 Стан усіх VRF-маршрутів (онлайн)</h4>
+            <div class="sheet-wrap" style="margin-bottom:12px;">
+                <table class="sheet-table">
+                    <thead>
+                    <tr>
+                        <th>Мережа</th>
+                        <th>Тип</th>
+                        <th>Ціль</th>
+                        <th>Основний шлюз</th>
+                        <th>Резерв</th>
+                        <th>Активний hop</th>
+                        <th>Стан</th>
+                    </tr>
+                    </thead>
+                    <tbody id="liveRoutesBody">
+                    <tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:12px;">Завантаження онлайн-даних…</td></tr>
+                    </tbody>
+                </table>
+            </div>
+
+            <h4 style="margin:10px 0 6px;font-size:13px;">📊 Топ трафіку пристроїв (онлайн)</h4>
+            <div class="sheet-wrap">
+                <table class="sheet-table">
+                    <thead>
+                    <tr>
+                        <th>Статус</th>
+                        <th>ID</th>
+                        <th>ПК / Шлюз</th>
+                        <th>LanRelay IP</th>
+                        <th>UDP Endpoint</th>
+                        <th>Отримано ↓</th>
+                        <th>Надіслано ↑</th>
+                        <th>Пакетів</th>
+                    </tr>
+                    </thead>
+                    <tbody id="liveTopDevsBody">
+                    <tr><td colspan="8" style="text-align:center;color:var(--text-muted);padding:12px;">Завантаження онлайн-даних…</td></tr>
+                    </tbody>
+                </table>
+            </div>
         </div>
 
         <!-- Керування IP-адресами 100.64.0.0/10 -->
@@ -1855,6 +2033,199 @@ function ldSubmitBulk(formId, cls, op, confirmMsg) {
     var opEl = form.querySelector('input[name="bulk_op"]');
     if (opEl) opEl.value = op;
     form.submit();
+}
+
+// --- Онлайн-монітор LanRelay (опитування admin.php?ajax=live_monitor кожні 3 с) ---
+var ldLiveTimer = null;
+var ldLivePaused = false;
+var ldAdminCsrf = <?= json_encode($csrf) ?>;
+
+function ldEsc(v) {
+    return String(v == null ? '' : v)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+function ldFmtB(b) {
+    b = Number(b || 0);
+    if (b >= 1099511627776) return (b / 1099511627776).toFixed(2) + ' TB';
+    if (b >= 1073741824) return (b / 1073741824).toFixed(2) + ' GB';
+    if (b >= 1048576) return (b / 1048576).toFixed(2) + ' MB';
+    if (b >= 1024) return (b / 1024).toFixed(1) + ' KB';
+    return Math.round(b) + ' B';
+}
+function ldFmtRate(bps) {
+    bps = Number(bps || 0);
+    if (bps >= 1048576) return (bps / 1048576).toFixed(2) + ' MB/s';
+    if (bps >= 1024) return (bps / 1024).toFixed(1) + ' KB/s';
+    return Math.round(bps) + ' B/s';
+}
+function ldFmtDur(sec) {
+    sec = Math.max(0, Math.round(Number(sec || 0)));
+    var d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    if (d > 0) return d + 'd ' + h + 'h ' + m + 'm';
+    if (h > 0) return h + 'h ' + m + 'm';
+    if (m > 0) return m + 'm ' + s + 's';
+    return s + 's';
+}
+function ldToggleLive() {
+    ldLivePaused = !ldLivePaused;
+    var btn = document.getElementById('liveToggleBtn');
+    var badge = document.getElementById('liveBadge');
+    if (btn) btn.textContent = ldLivePaused ? '▶ Відновити' : '⏸ Пауза';
+    if (badge) {
+        badge.className = ldLivePaused ? 'pill pill-offline' : 'pill pill-online';
+        badge.textContent = ldLivePaused ? '⏸ ПАУЗА' : '● LIVE';
+    }
+    if (!ldLivePaused) ldFetchLive();
+}
+function ldRenderLive(data) {
+    var setT = function(id, txt) { var el = document.getElementById(id); if (el) el.textContent = txt; };
+    var sys = data.system || {};
+    var trf = data.traffic || {};
+    var cnt = data.counts || {};
+    var nowStr = new Date().toLocaleTimeString('uk-UA');
+    setT('liveUpdatedAt', nowStr);
+    setT('liveLatency', (data.latency_ms != null ? data.latency_ms : '?') + ' мс');
+    var errEl = document.getElementById('liveErrBox');
+    if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
+
+    setT('liveCpu', Number(sys.cpu_percent || 0).toFixed(1) + '% (' + (sys.cpu_cores || 0) + ' vCPU)');
+    setT('liveLoad', 'Load: ' + Number(sys.load_1m || 0).toFixed(2) + ' / ' + Number(sys.load_5m || 0).toFixed(2) + ' / ' + Number(sys.load_15m || 0).toFixed(2));
+    setT('liveRam', (sys.mem_used_mb || 0) + ' / ' + (sys.mem_total_mb || 0) + ' MB (' + Number(sys.mem_percent || 0).toFixed(1) + '%)');
+    setT('liveGoInfo', 'Swap: ' + (sys.swap_used_mb || 0) + '/' + (sys.swap_total_mb || 0) + ' MB • Go: ' + Number(sys.go_heap_mb || 0).toFixed(1) + ' MB (' + (sys.goroutines || 0) + ' gor.)');
+    setT('liveDisk', Number(sys.disk_used_gb || 0).toFixed(1) + ' / ' + Number(sys.disk_total_gb || 0).toFixed(1) + ' GB (' + Number(sys.disk_percent || 0).toFixed(1) + '%)');
+    setT('liveUptime', 'Uptime: ' + ldFmtDur(sys.uptime_sec || 0));
+    setT('liveCounts', (cnt.online_devices || 0) + ' / ' + (cnt.active_udp_peers || 0) + ' / ' + (cnt.active_sessions || 0));
+    setT('liveCountsSub', 'Всього пристроїв: ' + (cnt.total_devices || 0) + ' • Маршрутів: ' + (cnt.active_routes || 0));
+
+    setT('livePortUdpRate', '↓ ' + ldFmtRate(trf.udp_rx_bps) + ' / ↑ ' + ldFmtRate(trf.udp_tx_bps));
+    setT('livePortUdpMeta', 'Σ ' + ldFmtB(trf.udp_bytes_in) + '/' + ldFmtB(trf.udp_bytes_out) + ' • pkt/s: ' + Number(trf.udp_pps_in || 0).toFixed(0) + '/' + Number(trf.udp_pps_out || 0).toFixed(0) + ' • ACL drop: ' + (trf.udp_dropped_acl || 0));
+    setT('livePortHttpRate', '↓ ' + ldFmtRate(trf.http_rx_bps) + ' / ↑ ' + ldFmtRate(trf.http_tx_bps));
+    setT('livePortHttpMeta', 'Σ ' + ldFmtB(trf.http_bytes_in) + '/' + ldFmtB(trf.http_bytes_out) + ' • Сесій: ' + (cnt.active_sessions || 0));
+    setT('livePortNicRate', '↓ ' + ldFmtRate(trf.nic_rx_bps) + ' / ↑ ' + ldFmtRate(trf.nic_tx_bps));
+    setT('livePortNicMeta', 'Σ ' + ldFmtB(trf.nic_rx_bytes) + ' / ' + ldFmtB(trf.nic_tx_bytes));
+
+    var sBody = document.getElementById('liveSessionsBody');
+    var sessions = data.sessions || [];
+    if (sBody) {
+        if (!sessions.length) {
+            sBody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:12px;">Активних релей-сесій зараз немає.</td></tr>';
+        } else {
+            sBody.innerHTML = sessions.map(function(s) {
+                var caller = s.caller_id ? ((s.caller_host ? ldEsc(s.caller_host) + ' ' : '') + '(' + ldEsc(s.caller_id) + ')') : '—';
+                var room = (s.room_host ? ldEsc(s.room_host) + ' ' : '') + '(' + ldEsc(s.room_id) + ')';
+                return '<tr>'
+                    + '<td class="mono">' + ldEsc((s.sid || '').slice(0, 12)) + '…</td>'
+                    + '<td>' + caller + ' → <strong>' + room + '</strong></td>'
+                    + '<td class="mono">' + ldEsc(s.client_ip || '—') + '</td>'
+                    + '<td class="mono">' + ldFmtDur(s.age_sec) + ' / ' + ldFmtDur(s.idle_sec) + '</td>'
+                    + '<td class="mono">' + ldFmtB(s.bytes_c2s) + ' / ' + ldFmtB(s.bytes_s2c) + '</td>'
+                    + '<td class="mono">' + (s.queue_c2s || 0) + ' / ' + (s.queue_s2c || 0) + '</td>'
+                    + '<td><form method="post" style="margin:0;" onsubmit="return confirm(\'Завершити цю сесію?\');">'
+                    + '<input type="hidden" name="csrf" value="' + ldEsc(ldAdminCsrf) + '">'
+                    + '<input type="hidden" name="act" value="admin_close_session">'
+                    + '<input type="hidden" name="sid" value="' + ldEsc(s.sid) + '">'
+                    + '<button type="submit" class="btn btn-danger btn-xs">Завершити</button></form></td>'
+                    + '</tr>';
+            }).join('');
+        }
+    }
+
+    var fBody = document.getElementById('liveFlowsBody');
+    var flows = data.udp_flows || [];
+    if (fBody) {
+        if (!flows.length) {
+            fBody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:12px;">Активних UDP-потоків за останні 2 хв немає.</td></tr>';
+        } else {
+            fBody.innerHTML = flows.map(function(f) {
+                var src = (f.src_host ? '<strong>' + ldEsc(f.src_host) + '</strong> ' : '') + '<span class="mono">' + ldEsc(f.src_ip) + '</span>';
+                var dst = (f.dst_host ? '<strong>' + ldEsc(f.dst_host) + '</strong> ' : '') + '<span class="mono">' + ldEsc(f.dst_ip) + '</span>';
+                return '<tr>'
+                    + '<td>' + src + '</td>'
+                    + '<td>' + dst + '</td>'
+                    + '<td class="mono">' + ldFmtB(f.bytes) + '</td>'
+                    + '<td class="mono">' + (f.packets || 0) + '</td>'
+                    + '<td class="mono">' + ldFmtDur(f.idle_sec) + ' тому</td>'
+                    + '</tr>';
+            }).join('');
+        }
+    }
+
+    var rBody = document.getElementById('liveRoutesBody');
+    var routes = data.routes || [];
+    if (rBody) {
+        if (!routes.length) {
+            rBody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:12px;">VRF-маршрути не задані.</td></tr>';
+        } else {
+            rBody.innerHTML = routes.map(function(rt) {
+                var pDot = rt.primary_online ? '<span style="color:#16a34a;">●</span> ' : '<span style="color:#94a3b8;">○</span> ';
+                var bDot = rt.backup_id ? (rt.backup_online ? '<span style="color:#16a34a;">●</span> ' : '<span style="color:#94a3b8;">○</span> ') : '';
+                var stPill = '<span class="pill pill-offline">○ Вимк.</span>';
+                if (rt.status === 'primary') stPill = '<span class="pill pill-online">● Primary</span>';
+                else if (rt.status === 'failover') stPill = '<span class="pill pill-offline" style="color:#b45309;background:#fef3c7;">⚠ Failover</span>';
+                else if (rt.status === 'offline') stPill = '<span class="pill pill-blocked">⛔ Offline</span>';
+                return '<tr>'
+                    + '<td><strong>' + ldEsc(rt.group_name) + '</strong></td>'
+                    + '<td><span class="pill pill-shared">' + ldEsc(String(rt.kind || '').toUpperCase()) + '</span></td>'
+                    + '<td class="mono" style="font-weight:600;">' + ldEsc(rt.target) + '</td>'
+                    + '<td class="mono">' + pDot + ldEsc(rt.primary_host || rt.primary_id) + (rt.primary_ip ? ' (' + ldEsc(rt.primary_ip) + ')' : '') + '</td>'
+                    + '<td class="mono">' + (rt.backup_id ? (bDot + ldEsc(rt.backup_host || rt.backup_id) + (rt.backup_ip ? ' (' + ldEsc(rt.backup_ip) + ')' : '')) : '—') + '</td>'
+                    + '<td class="mono" style="font-weight:700;color:var(--accent);">' + ldEsc(rt.active_hop || '—') + '</td>'
+                    + '<td>' + stPill + '</td>'
+                    + '</tr>';
+            }).join('');
+        }
+    }
+
+    var dBody = document.getElementById('liveTopDevsBody');
+    var devs = data.top_devices || [];
+    if (dBody) {
+        if (!devs.length) {
+            dBody.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--text-muted);padding:12px;">Трафік по пристроях ще не зафіксовано.</td></tr>';
+        } else {
+            dBody.innerHTML = devs.map(function(td) {
+                var st = td.online ? '<span class="pill pill-online">● Онлайн</span>' : '<span class="pill pill-offline">○ Офлайн</span>';
+                var gw = td.is_gateway ? ' <span class="pill pill-shared">GW</span>' : '';
+                var seen = (td.udp_seen_ago_sec != null && td.udp_seen_ago_sec >= 0) ? ' (' + ldFmtDur(td.udp_seen_ago_sec) + ')' : '';
+                return '<tr>'
+                    + '<td>' + st + '</td>'
+                    + '<td class="id-cell">' + ldEsc(td.device_id) + '</td>'
+                    + '<td><strong>' + ldEsc(td.hostname || '—') + '</strong>' + gw + '</td>'
+                    + '<td class="mono" style="color:var(--accent);font-weight:600;">' + ldEsc(td.virtual_ip || '—') + '</td>'
+                    + '<td class="mono" style="font-size:11.5px;color:var(--text-sec);">' + ldEsc(td.udp_endpoint || '—') + ldEsc(seen) + '</td>'
+                    + '<td class="mono">' + ldFmtB(td.rx_bytes) + '</td>'
+                    + '<td class="mono">' + ldFmtB(td.tx_bytes) + '</td>'
+                    + '<td class="mono">' + (td.packets || 0) + '</td>'
+                    + '</tr>';
+            }).join('');
+        }
+    }
+}
+function ldFetchLive() {
+    if (!document.getElementById('lrLiveCard')) return;
+    fetch('admin.php?ajax=live_monitor', { credentials: 'same-origin', cache: 'no-store' })
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+            if (!data || !data.ok) {
+                var errEl = document.getElementById('liveErrBox');
+                if (errEl) { errEl.style.display = 'inline'; errEl.textContent = (data && data.error) ? data.error : 'Помилка зв\'язку'; }
+                return;
+            }
+            ldRenderLive(data);
+        })
+        .catch(function() {
+            var errEl = document.getElementById('liveErrBox');
+            if (errEl) { errEl.style.display = 'inline'; errEl.textContent = 'Немає відповіді від сервера'; }
+        });
+}
+if (document.getElementById('lrLiveCard')) {
+    ldFetchLive();
+    ldLiveTimer = setInterval(function() {
+        if (!ldLivePaused && !document.hidden) ldFetchLive();
+    }, 3000);
 }
 </script>
 </body>

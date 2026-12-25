@@ -3402,6 +3402,302 @@ def test_lanrelay_android_style_dashboard_metrics_and_exit():
         root.destroy()
 
 
+def test_windows_domain_routing_and_locale_safe_wintun(tmp_path: Path, monkeypatch):
+    """Перевіряє доменні /32 маршрути, bypass, нормалізацію підмереж, PPPoE 0.0.0.0 та OEM-безпечний _run_net_cmd."""
+    import sys
+    from types import SimpleNamespace
+    from landesk import lanrelay as lr_mod
+    from landesk import wintun_drv
+    from landesk.config import SecretBox
+    from landesk.fqdn_dns import VrfRouterTable
+    from landesk.lanrelay_nat import UserspaceGatewayNat
+
+    # 1. Locale-safe _run_net_cmd (simulated non-UTF8 CP866 bytes)
+    rc, out = wintun_drv._run_net_cmd([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'\\x8e\\xaa\\xa5\\xa9\\n')"])
+    assert rc == 0 and isinstance(out, str) and len(out) > 0
+
+    # 2. Native IfIndex lookup API returns int or None without raising
+    idx_none = wintun_drv.get_adapter_interface_index("LanRelay-NonExistent-XYZ-999")
+    assert idx_none is None
+
+    # 3. VrfRouterTable domain priority over subnet/exit + pruning when rule removed
+    router = VrfRouterTable(self_device_id="414866528")
+    peers = [
+        {"hostname": "PC-GW", "virtual_ip": "100.121.175.133", "online": True},
+        {"hostname": "PC-ERP", "virtual_ip": "100.90.2.2", "online": True},
+    ]
+    routes = [
+        {"kind": "domain", "target": "erp.corp.local", "primary_ip": "100.90.2.2"},
+        {"kind": "domain", "target": "*.corp.local", "primary_ip": "100.121.175.133"},
+        {"kind": "subnet", "target": "198.51.100.0/24", "primary_ip": "100.121.175.133"},
+        {"kind": "exit", "target": "0.0.0.0/0", "primary_ip": "100.121.175.133"},
+    ]
+    router.update(routes, peers=peers)
+    assert router.has_domain_routes() is True
+    assert router.static_domain_targets() == [("erp.corp.local", "100.90.2.2")]
+    assert router.register_domain_ips(["198.51.100.42", "100.64.5.5"], "100.90.2.2") is True
+    assert router.register_domain_ips(["198.51.100.42"], "100.90.2.2") is False
+    assert router.domain_host_routes() == [("198.51.100.42", "100.90.2.2")]
+    dec = router.resolve_ip_route("198.51.100.42")
+    assert dec["kind"] == "domain" and dec["next_hop"] == "100.90.2.2"
+
+    # Removing domain rules clears stale /32 routes
+    router.update([], peers=peers)
+    assert router.has_domain_routes() is False
+    assert router.domain_host_routes() == []
+
+    # 4. _reconcile_subnet_routes: normalized subnet + dynamic domain /32 + PPPoE 0.0.0.0 exit + pruning
+    applied = []
+    removed = []
+    dns_calls = []
+    metric_calls = []
+
+    monkeypatch.setattr(lr_mod, "apply_route", lambda cidr, gw, metric=20, if_index=None: (applied.append((cidr, gw, metric, if_index)), True)[1])
+    monkeypatch.setattr(lr_mod, "remove_route", lambda cidr, gw=None, if_index=None: (removed.append((cidr, gw, if_index)), True)[1])
+    monkeypatch.setattr(lr_mod, "set_adapter_dns", lambda name, dns, secondary_dns=None: (dns_calls.append((name, dns, secondary_dns)), True)[1])
+    monkeypatch.setattr(lr_mod, "set_adapter_metric", lambda if_idx, metric: (metric_calls.append((if_idx, metric)), True)[1])
+
+    class _FakeDnsProxy:
+        def __init__(self, **kw):
+            self.started = False
+            self.stopped = False
+        def start(self):
+            self.started = True
+        def stop(self):
+            self.stopped = True
+
+    monkeypatch.setattr(lr_mod, "FqdnDnsProxy", _FakeDnsProxy)
+    monkeypatch.setattr(lr_mod.socket, "gethostbyname", lambda host: "91.238.105.181" if "relay" in host else "91.238.104.183")
+
+    box = SecretBox(tmp_path / "dr.key")
+    agent = lr_mod.LanRelayAgent(
+        device_id="414866528",
+        relay_url="https://relay.hostnet.space",
+        token="dummy",
+        secret_box=box,
+        is_gateway=True,
+    )
+    agent._adapter = SimpleNamespace(name="LanDesk LanRelay", is_active=True)
+    agent._tun_if = 25
+    agent._phys_gw = "0.0.0.0"  # PPPoE on-link default gateway!
+    agent._phys_if = 7
+    agent._udp_addr = ("91.238.105.181", 5981)
+    agent._snap.virtual_ip = "100.115.41.211"
+    agent._snap.tunnel_state = "active"
+    monkeypatch.setattr(agent, "_resolve_static_domains_async", lambda: None)
+
+    vrf = [
+        {"kind": "subnet", "target": "192.168.10.55/24", "primary_ip": "100.121.175.133"},
+        {"kind": "domain", "target": "internal.corp", "primary_ip": "100.90.2.2"},
+        {"kind": "exit", "target": "0.0.0.0/0", "primary_ip": "100.121.175.133"},
+    ]
+    agent.router.update(vrf, peers=peers)
+    agent.router.register_domain_ips(["203.0.113.10"], "100.90.2.2")
+    agent._snap.vrf_routes = list(vrf)
+
+    agent._reconcile_subnet_routes()
+    assert agent._dns_proxy is not None and agent._dns_proxy.started is True
+    assert ("192.168.10.0/24", "0.0.0.0", 5, 25) in applied
+    assert ("203.0.113.10/32", "0.0.0.0", 5, 25) in applied
+    assert ("91.238.105.181/32", "0.0.0.0", 5, 7) in applied
+    assert ("0.0.0.0/1", "0.0.0.0", 15, 25) in applied
+    assert ("128.0.0.0/1", "0.0.0.0", 15, 25) in applied
+    snap = agent.snapshot()
+    assert any("SUBNET 192.168.10.0/24" in s for s in snap.applied_routes)
+    assert any("DOMAIN 203.0.113.10/32" in s for s in snap.applied_routes)
+    assert any("EXIT 0.0.0.0/0" in s for s in snap.applied_routes)
+
+    # Clear all routes -> DNS proxy stops and /32 + subnet + exit routes are pruned
+    agent.router.update([], peers=peers)
+    agent._snap.vrf_routes = []
+    agent._reconcile_subnet_routes()
+    assert agent._dns_proxy is None
+    assert ("192.168.10.0/24", "0.0.0.0", 25) in removed
+    assert ("203.0.113.10/32", "0.0.0.0", 25) in removed
+    assert ("0.0.0.0/1", "0.0.0.0", 25) in removed
+    assert agent.snapshot().applied_routes == []
+
+    # 5. Multi-NIC UserspaceGatewayNat._pick_outbound_if never picks Wintun tun_if
+    from landesk import lanrelay_nat as nat_mod
+    nat = UserspaceGatewayNat(send_to_peer=lambda _ip, _pkt: None, phys_if_index=7, tun_if_index=25)
+    try:
+        monkeypatch.setattr(nat_mod, "get_physical_interface_index", lambda _dst: 12)
+        assert nat._pick_outbound_if("192.168.50.10") == 12
+        monkeypatch.setattr(nat_mod, "get_physical_interface_index", lambda _dst: 25)
+        assert nat._pick_outbound_if("192.168.50.10") == 7
+    finally:
+        nat.stop()
+
+
+def test_admin_php_live_monitor_endpoint(tmp_path: Path):
+    """Перевіряє admin.php?ajax=live_monitor та рендер онлайн-моніторингу на вкладці tab=lanrelay."""
+    import json
+    import re
+    import shutil
+    import sqlite3
+    import subprocess
+    import threading
+    import time
+    import urllib.parse
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    if not shutil.which("php"):
+        pytest.skip("php not installed")
+
+    token = "test-live-admin-tok"
+    live_payload = {
+        "ok": True,
+        "server": {"service": "HostNet LanDesk Go Relay", "version": "3.0", "listen_http": "127.0.0.1:8080", "listen_udp": ":5981", "uptime_sec": 321},
+        "counts": {"online_devices": 2, "active_sessions": 1, "active_udp_peers": 2, "total_devices": 3, "groups": 1, "blocked": 0, "active_routes": 1},
+        "system": {"cpu_cores": 2, "cpu_percent": 12.5, "load_1m": 0.1, "load_5m": 0.2, "load_15m": 0.15, "mem_total_mb": 2048, "mem_used_mb": 300, "mem_percent": 14.6, "swap_total_mb": 0, "swap_used_mb": 0, "disk_total_gb": 35.0, "disk_used_gb": 5.0, "disk_percent": 14.3, "go_heap_mb": 4.2, "goroutines": 9, "uptime_sec": 321},
+        "traffic": {"udp_rx_bps": 1024, "udp_tx_bps": 2048, "udp_bytes_in": 10000, "udp_bytes_out": 20000, "udp_pps_in": 10, "udp_pps_out": 15, "udp_dropped_acl": 0, "http_rx_bps": 512, "http_tx_bps": 512, "http_bytes_in": 5000, "http_bytes_out": 5000, "nic_rx_bps": 3000, "nic_tx_bps": 4000, "nic_rx_bytes": 90000, "nic_tx_bytes": 120000},
+        "ports": [
+            {"proto": "UDP", "port": ":5981", "role": "LanRelay VPN"},
+            {"proto": "HTTPS/HTTP", "port": "127.0.0.1:8080", "role": "Remote Desktop Relay"},
+        ],
+        "sessions": [{"sid": "abcdef0123456789abcdef0123456789", "room_id": "679587108", "room_host": "PC-API-02", "caller_id": "414866528", "caller_host": "API-roman", "client_ip": "95.47.115.29", "age_sec": 30, "idle_sec": 2, "bytes_c2s": 1024, "bytes_s2c": 4096, "queue_c2s": 0, "queue_s2c": 0}],
+        "udp_flows": [{"src_ip": "100.115.41.211", "src_host": "API-roman", "dst_ip": "100.121.175.133", "dst_host": "PC-API-02", "bytes": 4096, "packets": 12, "idle_sec": 1}],
+        "routes": [{"group_id": "g1", "group_name": "HostNet", "route_id": "r1", "kind": "exit", "target": "0.0.0.0/0", "primary_id": "679587108", "primary_host": "PC-API-02", "primary_ip": "100.121.175.133", "primary_online": True, "active_hop": "100.121.175.133", "status": "primary", "enabled": True}],
+        "top_devices": [],
+    }
+    closed_sids = []
+
+    class _MockRelayHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+        def do_GET(self):
+            if self.path == "/admin/live":
+                body = json.dumps(live_payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/admin/stats":
+                body = json.dumps({"ok": True, "version": "3.0", "online_devices": 2, "active_sessions": 1, "groups": 1, "blocked": 0}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/admin/devices":
+                body = json.dumps({"ok": True, "devices": []}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path.startswith("/lanrelay/groups"):
+                body = json.dumps({"ok": True, "groups": []}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+        def do_POST(self):
+            if self.path == "/admin/session/close":
+                ln = int(self.headers.get("Content-Length") or "0")
+                req_d = json.loads(self.rfile.read(ln).decode("utf-8"))
+                closed_sids.append(req_d.get("sid"))
+                body = json.dumps({"ok": True, "sid": req_d.get("sid")}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    mock_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockRelayHandler)
+    mock_port = mock_srv.server_address[1]
+    mock_th = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+    mock_th.start()
+
+    site = tmp_path / "site"
+    shutil.copytree(Path(__file__).resolve().parent.parent / "web_site", site)
+    storage = site / "storage"
+    storage.mkdir(parents=True, exist_ok=True)
+    db_file = storage / "landesk.sqlite"
+    queue_dir = storage / "relay_queue"
+    queue_dir.mkdir(parents=True, exist_ok=True)
+    db_php = str(site / "lib" / "db.php").replace("\\", "/")
+    adm_hash = subprocess.check_output(["php", "-r", "echo password_hash('AdminPass123', PASSWORD_DEFAULT);"], text=True).strip()
+    cfg_php = (
+        "<?php return [\n"
+        "  'db_driver' => 'sqlite',\n"
+        f"  'sqlite_path' => {json.dumps(str(db_file))},\n"
+        "  'site_title' => 'desk.hostnet.space',\n"
+        "  'admin_user' => 'admin',\n"
+        f"  'admin_pass_hash' => '{adm_hash}',\n"
+        f"  'relay_secret' => {json.dumps(token)},\n"
+        f"  'relay_admin_secret' => {json.dumps(token)},\n"
+        f"  'relay_storage' => {json.dumps(str(queue_dir))},\n"
+        f"  'external_relay_url' => 'http://127.0.0.1:{mock_port}',\n"
+        "];\n"
+    )
+    (storage / "config.php").write_text(cfg_php, encoding="utf-8")
+    (storage / "installed.lock").write_text("ok", encoding="utf-8")
+    subprocess.run(["php", "-r", f"define('LANDESK_APP', true); require '{db_php}'; ld_init_schema(ld_pdo(), 'sqlite');"], check=True)
+
+    php_port = _free_port()
+    proc = subprocess.Popen(["php", "-S", f"127.0.0.1:{php_port}", "-t", str(site)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    adm_url = f"http://127.0.0.1:{php_port}/admin.php"
+    try:
+        op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                op.open(adm_url, timeout=2.0).read()
+                break
+            except Exception:
+                time.sleep(0.1)
+
+        login_req = urllib.request.Request(
+            adm_url,
+            data=urllib.parse.urlencode({"login": "1", "username": "admin", "password": "AdminPass123"}).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        op.open(login_req, timeout=5.0).read()
+
+        html = op.open(f"{adm_url}?tab=lanrelay", timeout=5.0).read().decode("utf-8")
+        assert "lrLiveCard" in html
+        assert "liveSessionsBody" in html
+        assert "liveFlowsBody" in html
+        assert "liveRoutesBody" in html
+        assert "UDP :5981" in html
+        assert token not in html
+
+        live_raw = op.open(f"{adm_url}?ajax=live_monitor", timeout=5.0).read().decode("utf-8")
+        live_json = json.loads(live_raw)
+        assert live_json["ok"] is True
+        assert "latency_ms" in live_json
+        assert len(live_json["ports"]) == 2
+        assert live_json["sessions"][0]["room_host"] == "PC-API-02"
+        assert live_json["udp_flows"][0]["dst_ip"] == "100.121.175.133"
+        assert live_json["routes"][0]["status"] == "primary"
+
+        csrf = re.search(r'name="csrf"\s+value="([^"]+)"', html).group(1)
+        close_req = urllib.request.Request(
+            adm_url,
+            data=urllib.parse.urlencode({"csrf": csrf, "act": "admin_close_session", "sid": "abcdef0123456789abcdef0123456789"}).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        op.open(close_req, timeout=5.0).read()
+        assert closed_sids == ["abcdef0123456789abcdef0123456789"]
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        mock_srv.shutdown()
+        mock_srv.server_close()
+        mock_th.join(timeout=1.5)
+
+
+
 
 
 

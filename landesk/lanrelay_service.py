@@ -577,6 +577,7 @@ def run_lanrelay_service() -> int:
                 "peers": snap.peers,
                 "vrf_routes": snap.vrf_routes,
                 "bypass_domains": snap.bypass_domains,
+                "applied_routes": list(getattr(snap, "applied_routes", []) or []),
                 "nat_status": snap.nat_status,
                 "fw_stats": snap.fw_stats,
                 "tx_bytes": int(snap.tx_bytes),

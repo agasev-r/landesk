@@ -23,7 +23,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
-from .wintun_drv import bind_socket_to_interface
+from .wintun_drv import bind_socket_to_interface, get_physical_interface_index
 
 TCP_FIN = 0x01
 TCP_SYN = 0x02
@@ -339,8 +339,9 @@ class _TcpFlow:
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.settimeout(8.0)
-            if self.nat._phys_if and not ipaddress.IPv4Address(self.dst_ip).is_loopback:
-                bind_socket_to_interface(sock, self.nat._phys_if)
+            out_if = self.nat._pick_outbound_if(self.dst_ip)
+            if out_if and not ipaddress.IPv4Address(self.dst_ip).is_loopback:
+                bind_socket_to_interface(sock, out_if)
             sock.connect((self.dst_ip, self.dst_port))
             try:
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -641,10 +642,12 @@ class UserspaceGatewayNat:
         self,
         send_to_peer: Callable[[str, bytes], None],
         phys_if_index: Optional[int] = None,
+        tun_if_index: Optional[int] = None,
         allow_loopback_for_test: bool = False,
     ) -> None:
         self._send_to_peer = send_to_peer
         self._phys_if = phys_if_index
+        self._tun_if = tun_if_index
         self._allow_loopback = bool(allow_loopback_for_test)
 
         self._lock = threading.RLock()
@@ -657,6 +660,21 @@ class UserspaceGatewayNat:
         self._packets_in = 0
         self._packets_out = 0
         self._threads: List[threading.Thread] = []
+
+    def _pick_outbound_if(self, dst_ip: str) -> Optional[int]:
+        """Подбирает подходящий физический интерфейс для multi-NIC шлюзов (никогда не заворачивает в Wintun)."""
+        try:
+            if ipaddress.IPv4Address(dst_ip).is_loopback:
+                return None
+        except ValueError:
+            return self._phys_if
+        try:
+            best_if = get_physical_interface_index(dst_ip)
+            if best_if and best_if > 0 and best_if != self._tun_if:
+                return best_if
+        except Exception:
+            pass
+        return self._phys_if
 
     def _next_ip_id(self) -> int:
         with self._lock:
@@ -766,8 +784,9 @@ class UserspaceGatewayNat:
                     self._close_udp_flow_locked(oldest.key)
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 sock.setblocking(False)
-                if self._phys_if and not ipaddress.IPv4Address(dst_ip).is_loopback:
-                    bind_socket_to_interface(sock, self._phys_if)
+                out_if = self._pick_outbound_if(dst_ip)
+                if out_if and not ipaddress.IPv4Address(dst_ip).is_loopback:
+                    bind_socket_to_interface(sock, out_if)
                 try:
                     sock.bind(("0.0.0.0", 0))
                 except OSError:

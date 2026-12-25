@@ -143,10 +143,13 @@ func (u *UDPPlane) HandlePacket(pkt []byte, remote *net.UDPAddr) {
 		}
 		if n, err := u.conn.WriteToUDP(pkt, dstAddr); err == nil && u.telemetry != nil {
 			u.telemetry.RecordUDPOut(n)
+			srcID := ""
 			if hasSrc {
+				srcID = srcDev.DeviceID
 				u.telemetry.RecordDeviceTraffic(srcDev.DeviceID, 0, uint64(n), 1)
 			}
 			u.telemetry.RecordDeviceTraffic(dstDev.DeviceID, uint64(n), 0, 1)
+			u.telemetry.RecordUDPFlow(srcID, dstDev.DeviceID, srcIP, dstIP, uint64(n))
 		}
 
 	case udpTypePunchReq:

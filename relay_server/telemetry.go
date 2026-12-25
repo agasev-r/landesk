@@ -58,6 +58,12 @@ type TrafficSnapshot struct {
 	UDPDroppedACL uint64  `json:"udp_dropped_acl"`
 	RelayRxBps    float64 `json:"relay_rx_bps"`
 	RelayTxBps    float64 `json:"relay_tx_bps"`
+	HTTPRxBps     float64 `json:"http_rx_bps"`
+	HTTPTxBps     float64 `json:"http_tx_bps"`
+	UDPRxBps      float64 `json:"udp_rx_bps"`
+	UDPTxBps      float64 `json:"udp_tx_bps"`
+	UDPPpsIn      float64 `json:"udp_pps_in"`
+	UDPPpsOut     float64 `json:"udp_pps_out"`
 	NICRxBps      float64 `json:"nic_rx_bps"`
 	NICTxBps      float64 `json:"nic_tx_bps"`
 	NICRxBytes    uint64  `json:"nic_rx_bytes"`
@@ -65,18 +71,44 @@ type TrafficSnapshot struct {
 }
 
 type DeviceTrafficSnapshot struct {
-	DeviceID  string `json:"device_id"`
-	Hostname  string `json:"hostname,omitempty"`
-	VirtualIP string `json:"virtual_ip,omitempty"`
-	RxBytes   uint64 `json:"rx_bytes"`
-	TxBytes   uint64 `json:"tx_bytes"`
-	Packets   uint64 `json:"packets"`
+	DeviceID      string `json:"device_id"`
+	Hostname      string `json:"hostname,omitempty"`
+	VirtualIP     string `json:"virtual_ip,omitempty"`
+	Online        bool   `json:"online"`
+	IsGateway     bool   `json:"is_gateway"`
+	UDPEndpoint   string `json:"udp_endpoint,omitempty"`
+	UDPSeenAgoSec int64  `json:"udp_seen_ago_sec"`
+	RxBytes       uint64 `json:"rx_bytes"`
+	TxBytes       uint64 `json:"tx_bytes"`
+	Packets       uint64 `json:"packets"`
+}
+
+type UDPFlowSnapshot struct {
+	SrcIP   string `json:"src_ip"`
+	SrcID   string `json:"src_id,omitempty"`
+	SrcHost string `json:"src_host,omitempty"`
+	DstIP   string `json:"dst_ip"`
+	DstID   string `json:"dst_id,omitempty"`
+	DstHost string `json:"dst_host,omitempty"`
+	Bytes   uint64 `json:"bytes"`
+	Packets uint64 `json:"packets"`
+	IdleSec int64  `json:"idle_sec"`
 }
 
 type devTrafficRec struct {
 	rx      uint64
 	tx      uint64
 	packets uint64
+}
+
+type udpFlowRec struct {
+	srcIP    string
+	srcID    string
+	dstIP    string
+	dstID    string
+	bytes    uint64
+	packets  uint64
+	lastSeen time.Time
 }
 
 type Telemetry struct {
@@ -92,17 +124,32 @@ type Telemetry struct {
 	devMu      sync.RWMutex
 	devTraffic map[string]*devTrafficRec
 
+	flowMu   sync.RWMutex
+	udpFlows map[string]*udpFlowRec
+
 	rateMu      sync.RWMutex
 	lastSample  time.Time
 	lastIdle    uint64
 	lastTotal   uint64
 	lastRelayRx uint64
 	lastRelayTx uint64
+	lastHTTPRx  uint64
+	lastHTTPTx  uint64
+	lastUDPRx   uint64
+	lastUDPTx   uint64
+	lastUDPPIn  uint64
+	lastUDPPOut uint64
 	lastNICRx   uint64
 	lastNICTx   uint64
 	cpuPercent  float64
 	relayRxBps  float64
 	relayTxBps  float64
+	httpRxBps   float64
+	httpTxBps   float64
+	udpRxBps    float64
+	udpTxBps    float64
+	udpPpsIn    float64
+	udpPpsOut   float64
 	nicRxBps    float64
 	nicTxBps    float64
 }
@@ -111,6 +158,7 @@ func NewTelemetry() *Telemetry {
 	t := &Telemetry{
 		startTime:  time.Now(),
 		devTraffic: make(map[string]*devTrafficRec),
+		udpFlows:   make(map[string]*udpFlowRec),
 	}
 	t.sampleOnce()
 	return t
@@ -175,6 +223,42 @@ func (t *Telemetry) RecordDeviceTraffic(deviceID string, rx, tx, pkts uint64) {
 	t.devMu.Unlock()
 }
 
+func (t *Telemetry) RecordUDPFlow(srcDev, dstDev, srcIP, dstIP string, n uint64) {
+	if t == nil || n == 0 || srcIP == "" || dstIP == "" {
+		return
+	}
+	key := srcIP + "->" + dstIP
+	now := time.Now()
+	t.flowMu.Lock()
+	rec, ok := t.udpFlows[key]
+	if !ok {
+		rec = &udpFlowRec{
+			srcIP: srcIP,
+			srcID: srcDev,
+			dstIP: dstIP,
+			dstID: dstDev,
+		}
+		t.udpFlows[key] = rec
+	}
+	if srcDev != "" {
+		rec.srcID = srcDev
+	}
+	if dstDev != "" {
+		rec.dstID = dstDev
+	}
+	rec.bytes += n
+	rec.packets++
+	rec.lastSeen = now
+	if len(t.udpFlows) > 256 {
+		for k, f := range t.udpFlows {
+			if now.Sub(f.lastSeen) > 120*time.Second {
+				delete(t.udpFlows, k)
+			}
+		}
+	}
+	t.flowMu.Unlock()
+}
+
 func (t *Telemetry) RunSampler(ctx context.Context) {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -191,8 +275,14 @@ func (t *Telemetry) RunSampler(ctx context.Context) {
 func (t *Telemetry) sampleOnce() {
 	now := time.Now()
 	hm := readHostMetrics()
-	relayRx := atomic.LoadUint64(&t.httpBytesIn) + atomic.LoadUint64(&t.udpBytesIn)
-	relayTx := atomic.LoadUint64(&t.httpBytesOut) + atomic.LoadUint64(&t.udpBytesOut)
+	httpRx := atomic.LoadUint64(&t.httpBytesIn)
+	httpTx := atomic.LoadUint64(&t.httpBytesOut)
+	udpRx := atomic.LoadUint64(&t.udpBytesIn)
+	udpTx := atomic.LoadUint64(&t.udpBytesOut)
+	udpPIn := atomic.LoadUint64(&t.udpPacketsIn)
+	udpPOut := atomic.LoadUint64(&t.udpPacketsOut)
+	relayRx := httpRx + udpRx
+	relayTx := httpTx + udpTx
 
 	t.rateMu.Lock()
 	defer t.rateMu.Unlock()
@@ -220,6 +310,24 @@ func (t *Telemetry) sampleOnce() {
 			if relayTx >= t.lastRelayTx {
 				t.relayTxBps = float64(relayTx-t.lastRelayTx) / dt
 			}
+			if httpRx >= t.lastHTTPRx {
+				t.httpRxBps = float64(httpRx-t.lastHTTPRx) / dt
+			}
+			if httpTx >= t.lastHTTPTx {
+				t.httpTxBps = float64(httpTx-t.lastHTTPTx) / dt
+			}
+			if udpRx >= t.lastUDPRx {
+				t.udpRxBps = float64(udpRx-t.lastUDPRx) / dt
+			}
+			if udpTx >= t.lastUDPTx {
+				t.udpTxBps = float64(udpTx-t.lastUDPTx) / dt
+			}
+			if udpPIn >= t.lastUDPPIn {
+				t.udpPpsIn = float64(udpPIn-t.lastUDPPIn) / dt
+			}
+			if udpPOut >= t.lastUDPPOut {
+				t.udpPpsOut = float64(udpPOut-t.lastUDPPOut) / dt
+			}
 			if hm.NICRxBytes >= t.lastNICRx {
 				t.nicRxBps = float64(hm.NICRxBytes-t.lastNICRx) / dt
 			}
@@ -233,11 +341,74 @@ func (t *Telemetry) sampleOnce() {
 	t.lastTotal = hm.CPUTotal
 	t.lastRelayRx = relayRx
 	t.lastRelayTx = relayTx
+	t.lastHTTPRx = httpRx
+	t.lastHTTPTx = httpTx
+	t.lastUDPRx = udpRx
+	t.lastUDPTx = udpTx
+	t.lastUDPPIn = udpPIn
+	t.lastUDPPOut = udpPOut
 	t.lastNICRx = hm.NICRxBytes
 	t.lastNICTx = hm.NICTxBytes
 }
 
+func (t *Telemetry) SnapshotUDPFlows(store *LanRelayStore) []UDPFlowSnapshot {
+	if t == nil {
+		return []UDPFlowSnapshot{}
+	}
+	now := time.Now()
+	t.flowMu.Lock()
+	for k, f := range t.udpFlows {
+		if now.Sub(f.lastSeen) > 120*time.Second {
+			delete(t.udpFlows, k)
+		}
+	}
+	out := make([]UDPFlowSnapshot, 0, len(t.udpFlows))
+	for _, f := range t.udpFlows {
+		idle := int64(now.Sub(f.lastSeen).Seconds())
+		if idle < 0 {
+			idle = 0
+		}
+		item := UDPFlowSnapshot{
+			SrcIP:   f.srcIP,
+			SrcID:   f.srcID,
+			DstIP:   f.dstIP,
+			DstID:   f.dstID,
+			Bytes:   f.bytes,
+			Packets: f.packets,
+			IdleSec: idle,
+		}
+		if store != nil {
+			if f.srcID != "" {
+				if d, ok := store.GetDevice(f.srcID); ok {
+					item.SrcHost = d.Hostname
+				}
+			}
+			if f.dstID != "" {
+				if d, ok := store.GetDevice(f.dstID); ok {
+					item.DstHost = d.Hostname
+				}
+			}
+		}
+		out = append(out, item)
+	}
+	t.flowMu.Unlock()
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].IdleSec != out[j].IdleSec {
+			return out[i].IdleSec < out[j].IdleSec
+		}
+		return out[i].Bytes > out[j].Bytes
+	})
+	if len(out) > 40 {
+		out = out[:40]
+	}
+	return out
+}
+
 func (t *Telemetry) Snapshot(store *LanRelayStore) (SystemSnapshot, TrafficSnapshot, []DeviceTrafficSnapshot) {
+	return t.SnapshotWithOnline(store, nil)
+}
+
+func (t *Telemetry) SnapshotWithOnline(store *LanRelayStore, isOnline func(string) bool) (SystemSnapshot, TrafficSnapshot, []DeviceTrafficSnapshot) {
 	hm := readHostMetrics()
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
@@ -246,6 +417,12 @@ func (t *Telemetry) Snapshot(store *LanRelayStore) (SystemSnapshot, TrafficSnaps
 	cpuPct := t.cpuPercent
 	relayRxBps := t.relayRxBps
 	relayTxBps := t.relayTxBps
+	httpRxBps := t.httpRxBps
+	httpTxBps := t.httpTxBps
+	udpRxBps := t.udpRxBps
+	udpTxBps := t.udpTxBps
+	udpPpsIn := t.udpPpsIn
+	udpPpsOut := t.udpPpsOut
 	nicRxBps := t.nicRxBps
 	nicTxBps := t.nicTxBps
 	t.rateMu.RUnlock()
@@ -284,26 +461,42 @@ func (t *Telemetry) Snapshot(store *LanRelayStore) (SystemSnapshot, TrafficSnaps
 		UDPDroppedACL: atomic.LoadUint64(&t.udpDroppedACL),
 		RelayRxBps:    round1(relayRxBps),
 		RelayTxBps:    round1(relayTxBps),
+		HTTPRxBps:     round1(httpRxBps),
+		HTTPTxBps:     round1(httpTxBps),
+		UDPRxBps:      round1(udpRxBps),
+		UDPTxBps:      round1(udpTxBps),
+		UDPPpsIn:      round1(udpPpsIn),
+		UDPPpsOut:     round1(udpPpsOut),
 		NICRxBps:      round1(nicRxBps),
 		NICTxBps:      round1(nicTxBps),
 		NICRxBytes:    hm.NICRxBytes,
 		NICTxBytes:    hm.NICTxBytes,
 	}
 
+	nowUnix := time.Now().Unix()
 	t.devMu.RLock()
 	top := make([]DeviceTrafficSnapshot, 0, len(t.devTraffic))
 	for id, rec := range t.devTraffic {
 		item := DeviceTrafficSnapshot{
-			DeviceID: id,
-			RxBytes:  rec.rx,
-			TxBytes:  rec.tx,
-			Packets:  rec.packets,
+			DeviceID:      id,
+			RxBytes:       rec.rx,
+			TxBytes:       rec.tx,
+			Packets:       rec.packets,
+			UDPSeenAgoSec: -1,
 		}
 		if store != nil {
 			if d, ok := store.GetDevice(id); ok {
 				item.Hostname = d.Hostname
 				item.VirtualIP = d.VirtualIP
+				item.IsGateway = d.IsGateway
+				item.UDPEndpoint = d.UDPEndpoint
+				if d.UDPSeenAt > 0 && nowUnix >= d.UDPSeenAt {
+					item.UDPSeenAgoSec = nowUnix - d.UDPSeenAt
+				}
 			}
+		}
+		if isOnline != nil {
+			item.Online = isOnline(id)
 		}
 		top = append(top, item)
 	}
@@ -312,8 +505,8 @@ func (t *Telemetry) Snapshot(store *LanRelayStore) (SystemSnapshot, TrafficSnaps
 	sort.Slice(top, func(i, j int) bool {
 		return (top[i].RxBytes + top[i].TxBytes) > (top[j].RxBytes + top[j].TxBytes)
 	})
-	if len(top) > 10 {
-		top = top[:10]
+	if len(top) > 20 {
+		top = top[:20]
 	}
 	return sysSnap, trafSnap, top
 }

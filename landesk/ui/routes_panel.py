@@ -135,6 +135,16 @@ class RoutesPanel(ctk.CTkFrame):
         self.routes_scroll = ctk.CTkScrollableFrame(self, fg_color="transparent")
         self.routes_scroll.pack(fill="both", expand=True)
 
+        self.os_routes_lbl = ctk.CTkLabel(
+            self,
+            text=t("lr_os_routes_stopped"),
+            font=theme.font_mono(9),
+            text_color=theme.TEXT_MUTED,
+            wraplength=480,
+            justify="left",
+        )
+        self.os_routes_lbl.pack(anchor="w", pady=(4, 0))
+
         self._render_exit_and_gw_options([])
         self._render_routes([])
 
@@ -320,3 +330,17 @@ class RoutesPanel(ctk.CTkFrame):
         self._last_snap = snap
         self._render_exit_and_gw_options(list(snap.peers or []))
         self._render_routes(list(snap.vrf_routes or []))
+        applied = list(getattr(snap, "applied_routes", []) or [])
+        if applied:
+            preview = ", ".join(applied[:3])
+            if len(applied) > 3:
+                preview += f" (+{len(applied) - 3})"
+            self.os_routes_lbl.configure(
+                text=t("lr_os_routes_active", count=len(applied), preview=preview),
+                text_color=theme.SUCCESS,
+            )
+        else:
+            self.os_routes_lbl.configure(
+                text=t("lr_os_routes_stopped"),
+                text_color=theme.TEXT_MUTED,
+            )

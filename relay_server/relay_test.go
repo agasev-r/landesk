@@ -819,3 +819,116 @@ func TestStandaloneLanRelayOnlineStatus(t *testing.T) {
 		t.Fatalf("blocked device must not be online")
 	}
 }
+
+func TestAdminLiveTelemetryAndSessionClose(t *testing.T) {
+	store, err := NewLanRelayStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientTok := "client-live-tok"
+	adminTok := "admin-live-tok"
+	hub := NewRelayHub(Config{
+		ListenHTTP:    "127.0.0.1:8080",
+		ListenUDP:     ":5981",
+		RelayToken:    clientTok,
+		AdminToken:    adminTok,
+		RoomTTLSec:    45,
+		SessionTTLSec: 120,
+	}, store)
+	tel := NewTelemetry()
+	hub.SetTelemetry(tel)
+	mux := http.NewServeMux()
+	hub.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Register 3 devices: 1 online host, 1 online caller/backup, 1 offline primary
+	doReq(t, http.MethodGet, srv.URL+"/relay.php?action=host_poll&room=900000001&wait=0&hostname=TargetPC", clientTok, nil)
+	doReq(t, http.MethodGet, srv.URL+"/relay.php?action=host_poll&room=900000002&wait=0&hostname=CallerGW", clientTok, nil)
+	store.UpsertDevice("900000003", "OfflineGW", "192.168.1.10", "1.2.3.4", "2.1.0")
+	// Force offline timestamp
+	store.mu.Lock()
+	store.devices["900000003"].LastSeen = time.Now().Unix() - 3600
+	store.mu.Unlock()
+
+	g, err := store.CreateGroup("TestNet", "roman", "mesh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.JoinGroup("900000001", g.JoinCode, "member")
+	store.JoinGroup("900000002", g.JoinCode, "member")
+	store.ReplaceRoutes(g.ID, []VrfRoute{
+		{ID: "r1", Kind: "subnet", Target: "10.10.0.0/16", PrimaryDeviceID: "900000001", Enabled: true},
+		{ID: "r2", Kind: "exit", Target: "0.0.0.0/0", PrimaryDeviceID: "900000003", BackupDeviceID: "900000002", Enabled: true},
+		{ID: "r3", Kind: "domain", Target: "erp.local", PrimaryDeviceID: "900000003", Enabled: true},
+	})
+
+	// Create an active relay session & push bytes
+	st, cBody := doReq(t, http.MethodGet, srv.URL+"/relay.php?action=client_connect&room=900000001&caller=900000002", clientTok, nil)
+	if st != http.StatusOK {
+		t.Fatalf("client_connect failed: %d %s", st, cBody)
+	}
+	var cResp struct {
+		SID string `json:"sid"`
+	}
+	_ = json.Unmarshal(cBody, &cResp)
+	doReq(t, http.MethodPost, srv.URL+"/relay.php?action=push&sid="+cResp.SID+"&dir=c2s", clientTok, []byte("hello-world-1234"))
+
+	// Record a live UDP flow
+	d1, _ := store.GetDevice("900000001")
+	d2, _ := store.GetDevice("900000002")
+	tel.RecordUDPIn(1200)
+	tel.RecordUDPOut(1200)
+	tel.RecordUDPFlow("900000001", "900000002", d1.VirtualIP, d2.VirtualIP, 1200)
+
+	// /admin/live must reject client token
+	st, _ = doReq(t, http.MethodGet, srv.URL+"/admin/live", clientTok, nil)
+	if st != http.StatusForbidden {
+		t.Fatalf("expected 403 for client token on /admin/live, got %d", st)
+	}
+
+	st, lBody := doReq(t, http.MethodGet, srv.URL+"/admin/live", adminTok, nil)
+	if st != http.StatusOK {
+		t.Fatalf("/admin/live failed: %d %s", st, lBody)
+	}
+	var live struct {
+		OK       bool                     `json:"ok"`
+		Ports    []map[string]interface{} `json:"ports"`
+		Sessions []liveSessionView        `json:"sessions"`
+		UDPFlows []UDPFlowSnapshot        `json:"udp_flows"`
+		Routes   []liveRouteView          `json:"routes"`
+	}
+	if err := json.Unmarshal(lBody, &live); err != nil {
+		t.Fatalf("unmarshal live: %v", err)
+	}
+	if !live.OK || len(live.Ports) != 2 || len(live.Sessions) != 1 || len(live.UDPFlows) != 1 || len(live.Routes) != 3 {
+		t.Fatalf("unexpected live snapshot: %s", string(lBody))
+	}
+	if live.Sessions[0].BytesC2S != 16 {
+		t.Fatalf("expected bytes_c2s=16, got %d", live.Sessions[0].BytesC2S)
+	}
+	statusByID := map[string]string{}
+	for _, rt := range live.Routes {
+		statusByID[rt.RouteID] = rt.Status
+	}
+	if statusByID["r1"] != "primary" || statusByID["r2"] != "failover" || statusByID["r3"] != "offline" {
+		t.Fatalf("unexpected route statuses: %+v", statusByID)
+	}
+
+	// Force-close session via /admin/session/close
+	st, clBody := doReq(t, http.MethodPost, srv.URL+"/admin/session/close", adminTok, []byte(`{"sid":"`+cResp.SID+`"}`))
+	if st != http.StatusOK {
+		t.Fatalf("close session failed: %d %s", st, clBody)
+	}
+	st, lBody2 := doReq(t, http.MethodGet, srv.URL+"/admin/live", adminTok, nil)
+	if st != http.StatusOK {
+		t.Fatalf("/admin/live after close failed: %d", st)
+	}
+	var live2 struct {
+		Sessions []liveSessionView `json:"sessions"`
+	}
+	_ = json.Unmarshal(lBody2, &live2)
+	if len(live2.Sessions) != 0 {
+		t.Fatalf("expected 0 sessions after close, got %d", len(live2.Sessions))
+	}
+}

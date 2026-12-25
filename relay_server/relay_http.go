@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -76,8 +77,11 @@ type RelaySession struct {
 	SID          string
 	RoomID       string
 	CallerID     string
+	ClientIP     string
 	CreatedAt    time.Time
 	LastActivity time.Time
+	BytesC2S     uint64
+	BytesS2C     uint64
 	Closed       bool
 	C2S          *StreamPipe
 	S2C          *StreamPipe
@@ -131,6 +135,8 @@ func (h *RelayHub) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/admin/block", h.withAdminToken(h.handleAdminBlock))
 	mux.HandleFunc("/admin/delete", h.withAdminToken(h.handleAdminDelete))
 	mux.HandleFunc("/admin/stats", h.withAdminToken(h.handleAdminStats))
+	mux.HandleFunc("/admin/live", h.withAdminToken(h.handleAdminLive))
+	mux.HandleFunc("/admin/session/close", h.withAdminToken(h.handleAdminCloseSession))
 	mux.HandleFunc("/admin/devices", h.withAdminToken(h.handleAdminDevices))
 	mux.HandleFunc("/lanrelay/", h.withToken(h.handleLanRelay))
 }
@@ -532,6 +538,7 @@ func (h *RelayHub) handleClientConnect(w http.ResponseWriter, r *http.Request) {
 		SID:          sid,
 		RoomID:       room,
 		CallerID:     caller,
+		ClientIP:     clientIP,
 		CreatedAt:    now,
 		LastActivity: now,
 		C2S:          newStreamPipe(),
@@ -631,6 +638,9 @@ func (h *RelayHub) handlePush(w http.ResponseWriter, r *http.Request) {
 	pipe := sess.C2S
 	if dir == "s2c" {
 		pipe = sess.S2C
+		sess.BytesS2C += uint64(len(body))
+	} else {
+		sess.BytesC2S += uint64(len(body))
 	}
 	pipe.Chunks = append(pipe.Chunks, body)
 	pipe.signalLocked()
@@ -877,12 +887,271 @@ func (h *RelayHub) handleAdminStats(w http.ResponseWriter, r *http.Request) {
 		"blocked":         blkCount,
 	}
 	if h.telemetry != nil {
-		sysSnap, trafSnap, topDevs := h.telemetry.Snapshot(h.store)
+		sysSnap, trafSnap, topDevs := h.telemetry.SnapshotWithOnline(h.store, h.IsRoomOnline)
 		resp["system"] = sysSnap
 		resp["traffic"] = trafSnap
 		resp["top_devices"] = topDevs
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+type liveSessionView struct {
+	SID        string `json:"sid"`
+	RoomID     string `json:"room_id"`
+	RoomHost   string `json:"room_host,omitempty"`
+	CallerID   string `json:"caller_id,omitempty"`
+	CallerHost string `json:"caller_host,omitempty"`
+	ClientIP   string `json:"client_ip,omitempty"`
+	AgeSec     int64  `json:"age_sec"`
+	IdleSec    int64  `json:"idle_sec"`
+	BytesC2S   uint64 `json:"bytes_c2s"`
+	BytesS2C   uint64 `json:"bytes_s2c"`
+	QueueC2S   int    `json:"queue_c2s"`
+	QueueS2C   int    `json:"queue_s2c"`
+}
+
+type liveRouteView struct {
+	GroupID       string `json:"group_id"`
+	GroupName     string `json:"group_name"`
+	RouteID       string `json:"route_id"`
+	Kind          string `json:"kind"`
+	Target        string `json:"target"`
+	PrimaryID     string `json:"primary_id"`
+	PrimaryHost   string `json:"primary_host,omitempty"`
+	PrimaryIP     string `json:"primary_ip,omitempty"`
+	PrimaryOnline bool   `json:"primary_online"`
+	BackupID      string `json:"backup_id,omitempty"`
+	BackupHost    string `json:"backup_host,omitempty"`
+	BackupIP      string `json:"backup_ip,omitempty"`
+	BackupOnline  bool   `json:"backup_online"`
+	ActiveHop     string `json:"active_hop,omitempty"`
+	Status        string `json:"status"` // "primary" | "failover" | "offline" | "disabled"
+	Enabled       bool   `json:"enabled"`
+}
+
+func (h *RelayHub) handleAdminLive(w http.ResponseWriter, r *http.Request) {
+	now := time.Now()
+	nowUnix := now.Unix()
+	devs := h.store.ListDevices()
+	seenOnline := make(map[string]bool)
+	activeUDPPeers := 0
+	udpCutoff := nowUnix - int64(h.cfg.RoomTTLSec)
+	for _, d := range devs {
+		if h.IsRoomOnline(d.DeviceID) {
+			seenOnline[d.DeviceID] = true
+		}
+		if !d.Blocked && d.UDPSeenAt >= udpCutoff && d.UDPEndpoint != "" {
+			activeUDPPeers++
+		}
+	}
+
+	h.mu.RLock()
+	roomsCached := len(h.rooms)
+	sessList := make([]*RelaySession, 0, len(h.sessions))
+	for id := range h.rooms {
+		if h.IsRoomOnline(id) {
+			seenOnline[id] = true
+		}
+	}
+	for _, s := range h.sessions {
+		sessList = append(sessList, s)
+	}
+	h.mu.RUnlock()
+
+	sessions := make([]liveSessionView, 0, len(sessList))
+	for _, s := range sessList {
+		s.mu.Lock()
+		closed := s.Closed
+		age := int64(now.Sub(s.CreatedAt).Seconds())
+		idle := int64(now.Sub(s.LastActivity).Seconds())
+		if age < 0 {
+			age = 0
+		}
+		if idle < 0 {
+			idle = 0
+		}
+		lv := liveSessionView{
+			SID:      s.SID,
+			RoomID:   s.RoomID,
+			CallerID: s.CallerID,
+			ClientIP: s.ClientIP,
+			AgeSec:   age,
+			IdleSec:  idle,
+			BytesC2S: s.BytesC2S,
+			BytesS2C: s.BytesS2C,
+			QueueC2S: len(s.C2S.Chunks),
+			QueueS2C: len(s.S2C.Chunks),
+		}
+		s.mu.Unlock()
+		if closed {
+			continue
+		}
+		if d, ok := h.store.GetDevice(lv.RoomID); ok {
+			lv.RoomHost = d.Hostname
+		}
+		if lv.CallerID != "" {
+			if d, ok := h.store.GetDevice(lv.CallerID); ok {
+				lv.CallerHost = d.Hostname
+			}
+		}
+		sessions = append(sessions, lv)
+	}
+	sort.Slice(sessions, func(i, j int) bool {
+		return sessions[i].IdleSec < sessions[j].IdleSec
+	})
+
+	// Flatten VRF routes with effective live health status
+	groups := h.store.ListGroups("")
+	routes := make([]liveRouteView, 0)
+	for _, g := range groups {
+		for _, rt := range g.Routes {
+			rv := liveRouteView{
+				GroupID:   g.ID,
+				GroupName: g.Name,
+				RouteID:   rt.ID,
+				Kind:      rt.Kind,
+				Target:    rt.Target,
+				PrimaryID: rt.PrimaryDeviceID,
+				BackupID:  rt.BackupDeviceID,
+				Enabled:   rt.Enabled,
+			}
+			if rt.PrimaryDeviceID != "" {
+				if pd, ok := h.store.GetDevice(rt.PrimaryDeviceID); ok {
+					rv.PrimaryHost = pd.Hostname
+					rv.PrimaryIP = pd.VirtualIP
+					rv.PrimaryOnline = !pd.Blocked && h.IsRoomOnline(pd.DeviceID)
+				}
+			}
+			if rt.BackupDeviceID != "" {
+				if bd, ok := h.store.GetDevice(rt.BackupDeviceID); ok {
+					rv.BackupHost = bd.Hostname
+					rv.BackupIP = bd.VirtualIP
+					rv.BackupOnline = !bd.Blocked && h.IsRoomOnline(bd.DeviceID)
+				}
+			}
+			if !rt.Enabled {
+				rv.Status = "disabled"
+			} else if rv.PrimaryOnline && rv.PrimaryIP != "" {
+				rv.Status = "primary"
+				rv.ActiveHop = rv.PrimaryIP
+			} else if rv.BackupOnline && rv.BackupIP != "" {
+				rv.Status = "failover"
+				rv.ActiveHop = rv.BackupIP
+			} else {
+				rv.Status = "offline"
+			}
+			routes = append(routes, rv)
+		}
+	}
+
+	devCount, grpCount, blkCount := h.store.Counts()
+	var sysSnap SystemSnapshot
+	var trafSnap TrafficSnapshot
+	topDevs := []DeviceTrafficSnapshot{}
+	udpFlows := []UDPFlowSnapshot{}
+	if h.telemetry != nil {
+		sysSnap, trafSnap, topDevs = h.telemetry.SnapshotWithOnline(h.store, h.IsRoomOnline)
+		udpFlows = h.telemetry.SnapshotUDPFlows(h.store)
+	}
+
+	listenHTTP := h.cfg.ListenHTTP
+	if listenHTTP == "" {
+		listenHTTP = "127.0.0.1:8080"
+	}
+	listenUDP := h.cfg.ListenUDP
+	if listenUDP == "" {
+		listenUDP = ":5981"
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok": true,
+		"server": map[string]interface{}{
+			"service":     relayServiceStr,
+			"version":     relayVersionStr,
+			"listen_http": listenHTTP,
+			"listen_udp":  listenUDP,
+			"timestamp":   nowUnix,
+			"uptime_sec":  sysSnap.UptimeSec,
+		},
+		"counts": map[string]interface{}{
+			"online_devices":   len(seenOnline),
+			"rooms_cached":     roomsCached,
+			"active_sessions":  len(sessions),
+			"total_devices":    devCount,
+			"groups":           grpCount,
+			"blocked":          blkCount,
+			"active_udp_peers": activeUDPPeers,
+			"active_routes":    len(routes),
+		},
+		"system":  sysSnap,
+		"traffic": trafSnap,
+		"ports": []map[string]interface{}{
+			{
+				"proto":        "UDP",
+				"port":         listenUDP,
+				"role":         "LanRelay VPN (LDR1 E2E)",
+				"rx_bps":       trafSnap.UDPRxBps,
+				"tx_bps":       trafSnap.UDPTxBps,
+				"bytes_in":     trafSnap.UDPBytesIn,
+				"bytes_out":    trafSnap.UDPBytesOut,
+				"packets_in":   trafSnap.UDPPacketsIn,
+				"packets_out":  trafSnap.UDPPacketsOut,
+				"pps_in":       trafSnap.UDPPpsIn,
+				"pps_out":      trafSnap.UDPPpsOut,
+				"dropped_acl":  trafSnap.UDPDroppedACL,
+				"active_peers": activeUDPPeers,
+				"active_flows": len(udpFlows),
+			},
+			{
+				"proto":           "HTTPS/HTTP",
+				"port":            listenHTTP,
+				"role":            "Remote Desktop Relay & API",
+				"rx_bps":          trafSnap.HTTPRxBps,
+				"tx_bps":          trafSnap.HTTPTxBps,
+				"bytes_in":        trafSnap.HTTPBytesIn,
+				"bytes_out":       trafSnap.HTTPBytesOut,
+				"active_sessions": len(sessions),
+				"online_devices":  len(seenOnline),
+			},
+		},
+		"sessions":    sessions,
+		"udp_flows":   udpFlows,
+		"routes":      routes,
+		"top_devices": topDevs,
+	})
+}
+
+func (h *RelayHub) handleAdminCloseSession(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{"ok": false, "error": "Method not allowed"})
+		return
+	}
+	var req struct {
+		SID string `json:"sid"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid JSON"})
+		return
+	}
+	sid := strings.TrimSpace(req.SID)
+	if !reSid.MatchString(sid) {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid sid"})
+		return
+	}
+	h.mu.Lock()
+	sess, ok := h.sessions[sid]
+	if ok {
+		delete(h.sessions, sid)
+	}
+	h.mu.Unlock()
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]interface{}{"ok": false, "error": "Session not found"})
+		return
+	}
+	sess.mu.Lock()
+	sess.closeLocked()
+	sess.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "sid": sid})
 }
 
 func (h *RelayHub) handleAdminDevices(w http.ResponseWriter, r *http.Request) {

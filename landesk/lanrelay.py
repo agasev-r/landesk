@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import http.client
+import ipaddress
 import json
 import os
 import platform
@@ -21,7 +22,13 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from .config import SecretBox, get_data_dir
-from .fqdn_dns import DEFAULT_BYPASS_DOMAINS, FqdnDnsProxy, VrfRouterTable
+from .fqdn_dns import (
+    DEFAULT_BYPASS_DOMAINS,
+    FqdnDnsProxy,
+    VrfRouterTable,
+    build_dns_query,
+    parse_dns_a_answers,
+)
 from .lanrelay_fw import LanRelayFirewall
 from .lanrelay_nat import UserspaceGatewayNat
 from .network import get_primary_local_ip
@@ -249,6 +256,7 @@ class LanRelaySnapshot:
     tx_bytes: int = 0
     rx_bytes: int = 0
     active_exit_hop: str = ""
+    applied_routes: List[str] = field(default_factory=list)
 
 
 class LanRelayAgent:
@@ -300,7 +308,9 @@ class LanRelayAgent:
         self._phys_gw: Optional[str] = None
         self._tun_if: Optional[int] = None
         self._applied_routes: List[Tuple[str, str]] = []
+        self._applied_domain_routes: List[Tuple[str, str]] = []
         self._exit_routes_applied: List[Tuple[str, str, Optional[int]]] = []
+        self._dns_resolve_inflight = threading.Lock()
         self._peer_pub_by_ip: Dict[str, str] = {}
         self._tunnel_stop = threading.Event()
         self._tun_threads: List[threading.Thread] = []
@@ -337,6 +347,7 @@ class LanRelayAgent:
                 tx_bytes=tx_b,
                 rx_bytes=rx_b,
                 active_exit_hop=active_hop,
+                applied_routes=list(self._snap.applied_routes),
             )
         if not self._delegated_to_service():
             snap.active_exit_hop = self._compute_active_exit_hop(snap.virtual_ip)
@@ -393,6 +404,7 @@ class LanRelayAgent:
                 nat = UserspaceGatewayNat(
                     send_to_peer=self._send_packet_to_peer,
                     phys_if_index=self._phys_if,
+                    tun_if_index=self._tun_if,
                 )
                 nat.start()
                 self._gateway_nat = nat
@@ -510,6 +522,8 @@ class LanRelayAgent:
                         self._snap.active_exit_hop = (
                             str(svc_hop) if svc_hop is not None else self._compute_active_exit_hop(self._snap.virtual_ip)
                         )
+                        if isinstance(svc.get("applied_routes"), list):
+                            self._snap.applied_routes = [str(x) for x in svc.get("applied_routes") or []]
                     self._emit()
                     return self.snapshot()
             except Exception:
@@ -575,6 +589,12 @@ class LanRelayAgent:
                 self._peer_pub_by_ip = pub_map
                 if self._snap.tunnel_state == "error":
                     self._snap.last_error = ""
+                is_active = self._snap.tunnel_state == "active"
+            if is_active:
+                try:
+                    self._reconcile_subnet_routes()
+                except Exception:
+                    pass
             self._emit()
         except Exception as exc:
             with self._lock:
@@ -662,36 +682,152 @@ class LanRelayAgent:
             except Exception:
                 pass
 
+    def _resolve_static_domains_async(self) -> None:
+        targets = self.router.static_domain_targets()
+        if not targets:
+            return
+        if not self._dns_resolve_inflight.acquire(blocking=False):
+            return
+
+        def _worker() -> None:
+            try:
+                any_changed = False
+                for domain, nh in targets:
+                    if self._tunnel_stop.is_set():
+                        return
+                    ips: List[str] = []
+                    for upstream in (("1.1.1.1", 53), ("8.8.8.8", 53)):
+                        up = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                        try:
+                            bind_socket_to_interface(up, self._phys_if)
+                            up.settimeout(2.0)
+                            tx_id = int.from_bytes(os.urandom(2), "big")
+                            up.sendto(build_dns_query(tx_id, domain, qtype=1), upstream)
+                            resp, _ = up.recvfrom(4096)
+                            _qn, ips = parse_dns_a_answers(resp)
+                            if ips:
+                                break
+                        except OSError:
+                            continue
+                        finally:
+                            try:
+                                up.close()
+                            except OSError:
+                                pass
+                    if ips and self.router.register_domain_ips(ips, nh):
+                        any_changed = True
+                if any_changed and not self._tunnel_stop.is_set() and self._snap.tunnel_state == "active":
+                    self._reconcile_subnet_routes()
+                    self._emit()
+            finally:
+                self._dns_resolve_inflight.release()
+
+        threading.Thread(target=_worker, daemon=True, name="LanRelayStaticDns").start()
+
     def _reconcile_subnet_routes(self) -> None:
         with self._lock:
             routes = list(self._snap.vrf_routes)
             my_vip = self._snap.virtual_ip
             udp_addr = self._udp_addr
+            adapter = self._adapter
 
-        # 1. Subnet routes (VRF + local) — add desired and prune removed routes
+        if adapter is not None and getattr(adapter, "is_active", False) and not self._tun_if:
+            try:
+                self._tun_if = get_adapter_interface_index(adapter.name)
+            except Exception:
+                pass
+        if (self._phys_gw is None or not self._phys_if) and udp_addr and udp_addr[0]:
+            try:
+                gw_ip, gw_if = get_physical_default_gateway(str(udp_addr[0]), exclude_if_index=self._tun_if)
+                if gw_ip is not None and gw_if:
+                    self._phys_gw = gw_ip
+                    self._phys_if = gw_if
+            except Exception:
+                pass
+
+        applied_summary: List[str] = []
+
+        # 1. Subnet routes (VRF + local) — normalize CIDR, add desired, prune removed
         desired_subnets: List[Tuple[str, str]] = []
         for rt in routes:
             kind = str(rt.get("kind") or "").lower()
             target = str(rt.get("target") or "").strip()
             if kind != "subnet" or not target:
                 continue
-            dec = self.router.resolve_ip_route(target.split("/")[0])
+            try:
+                norm_cidr = str(ipaddress.IPv4Network(target, strict=False))
+            except ValueError:
+                continue
+            dec = self.router.resolve_ip_route(norm_cidr.split("/")[0])
             nh = str(dec.get("next_hop") or "")
             if not nh or nh == my_vip:
                 continue
             gw = "0.0.0.0" if self._tun_if else nh
-            pair = (target, gw)
+            pair = (norm_cidr, gw)
             if pair not in desired_subnets:
                 desired_subnets.append(pair)
             if pair not in self._applied_routes:
-                if apply_route(target, gw, if_index=self._tun_if):
+                if apply_route(norm_cidr, gw, metric=5, if_index=self._tun_if):
                     self._applied_routes.append(pair)
+            if pair in self._applied_routes:
+                applied_summary.append(f"SUBNET {norm_cidr} → {nh}")
         for old_cidr, old_gw in list(self._applied_routes):
             if "/" in old_cidr and not old_cidr.endswith("/32") and (old_cidr, old_gw) not in desired_subnets:
                 remove_route(old_cidr, old_gw, if_index=self._tun_if)
                 self._applied_routes.remove((old_cidr, old_gw))
 
-        # 2. Exit Node (0.0.0.0/1 + 128.0.0.0/1) with mandatory anti-loop /32 bypass routes
+        # 2. Domain routes (FQDN / wildcard) — dynamic FqdnDnsProxy + static DNS + /32 sync
+        has_domains = self.router.has_domain_routes()
+        if has_domains and adapter is not None and getattr(adapter, "is_active", False) and my_vip:
+            if self._dns_proxy is None:
+                cand = FqdnDnsProxy(
+                    router=self.router,
+                    listen_host=my_vip,
+                    listen_port=53,
+                    physical_if_index=self._phys_if,
+                    on_route_discovered=self._on_dns_route,
+                )
+                try:
+                    cand.start()
+                    self._dns_proxy = cand
+                    set_adapter_dns(adapter.name, my_vip)
+                except OSError:
+                    self._dns_proxy = None
+            self._resolve_static_domains_async()
+        elif not has_domains and self._dns_proxy is not None:
+            try:
+                self._dns_proxy.stop()
+            except Exception:
+                pass
+            self._dns_proxy = None
+            for old_cidr, old_gw in list(self._applied_domain_routes):
+                remove_route(old_cidr, old_gw, if_index=self._tun_if)
+            self._applied_domain_routes.clear()
+            if adapter is not None:
+                if self._exit_routes_applied:
+                    set_adapter_dns(adapter.name, "1.1.1.1", secondary_dns="8.8.8.8")
+                else:
+                    set_adapter_dns(adapter.name, None)
+
+        desired_dom_pairs: List[Tuple[str, str]] = []
+        for dom_ip, nh in self.router.domain_host_routes():
+            if not nh or nh == my_vip:
+                continue
+            cidr = f"{dom_ip}/32"
+            gw = "0.0.0.0" if self._tun_if else nh
+            pair = (cidr, gw)
+            desired_dom_pairs.append(pair)
+            if pair not in self._applied_domain_routes:
+                if apply_route(cidr, gw, metric=5, if_index=self._tun_if):
+                    self._applied_domain_routes.append(pair)
+            if pair in self._applied_domain_routes:
+                applied_summary.append(f"DOMAIN {cidr} → {nh}")
+        for old_cidr, old_gw in list(self._applied_domain_routes):
+            if (old_cidr, old_gw) not in desired_dom_pairs:
+                remove_route(old_cidr, old_gw, if_index=self._tun_if)
+                self._applied_domain_routes.remove((old_cidr, old_gw))
+
+        # 3. Exit Node (0.0.0.0/1 + 128.0.0.0/1) with mandatory anti-loop /32 bypass routes (PPPoE-safe)
         exit_dec = self.router.resolve_ip_route("1.1.1.1")
         want_exit = (
             exit_dec.get("action") == "tunnel"
@@ -701,7 +837,7 @@ class LanRelayAgent:
             and bool(self._tun_if)
         )
         if want_exit:
-            if not self._exit_routes_applied and self._phys_gw and self._phys_if:
+            if not self._exit_routes_applied and self._phys_gw is not None and self._phys_if:
                 relay_ip = str(udp_addr[0]) if udp_addr and udp_addr[0] else ""
                 bypass_ips: List[str] = []
                 if relay_ip and not _is_lanrelay_ip(relay_ip):
@@ -728,20 +864,36 @@ class LanRelayAgent:
                     for split_cidr in ("0.0.0.0/1", "128.0.0.0/1"):
                         if apply_route(split_cidr, "0.0.0.0", metric=15, if_index=self._tun_if):
                             self._exit_routes_applied.append((split_cidr, "0.0.0.0", self._tun_if))
-                    # Низкая метрика интерфейса Wintun даёт приоритет VPN DNS перед DNS провайдера
-                    set_adapter_metric(self._tun_if, 5)
-                    if self._dns_proxy is None and self._adapter is not None:
-                        set_adapter_dns(self._adapter.name, "1.1.1.1", secondary_dns="8.8.8.8")
+                    if self._dns_proxy is None and adapter is not None:
+                        set_adapter_dns(adapter.name, "1.1.1.1", secondary_dns="8.8.8.8")
+            if self._exit_routes_applied:
+                applied_summary.insert(0, f"EXIT 0.0.0.0/0 → {exit_dec.get('next_hop')}")
         elif self._exit_routes_applied:
             self._clear_exit_routes()
 
+        # Keep Wintun metric low whenever any tunnel route (exit, subnet, or domain) is active
+        if self._tun_if:
+            any_active = bool(self._exit_routes_applied or self._applied_routes or self._applied_domain_routes or has_domains)
+            if any_active:
+                set_adapter_metric(self._tun_if, 5)
+            else:
+                set_adapter_metric(self._tun_if, None)
+
+        with self._lock:
+            self._snap.applied_routes = applied_summary
+
     def _on_dns_route(self, ip_str: str, next_hop: str, _domain: str) -> None:
+        self.router.register_domain_ips([ip_str], next_hop)
         cidr = f"{ip_str}/32"
         gw = "0.0.0.0" if self._tun_if else next_hop
-        if (cidr, gw) in self._applied_routes:
+        if (cidr, gw) in self._applied_domain_routes:
             return
-        if apply_route(cidr, gw, metric=15, if_index=self._tun_if):
-            self._applied_routes.append((cidr, gw))
+        if apply_route(cidr, gw, metric=5, if_index=self._tun_if):
+            self._applied_domain_routes.append((cidr, gw))
+            with self._lock:
+                entry = f"DOMAIN {cidr} → {next_hop}"
+                if entry not in self._snap.applied_routes:
+                    self._snap.applied_routes.append(entry)
 
     def start_tunnel(self) -> Tuple[bool, str]:
         snap = self.refresh_now()
@@ -764,7 +916,7 @@ class LanRelayAgent:
             self._ensure_udp_stun()
             if self._udp_addr and self._udp_addr[0]:
                 gw_ip, gw_if = get_physical_default_gateway(self._udp_addr[0])
-                if gw_ip and gw_if:
+                if gw_ip is not None and gw_if:
                     self._phys_gw = gw_ip
                     self._phys_if = gw_if
             adapter = WintunAdapter()
@@ -830,9 +982,14 @@ class LanRelayAgent:
             self._dns_proxy.stop()
             self._dns_proxy = None
         self._clear_exit_routes()
+        for cidr, nh in list(self._applied_domain_routes):
+            remove_route(cidr, nh, if_index=self._tun_if)
+        self._applied_domain_routes.clear()
         for cidr, nh in list(self._applied_routes):
             remove_route(cidr, nh, if_index=self._tun_if)
         self._applied_routes.clear()
+        with self._lock:
+            self._snap.applied_routes = []
         self._tun_if = None
         threads = list(self._tun_threads)
         self._tun_threads.clear()

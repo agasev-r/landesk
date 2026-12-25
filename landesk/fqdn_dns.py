@@ -146,6 +146,8 @@ class VrfRouterTable:
         self._self_device_id = "".join(ch for ch in (self_device_id or "") if ch.isdigit())
         self._bypass_domains: List[str] = list(DEFAULT_BYPASS_DOMAINS)
         self._domain_routes: List[Dict] = []
+        self._domain_rules_sig: set = set()
+        self._domain_ip_next_hop: Dict[str, str] = {}
         self._subnet_routes: List[Tuple[ipaddress.IPv4Network, Dict]] = []
         self._exit_route: Optional[Dict] = None
         self._exit_mode: str = "auto"  # "auto" | "off" | "<peer_ip>"
@@ -190,6 +192,7 @@ class VrfRouterTable:
                 bypass.append(norm)
 
         dom_routes: List[Dict] = []
+        dom_sig = set()
         sub_routes: List[Tuple[ipaddress.IPv4Network, Dict]] = []
         exit_rt: Optional[Dict] = None
 
@@ -198,7 +201,12 @@ class VrfRouterTable:
             target = str(rt.get("target") or "").strip()
             primary_id = str(rt.get("primary_device_id") or "").strip()
             if kind == "domain" and target:
-                dom_routes.append(dict(rt))
+                norm_t = _normalize_domain(target)
+                if norm_t:
+                    item = dict(rt)
+                    item["target"] = norm_t
+                    dom_routes.append(item)
+                    dom_sig.add((norm_t, str(item.get("primary_ip") or "").strip(), str(item.get("backup_ip") or "").strip()))
             elif kind == "subnet" and target:
                 try:
                     net = ipaddress.IPv4Network(target, strict=False)
@@ -217,9 +225,61 @@ class VrfRouterTable:
         with self._lock:
             self._bypass_domains = bypass
             self._domain_routes = dom_routes
+            if dom_sig != self._domain_rules_sig:
+                self._domain_ip_next_hop.clear()
+                self._domain_rules_sig = dom_sig
             self._subnet_routes = sub_routes
             self._exit_route = exit_rt
             self._online_by_ip = online_map
+
+    def has_domain_routes(self) -> bool:
+        with self._lock:
+            return bool(self._domain_routes)
+
+    def static_domain_targets(self) -> List[Tuple[str, str]]:
+        """Возвращает (domain, next_hop) для не-wildcard доменных правил вне списка bypass."""
+        with self._lock:
+            out: List[Tuple[str, str]] = []
+            for rt in self._domain_routes:
+                target = str(rt.get("target") or "").strip()
+                if not target or target.startswith("*."):
+                    continue
+                if any(match_domain_pattern(target, pat) for pat in self._bypass_domains):
+                    continue
+                nh, _ = self._pick_next_hop(rt)
+                if nh:
+                    out.append((target, nh))
+            return out
+
+    def register_domain_ips(self, ips: List[str], next_hop: str) -> bool:
+        """Регистрирует динамические IPv4 -> next_hop для доменных правил (пропускает 100.64.0.0/10)."""
+        nh = (next_hop or "").strip()
+        if not nh:
+            return False
+        try:
+            ipaddress.IPv4Address(nh)
+        except ValueError:
+            return False
+        cgnat = ipaddress.IPv4Network("100.64.0.0/10")
+        changed = False
+        with self._lock:
+            for raw in ips or []:
+                ip_s = str(raw or "").strip()
+                try:
+                    addr = ipaddress.IPv4Address(ip_s)
+                except ValueError:
+                    continue
+                if addr in cgnat:
+                    continue
+                if self._domain_ip_next_hop.get(ip_s) != nh:
+                    self._domain_ip_next_hop[ip_s] = nh
+                    changed = True
+        return changed
+
+    def domain_host_routes(self) -> List[Tuple[str, str]]:
+        """Возвращает отсортированный список (ip, next_hop) для активных /32 доменных маршрутов."""
+        with self._lock:
+            return sorted(self._domain_ip_next_hop.items(), key=lambda item: item[0])
 
     def _pick_next_hop(self, rt: Dict) -> Tuple[str, bool]:
         primary_ip = str(rt.get("primary_ip") or "").strip()
@@ -286,6 +346,16 @@ class VrfRouterTable:
         except ValueError:
             return {"action": "direct", "ip": ip_str}
         with self._lock:
+            dom_nh = self._domain_ip_next_hop.get(ip_str)
+            if dom_nh:
+                return {
+                    "action": "tunnel",
+                    "kind": "domain",
+                    "ip": ip_str,
+                    "target": f"{ip_str}/32",
+                    "next_hop": dom_nh,
+                    "failover": False,
+                }
             for net, rt in self._subnet_routes:
                 if addr in net:
                     nh, failover = self._pick_next_hop(rt)
@@ -384,9 +454,11 @@ class FqdnDnsProxy:
         finally:
             up.close()
 
-        if decision.get("action") == "tunnel" and decision.get("next_hop"):
+        if decision.get("action") == "tunnel" and decision.get("kind") == "domain" and decision.get("next_hop"):
             _rname, ips = parse_dns_a_answers(resp)
             nh = str(decision["next_hop"])
+            if ips:
+                self.router.register_domain_ips(ips, nh)
             if self.on_route_discovered:
                 for ip_str in ips:
                     try:

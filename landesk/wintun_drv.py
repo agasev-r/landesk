@@ -38,9 +38,23 @@ def find_wintun_dll() -> Optional[Path]:
 
 
 def get_adapter_interface_index(adapter_name: str) -> Optional[int]:
-    """Возвращает IfIndex виртуального адаптера Wintun по его имени."""
+    """Возвращает IfIndex виртуального адаптера Wintun (нативно через iphlpapi без зависимости от локали)."""
     if sys.platform != "win32" or not adapter_name:
         return None
+    try:
+        iphlpapi = ctypes.windll.iphlpapi
+        iphlpapi.ConvertInterfaceAliasToLuid.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_uint64)]
+        iphlpapi.ConvertInterfaceAliasToLuid.restype = wintypes.DWORD
+        iphlpapi.ConvertInterfaceLuidToIndex.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(wintypes.ULONG)]
+        iphlpapi.ConvertInterfaceLuidToIndex.restype = wintypes.DWORD
+
+        luid = ctypes.c_uint64(0)
+        if iphlpapi.ConvertInterfaceAliasToLuid(adapter_name.strip(), ctypes.byref(luid)) == 0:
+            if_idx = wintypes.ULONG(0)
+            if iphlpapi.ConvertInterfaceLuidToIndex(ctypes.byref(luid), ctypes.byref(if_idx)) == 0 and if_idx.value > 0:
+                return int(if_idx.value)
+    except Exception:
+        pass
     rc, out = _run_net_cmd(["netsh", "interface", "ipv4", "show", "interfaces"])
     if rc != 0 or not out:
         return None
@@ -54,8 +68,11 @@ def get_adapter_interface_index(adapter_name: str) -> Optional[int]:
     return None
 
 
-def get_physical_default_gateway(dst_ip: str = "91.238.105.181") -> Tuple[Optional[str], Optional[int]]:
-    """Возвращает (next_hop_ip, if_index) физического шлюза до релей-сервера (через iphlpapi GetBestRoute)."""
+def get_physical_default_gateway(
+    dst_ip: str = "91.238.105.181",
+    exclude_if_index: Optional[int] = None,
+) -> Tuple[Optional[str], Optional[int]]:
+    """Возвращает (next_hop_ip, if_index) физического шлюза до релей-сервера (поддерживает PPPoE/0.0.0.0)."""
     if sys.platform != "win32":
         return None, None
     try:
@@ -84,9 +101,11 @@ def get_physical_default_gateway(dst_ip: str = "91.238.105.181") -> Tuple[Option
             return None, None
         gw_ip = socket.inet_ntoa(struct.pack("<I", int(row.dwForwardNextHop)))
         if_idx = int(row.dwForwardIfIndex)
-        if gw_ip == "0.0.0.0" or if_idx <= 0:
+        if if_idx <= 0:
             return None, None
-        if ipaddress.IPv4Address(gw_ip) in ipaddress.IPv4Network("100.64.0.0/10"):
+        if exclude_if_index and int(exclude_if_index) > 0 and if_idx == int(exclude_if_index):
+            return None, None
+        if gw_ip != "0.0.0.0" and ipaddress.IPv4Address(gw_ip) in ipaddress.IPv4Network("100.64.0.0/10"):
             return None, None
         return gw_ip, if_idx
     except Exception:
@@ -126,6 +145,8 @@ def _run_net_cmd(args: List[str], timeout: float = 8.0) -> Tuple[int, str]:
             args,
             capture_output=True,
             text=True,
+            encoding="oem" if sys.platform == "win32" else "utf-8",
+            errors="replace",
             timeout=timeout,
             creationflags=_CREATE_NO_WINDOW,
         )
