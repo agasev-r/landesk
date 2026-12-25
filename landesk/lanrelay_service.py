@@ -561,7 +561,10 @@ def run_lanrelay_service() -> int:
         }
     )
 
+    last_status_pub = [0.0]
+
     def _on_update(snap) -> None:
+        last_status_pub[0] = time.monotonic()
         _write_lanrelay_service_status(
             {
                 "running": True,
@@ -576,9 +579,17 @@ def run_lanrelay_service() -> int:
                 "bypass_domains": snap.bypass_domains,
                 "nat_status": snap.nat_status,
                 "fw_stats": snap.fw_stats,
+                "tx_bytes": int(snap.tx_bytes),
+                "rx_bytes": int(snap.rx_bytes),
+                "active_exit_hop": str(snap.active_exit_hop or ""),
                 "updated_at": time.time(),
             }
         )
+
+    def _maybe_publish_metrics() -> None:
+        snap = agent.snapshot()
+        if snap.tunnel_state == "active" and (time.monotonic() - last_status_pub[0]) >= 3.0:
+            _on_update(snap)
 
     agent = LanRelayAgent(
         device_id=cfg.relay_room_id,
@@ -765,6 +776,7 @@ def run_lanrelay_service() -> int:
                     stop_ev.wait(1.0)
                     if not stop_ev.is_set():
                         _reload_live_prefs()
+                        _maybe_publish_metrics()
             except Exception:
                 _set_state(SERVICE_STOPPED, exit_code=1)
                 return
@@ -788,6 +800,7 @@ def run_lanrelay_service() -> int:
             stop_ev.wait(1.0)
             if not stop_ev.is_set():
                 _reload_live_prefs()
+                _maybe_publish_metrics()
     except KeyboardInterrupt:
         pass
     finally:

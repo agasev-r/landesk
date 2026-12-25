@@ -3328,6 +3328,81 @@ def test_lanrelay_routes_panel_and_exit_modes(tmp_path):
         root.destroy()
 
 
+def test_lanrelay_android_style_dashboard_metrics_and_exit():
+    """Перевіряє Android-style LanRelayDashboard: TX/RX лічильники, живий Exit Node, 4 вкладки."""
+    import customtkinter as ctk
+    from landesk.i18n import set_language, t
+    from landesk.lanrelay import LanRelaySnapshot
+    from landesk.lanrelay_fw import LanRelayFirewall
+    from landesk.ui.lanrelay_dashboard import LanRelayDashboard, _format_bytes
+
+    set_language("uk")
+    assert _format_bytes(0) == "0 B"
+    assert _format_bytes(512) == "512 B"
+    assert _format_bytes(1536) == "1.5 KB"
+    assert _format_bytes(2 * 1024 * 1024) == "2.0 MB"
+    assert _format_bytes(int(1.25 * 1024 * 1024 * 1024)) == "1.25 GB"
+
+    root = ctk.CTk()
+    root.withdraw()
+    route_changes = []
+    try:
+        dash = LanRelayDashboard(
+            root,
+            device_id="414866528",
+            firewall=LanRelayFirewall(),
+            is_gateway=True,
+            auto_connect=True,
+            exit_mode="auto",
+            local_routes=[],
+            on_routes_changed=lambda em, lrs: route_changes.append((em, lrs)),
+        )
+        dash.pack(fill="both", expand=True)
+
+        snap = LanRelaySnapshot(
+            virtual_ip="100.115.41.211",
+            tunnel_state="active",
+            groups=[{"id": "g1", "name": "Office", "mode": "mesh"}],
+            peers=[
+                {"device_id": "679587108", "hostname": "PC-API-02", "virtual_ip": "100.121.175.133", "online": True, "is_gateway": True},
+                {"device_id": "111222333", "hostname": "Laptop-1", "virtual_ip": "100.90.1.5", "online": False, "is_gateway": False},
+            ],
+            vrf_routes=[
+                {"kind": "exit", "target": "0.0.0.0/0", "primary_ip": "100.121.175.133"},
+                {"kind": "subnet", "target": "192.168.10.0/24", "primary_ip": "100.121.175.133"},
+            ],
+            bypass_domains=["*.hostnet.space"],
+            tx_bytes=2048,
+            rx_bytes=3 * 1024 * 1024,
+            active_exit_hop="100.121.175.133",
+        )
+        dash.render_snapshot(snap)
+        root.update()
+
+        assert "2.0 KB" in dash.tx_lbl.cget("text")
+        assert "3.0 MB" in dash.rx_lbl.cget("text")
+        assert "PC-API-02 (100.121.175.133)" in dash.exit_active_lbl.cget("text")
+        assert "2" in dash.routes_summary_lbl.cget("text")
+
+        # Switching Exit Node from Tab 1 updates callback and indicator
+        dash._on_quick_exit_selected(t("lr_exit_off"))
+        assert route_changes[-1][0] == "off"
+        assert dash.exit_active_lbl.cget("text") == t("lr_exit_direct_off")
+
+        # Switch across all 4 tabs + legacy tab key
+        for key in ("lr_tab_peers", "lr_tab_routes", "lr_tab_firewall", "lr_tab_networks"):
+            dash.set_tab(t(key))
+            root.update()
+        assert dash._current_tab_key == t("lr_tab_network")
+        assert dash.network_tab._parent_frame.winfo_manager() == "pack"
+        assert dash.peers_tab._parent_frame.winfo_manager() == ""
+        assert dash.routes_panel.winfo_manager() == ""
+        assert dash.firewall_panel.winfo_manager() == ""
+    finally:
+        root.destroy()
+
+
+
 
 
 

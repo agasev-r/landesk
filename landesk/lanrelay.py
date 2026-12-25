@@ -246,6 +246,9 @@ class LanRelaySnapshot:
     udp_endpoint: str = ""
     nat_status: str = ""
     fw_stats: Dict = field(default_factory=dict)
+    tx_bytes: int = 0
+    rx_bytes: int = 0
+    active_exit_hop: str = ""
 
 
 class LanRelayAgent:
@@ -301,11 +304,27 @@ class LanRelayAgent:
         self._peer_pub_by_ip: Dict[str, str] = {}
         self._tunnel_stop = threading.Event()
         self._tun_threads: List[threading.Thread] = []
+        self._tx_bytes: int = 0
+        self._rx_bytes: int = 0
+
+    def _compute_active_exit_hop(self, my_vip: str) -> str:
+        try:
+            dec = self.router.resolve_ip_route("1.1.1.1")
+            nh = str(dec.get("next_hop") or "").strip()
+            if dec.get("action") == "tunnel" and dec.get("kind") == "exit" and nh and nh != my_vip:
+                return nh
+        except Exception:
+            pass
+        return ""
 
     def snapshot(self) -> LanRelaySnapshot:
         with self._lock:
-            return LanRelaySnapshot(
-                virtual_ip=self._snap.virtual_ip,
+            my_vip = self._snap.virtual_ip
+            active_hop = self._snap.active_exit_hop
+            tx_b = self._tx_bytes
+            rx_b = self._rx_bytes
+            snap = LanRelaySnapshot(
+                virtual_ip=my_vip,
                 tunnel_state=self._snap.tunnel_state,
                 last_error=self._snap.last_error,
                 groups=list(self._snap.groups),
@@ -315,7 +334,13 @@ class LanRelayAgent:
                 udp_endpoint=self._snap.udp_endpoint,
                 nat_status=self._snap.nat_status,
                 fw_stats=self.firewall.stats(),
+                tx_bytes=tx_b,
+                rx_bytes=rx_b,
+                active_exit_hop=active_hop,
             )
+        if not self._delegated_to_service():
+            snap.active_exit_hop = self._compute_active_exit_hop(snap.virtual_ip)
+        return snap
 
     def _emit(self) -> None:
         if self.on_update:
@@ -357,6 +382,8 @@ class LanRelayAgent:
             enc = self.crypto.encrypt_for_peer(peer_pub, ipv4_pkt)
             hdr = UDP_MAGIC + bytes([UDP_TYPE_RELAY]) + socket.inet_aton(my_vip) + socket.inet_aton(peer_vip)
             sock.sendto(hdr + enc, addr)
+            with self._lock:
+                self._tx_bytes += len(ipv4_pkt)
         except Exception:
             pass
 
@@ -474,6 +501,15 @@ class LanRelayAgent:
                         self._snap.tunnel_state = str(svc.get("tunnel_state") or "active")
                         self._snap.nat_status = str(svc.get("nat_status") or "")
                         self._snap.last_error = str(svc.get("last_error") or "")
+                        try:
+                            self._tx_bytes = int(svc.get("tx_bytes") or 0)
+                            self._rx_bytes = int(svc.get("rx_bytes") or 0)
+                        except (TypeError, ValueError):
+                            pass
+                        svc_hop = svc.get("active_exit_hop")
+                        self._snap.active_exit_hop = (
+                            str(svc_hop) if svc_hop is not None else self._compute_active_exit_hop(self._snap.virtual_ip)
+                        )
                     self._emit()
                     return self.snapshot()
             except Exception:
@@ -844,6 +880,8 @@ class LanRelayAgent:
                 # (e.g. src=1.1.1.1 -> dst=100.71.x.y) pass relay ACL and decrypt on the peer.
                 hdr = UDP_MAGIC + bytes([UDP_TYPE_RELAY]) + socket.inet_aton(my_vip) + socket.inet_aton(next_hop)
                 self._udp_sock.sendto(hdr + enc, self._udp_addr)
+                with self._lock:
+                    self._tx_bytes += len(pkt)
             except Exception:
                 pass
 
@@ -879,6 +917,8 @@ class LanRelayAgent:
                 plain = self.crypto.decrypt_from_peer(peer_pub, data[13:])
                 if len(plain) < 20 or (plain[0] >> 4) != 4:
                     continue
+                with self._lock:
+                    self._rx_bytes += len(plain)
                 inner_dst = socket.inet_ntoa(plain[16:20])
                 is_transit_req = self.is_gateway and bool(my_vip) and (inner_dst != my_vip)
                 if is_transit_req:
