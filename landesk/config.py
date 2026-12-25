@@ -15,6 +15,7 @@ from typing import Optional
 from cryptography.fernet import Fernet, InvalidToken
 
 from . import APP_NAME, DEFAULT_API_URL, DEFAULT_PORT, DEFAULT_RELAY_URL
+from .hardware_id import derive_hardware_device_id
 
 _DPAPI_MAGIC = b"DPAPI1:"
 _RAW_MAGIC = b"RAW001:"
@@ -252,6 +253,7 @@ class AppConfig:
     api_url: str = DEFAULT_API_URL
     relay_token_enc: str = ""
     relay_room_id: str = ""
+    id_source: str = "hardware"  # "hardware" | "custom"
     relay_auto_connect: bool = True
     cloud_token_enc: str = ""
     cloud_username: str = ""
@@ -294,32 +296,48 @@ class AppConfig:
         return target
 
     @classmethod
-    def load(cls, path: Optional[Path] = None, *, use_registry_id: bool = False) -> "AppConfig":
+    def load(
+        cls,
+        path: Optional[Path] = None,
+        *,
+        use_registry_id: bool = False,
+        use_hardware_id: Optional[bool] = None,
+    ) -> "AppConfig":
+        use_hw = use_registry_id if use_hardware_id is None else bool(use_hardware_id)
         target = Path(path) if path is not None else (get_data_dir() / "config.json")
+
+        def _assign_default_id(cfg_obj: "AppConfig") -> None:
+            hw_id = derive_hardware_device_id() if use_hw else ""
+            if hw_id:
+                cfg_obj.relay_room_id = hw_id
+                cfg_obj.id_source = "hardware"
+            else:
+                reg_id = read_registry_device_id() if use_registry_id else ""
+                cfg_obj.relay_room_id = reg_id or generate_device_id()
+            if use_registry_id:
+                write_registry_device_id(cfg_obj.relay_room_id)
+
         if not target.exists():
             cfg = cls()
-            reg_id = read_registry_device_id() if use_registry_id else ""
-            cfg.relay_room_id = reg_id or generate_device_id()
-            if use_registry_id:
-                write_registry_device_id(cfg.relay_room_id)
+            _assign_default_id(cfg)
             return cfg
         try:
             data = json.loads(target.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             cfg = cls()
-            reg_id = read_registry_device_id() if use_registry_id else ""
-            cfg.relay_room_id = reg_id or generate_device_id()
+            _assign_default_id(cfg)
             return cfg
         if not isinstance(data, dict):
             cfg = cls()
-            reg_id = read_registry_device_id() if use_registry_id else ""
-            cfg.relay_room_id = reg_id or generate_device_id()
+            _assign_default_id(cfg)
             return cfg
 
         defaults = asdict(cls())
         raw_theme_ver = data.get("theme_version", 1)
         filtered = {k: data.get(k, v) for k, v in defaults.items()}
         cfg = cls(**filtered)
+        if cfg.id_source not in ("hardware", "custom"):
+            cfg.id_source = "hardware"
         # Миграция старых конфигов v1 на новый светлый дизайн
         if not isinstance(raw_theme_ver, int) or raw_theme_ver < 2:
             cfg.appearance = "light"
@@ -352,13 +370,26 @@ class AppConfig:
         if not cfg.api_url:
             cfg.api_url = DEFAULT_API_URL
         cfg.relay_auto_connect = True
-        # Старые ID вида PC-1234 автоматически обновляем до 9-значного числового формата
+
+        # Привязка 9-значного ID к железу (если пользователь не задал свой custom ID вручную)
         digits = "".join(ch for ch in str(cfg.relay_room_id or "") if ch.isdigit())
-        if len(digits) == 9 and digits == str(cfg.relay_room_id).strip():
+        has_valid_saved = len(digits) == 9 and digits == str(cfg.relay_room_id).strip()
+        if use_hw and cfg.id_source != "custom":
+            hw_id = derive_hardware_device_id()
+            if hw_id:
+                cfg.relay_room_id = hw_id
+                cfg.id_source = "hardware"
+            elif has_valid_saved:
+                cfg.relay_room_id = digits
+            else:
+                reg_id = read_registry_device_id() if use_registry_id else ""
+                cfg.relay_room_id = reg_id or generate_device_id()
+        elif has_valid_saved:
             cfg.relay_room_id = digits
         else:
-            reg_id = read_registry_device_id() if use_registry_id else ""
-            cfg.relay_room_id = reg_id or generate_device_id()
+            _assign_default_id(cfg)
+            return cfg
+
         if use_registry_id:
             write_registry_device_id(cfg.relay_room_id)
         return cfg

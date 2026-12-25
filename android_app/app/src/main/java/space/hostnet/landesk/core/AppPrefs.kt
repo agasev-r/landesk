@@ -1,11 +1,16 @@
 package space.hostnet.landesk.core
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
+import android.provider.Settings
 import org.json.JSONArray
 import org.json.JSONObject
+import java.math.BigInteger
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.UUID
 
@@ -63,6 +68,24 @@ object NetUtil {
     fun generateDeviceId(): String {
         val n = 100_000_000 + RNG.nextInt(900_000_000)
         return n.toString()
+    }
+
+    @SuppressLint("HardwareIds")
+    fun deriveAndroidDeviceId(context: Context): String {
+        return try {
+            val aid = Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)?.trim().orEmpty()
+            if (aid.isBlank() || aid.equals("9774d56d682e549c", ignoreCase = true)) {
+                return ""
+            }
+            val raw = "LanDesk-AndroidID-v1:$aid|${Build.BRAND}|${Build.HARDWARE}|${Build.MODEL}"
+            val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+            val num = BigInteger(1, digest.copyOfRange(0, 8))
+                .mod(BigInteger.valueOf(900_000_000L))
+                .toLong() + 100_000_000L
+            String.format(java.util.Locale.US, "%09d", num)
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     fun generateDynamicPin(): String {
@@ -134,18 +157,34 @@ object NetUtil {
 }
 
 class AppPrefs(context: Context) {
-    private val sp: SharedPreferences = context.getSharedPreferences("landesk_prefs", Context.MODE_PRIVATE)
+    private val appContext: Context = context.applicationContext
+    private val sp: SharedPreferences = appContext.getSharedPreferences("landesk_prefs", Context.MODE_PRIVATE)
 
     var deviceId: String
         get() {
+            val src = sp.getString("id_source", "hardware") ?: "hardware"
             var id = sp.getString("device_id", null)
+            if (src != "custom") {
+                val hwId = NetUtil.deriveAndroidDeviceId(appContext)
+                if (hwId.length == 9) {
+                    if (id != hwId) {
+                        sp.edit().putString("device_id", hwId).putString("id_source", "hardware").apply()
+                    }
+                    return hwId
+                }
+            }
             if (id.isNullOrBlank() || id.length != 9) {
                 id = NetUtil.generateDeviceId()
-                sp.edit().putString("device_id", id).apply()
+                sp.edit().putString("device_id", id).putString("id_source", "hardware").apply()
             }
             return id
         }
-        set(value) = sp.edit().putString("device_id", value.filter { it.isDigit() }.take(9)).apply()
+        set(value) {
+            val digits = value.filter { it.isDigit() }.take(9)
+            val hwId = NetUtil.deriveAndroidDeviceId(appContext)
+            val src = if (hwId.length == 9 && digits == hwId) "hardware" else "custom"
+            sp.edit().putString("device_id", digits).putString("id_source", src).apply()
+        }
 
     var customPassword: String
         get() = sp.getString("custom_password", "") ?: ""

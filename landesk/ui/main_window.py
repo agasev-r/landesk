@@ -22,6 +22,7 @@ from ..autostart import is_autostart_enabled, set_autostart
 from ..client import AuthError, RemoteClient
 from ..cloud_contacts import CloudApiClient, CloudApiError, CloudContactManager
 from ..config import AppConfig, SecretBox, generate_device_id, get_data_dir
+from ..hardware_id import derive_hardware_device_id
 from ..contacts import Contact, ContactManager, HistoryEntry
 from ..i18n import get_language, set_language, t
 from ..input_ctrl import set_clipboard_text
@@ -151,12 +152,14 @@ class SettingsDialog(ctk.CTkToplevel):
         ctk.CTkLabel(form, text=t("set_conn_section"), font=theme.font_body(11, bold=True), text_color=theme.RELAY_TEXT).pack(anchor="w", padx=6, pady=(0, 6))
 
         room_row = ctk.CTkFrame(form, fg_color="transparent")
-        room_row.pack(fill="x", padx=6, pady=(2, 6))
+        room_row.pack(fill="x", padx=6, pady=(2, 2))
         ctk.CTkLabel(room_row, text=t("set_my_id"), font=theme.font_body(12), text_color=theme.TEXT_SECONDARY).pack(side="left")
-        ctk.CTkButton(room_row, text=t("btn_new_pin"), width=78, height=30, **theme.secondary_btn_style(), font=theme.font_body(11), command=self._gen_new_id).pack(side="right", padx=(6, 0))
+        ctk.CTkButton(room_row, text=t("btn_hw_id"), width=82, height=30, **theme.secondary_btn_style(), font=theme.font_body(11), command=self._reset_hw_id).pack(side="right", padx=(6, 0))
         self.relay_room_entry = ctk.CTkEntry(room_row, width=130, height=32, **theme.entry_style())
         self.relay_room_entry.insert(0, cfg.relay_room_id)
         self.relay_room_entry.pack(side="right")
+
+        ctk.CTkLabel(form, text=t("set_my_id_hw_hint"), font=theme.font_body(10), text_color=theme.TEXT_MUTED, wraplength=410, justify="left").pack(anchor="w", padx=6, pady=(0, 6))
 
         ping_row = ctk.CTkFrame(form, fg_color="transparent")
         ping_row.pack(fill="x", padx=6, pady=(2, 6))
@@ -200,9 +203,9 @@ class SettingsDialog(ctk.CTkToplevel):
         self.bind("<Escape>", lambda _e: self.destroy())
         self.wait_window(self)
 
-    def _gen_new_id(self) -> None:
+    def _reset_hw_id(self) -> None:
         self.relay_room_entry.delete(0, "end")
-        self.relay_room_entry.insert(0, generate_device_id())
+        self.relay_room_entry.insert(0, derive_hardware_device_id() or generate_device_id())
 
     def _test_relay_ping(self) -> None:
         url = (self._app.config.relay_url or DEFAULT_RELAY_URL).strip()
@@ -258,6 +261,8 @@ class SettingsDialog(ctk.CTkToplevel):
         cfg.autostart = new_autostart
         cfg.autostart_mode = new_autostart_mode
         cfg.relay_room_id = raw_room
+        hw_id = derive_hardware_device_id()
+        cfg.id_source = "hardware" if (hw_id and raw_room == hw_id) else "custom"
         cfg.relay_auto_connect = True
         cfg.save(self._app._data_dir / "config.json", sync_registry_id=(self._app._data_dir == get_data_dir()))
 

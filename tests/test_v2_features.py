@@ -1622,4 +1622,53 @@ def test_web_site_external_relay_proxy_online_block_and_web_relay(tmp_path: Path
         mock.server_close()
 
 
+def test_hardware_device_id_deterministic_across_os_reinstall(tmp_path: Path):
+    """9-значний ID прив'язаний до заліза (HDD/NVMe/SMBIOS) і не змінюється після повної переустановки ОС."""
+    from landesk.hardware_id import (
+        derive_hardware_device_id,
+        get_hardware_fingerprint,
+        is_valid_hw_serial,
+    )
+
+    for bad in ("", "   ", "00000000", "FFFFFFFF", "Default string", "To be filled by O.E.M.", "123456789"):
+        assert is_valid_hw_serial(bad) is False
+    assert is_valid_hw_serial("D8E107990C7C00019334") is True
+
+    fp = get_hardware_fingerprint()
+    assert fp.startswith(("DISK:", "UUID:", "BOARD:", "MID:")), f"Unexpected fp: {fp!r}"
+
+    id1 = derive_hardware_device_id()
+    id2 = derive_hardware_device_id()
+    assert len(id1) == 9 and id1.isdigit() and 100_000_000 <= int(id1) <= 999_999_999
+    assert id1 == id2
+
+    other_id = derive_hardware_device_id("DISK:OTHER-SERIAL-XYZ999")
+    assert len(other_id) == 9 and other_id.isdigit()
+    assert other_id != id1
+
+    # Симулюємо дві абсолютно чисті установки (ніби ОС повністю перевстановили)
+    cfg1 = AppConfig.load(tmp_path / "fresh1" / "config.json", use_hardware_id=True)
+    cfg2 = AppConfig.load(tmp_path / "fresh2" / "config.json", use_hardware_id=True)
+    assert cfg1.relay_room_id == id1
+    assert cfg2.relay_room_id == id1
+    assert cfg1.id_source == "hardware"
+
+    # Апгрейд старого конфігу з випадковим ID -> оновлюється на апаратний ID
+    legacy_path = tmp_path / "legacy" / "config.json"
+    legacy_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_path.write_text(json.dumps({"relay_room_id": "111222333"}), encoding="utf-8")
+    upgraded = AppConfig.load(legacy_path, use_hardware_id=True)
+    assert upgraded.relay_room_id == id1
+    assert upgraded.id_source == "hardware"
+
+    # Явно задане користувачем custom ID зберігається
+    custom_path = tmp_path / "custom" / "config.json"
+    custom = AppConfig(relay_room_id="987654321", id_source="custom")
+    custom.save(custom_path)
+    reloaded = AppConfig.load(custom_path, use_hardware_id=True)
+    assert reloaded.relay_room_id == "987654321"
+    assert reloaded.id_source == "custom"
+
+
+
 
