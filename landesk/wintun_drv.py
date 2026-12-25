@@ -9,6 +9,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -78,13 +79,24 @@ def _run_net_cmd(args: List[str], timeout: float = 8.0) -> Tuple[int, str]:
         return -1, str(exc)
 
 
+def set_adapter_dns(adapter_name: str, dns_ip: str) -> bool:
+    """Назначает статический DNS на адаптер Wintun (только после успешного bind прокси)."""
+    if sys.platform != "win32" or not dns_ip:
+        return False
+    rc, _ = _run_net_cmd(
+        ["netsh", "interface", "ip", "set", "dns", f"name={adapter_name}", "source=static", f"addr={dns_ip}", "register=none", "validate=no"]
+    )
+    return rc == 0
+
+
 def configure_adapter_ip(
     adapter_name: str,
     virtual_ip: str,
     prefix: int = 10,
-    dns_ip: Optional[str] = "100.64.0.1",
+    dns_ip: Optional[str] = None,
+    mtu: int = 1380,
 ) -> Tuple[bool, str]:
-    """Назначает постоянный IP 100.64.x.y/10 и локальный FQDN DNS на адаптер Wintun."""
+    """Назначает постоянный IP 100.64.x.y/10, MTU 1380 и (опционально) DNS на адаптер Wintun."""
     if sys.platform != "win32":
         return False, "Wintun is supported on Windows only"
     netmask = str(ipaddress.IPv4Network(f"0.0.0.0/{prefix}", strict=False).netmask)
@@ -93,11 +105,84 @@ def configure_adapter_ip(
     )
     if rc != 0:
         return False, out or f"netsh set address failed ({rc})"
-    if dns_ip:
+    if mtu and int(mtu) >= 576:
         _run_net_cmd(
-            ["netsh", "interface", "ip", "set", "dns", f"name={adapter_name}", "source=static", f"addr={dns_ip}", "register=none", "validate=no"]
+            ["netsh", "interface", "ipv4", "set", "subinterface", adapter_name, f"mtu={int(mtu)}", "store=active"]
         )
+    if dns_ip:
+        set_adapter_dns(adapter_name, dns_ip)
     return True, ""
+
+
+def configure_gateway_nat(
+    adapter_name: str,
+    phys_if_index: Optional[int] = None,
+    cidr: str = "100.64.0.0/10",
+) -> Tuple[bool, str]:
+    """Включает IPv4 Forwarding, WinNAT и правило брандмауэра для Exit Node на Windows."""
+    if sys.platform != "win32":
+        return False, "Gateway NAT is supported on Windows only"
+    safe_adapter = str(adapter_name).replace("'", "''")
+    safe_cidr = str(cidr).replace("'", "''")
+    phys_val = int(phys_if_index) if phys_if_index and int(phys_if_index) > 0 else 0
+    ps_script = f"""
+$ErrorActionPreference = 'Continue'
+$adapter = '{safe_adapter}'
+$cidr = '{safe_cidr}'
+$physIf = {phys_val}
+$notes = @()
+
+Set-NetIPInterface -InterfaceAlias $adapter -AddressFamily IPv4 -Forwarding Enabled -ErrorAction SilentlyContinue
+if ($physIf -gt 0) {{
+    Set-NetIPInterface -InterfaceIndex $physIf -AddressFamily IPv4 -Forwarding Enabled -ErrorAction SilentlyContinue
+}} else {{
+    Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | ForEach-Object {{
+        Set-NetIPInterface -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -Forwarding Enabled -ErrorAction SilentlyContinue
+    }}
+}}
+$notes += 'IPForward=ON'
+
+$nats = @(Get-NetNat -ErrorAction SilentlyContinue)
+$hasOurs = $false
+foreach ($n in $nats) {{
+    if ($n.InternalIPInterfaceAddressPrefix -eq $cidr) {{
+        $hasOurs = $true
+        $notes += ('NAT=' + $n.Name)
+        break
+    }}
+}}
+if (-not $hasOurs) {{
+    if ($nats.Count -eq 0) {{
+        try {{
+            New-NetNat -Name 'LanRelayNAT' -InternalIPInterfaceAddressPrefix $cidr -ErrorAction Stop | Out-Null
+            $notes += 'NAT=LanRelayNAT(created)'
+        }} catch {{
+            Write-Output ('FAIL: ' + $_.Exception.Message)
+            exit 2
+        }}
+    }} else {{
+        $existing = ($nats | ForEach-Object {{ $_.Name + ':' + $_.InternalIPInterfaceAddressPrefix }}) -join ','
+        Write-Output ('FAIL: Existing NetNat conflict (' + $existing + ')')
+        exit 3
+    }}
+}}
+
+$fwCheck = netsh advfirewall firewall show rule name="LanRelay Gateway Transit" 2>&1
+if ($LASTEXITCODE -ne 0) {{
+    netsh advfirewall firewall add rule name="LanRelay Gateway Transit" dir=in action=allow remoteip=$cidr profile=any | Out-Null
+    $notes += 'FW=created'
+}} else {{
+    $notes += 'FW=ok'
+}}
+Write-Output ('OK: ' + ($notes -join ', '))
+"""
+    rc, out = _run_net_cmd(
+        ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+        timeout=20.0,
+    )
+    if rc == 0 and "OK:" in out:
+        return True, out.strip()
+    return False, out or f"configure_gateway_nat failed ({rc})"
 
 
 def apply_route(prefix_cidr: str, next_hop_ip: str, metric: int = 20) -> bool:
@@ -144,6 +229,7 @@ class WintunAdapter:
     def __init__(self, name: str = "LanDesk LanRelay", tunnel_type: str = "LanRelay") -> None:
         self.name = name
         self.tunnel_type = tunnel_type
+        self._lock = threading.RLock()
         self._dll = None
         self._adapter = None
         self._session = None
@@ -204,48 +290,59 @@ class WintunAdapter:
         self._active = True
 
     def read_packet(self, timeout_ms: int = 200) -> Optional[bytes]:
-        if not self.is_active:
-            return None
-        pkt_size = wintypes.DWORD(0)
-        ptr = self._dll.WintunReceivePacket(self._session, ctypes.byref(pkt_size))
-        if ptr:
-            try:
-                return ctypes.string_at(ptr, pkt_size.value)
-            finally:
-                self._dll.WintunReleaseReceivePacket(self._session, ptr)
-        if self._read_event and timeout_ms > 0:
-            ctypes.windll.kernel32.WaitForSingleObject(self._read_event, wintypes.DWORD(timeout_ms))
+        with self._lock:
+            if not self.is_active:
+                return None
+            dll = self._dll
+            session = self._session
+            read_event = self._read_event
             pkt_size = wintypes.DWORD(0)
-            ptr = self._dll.WintunReceivePacket(self._session, ctypes.byref(pkt_size))
+            ptr = dll.WintunReceivePacket(session, ctypes.byref(pkt_size))
             if ptr:
                 try:
                     return ctypes.string_at(ptr, pkt_size.value)
                 finally:
-                    self._dll.WintunReleaseReceivePacket(self._session, ptr)
+                    dll.WintunReleaseReceivePacket(session, ptr)
+        if read_event and timeout_ms > 0:
+            ctypes.windll.kernel32.WaitForSingleObject(read_event, wintypes.DWORD(timeout_ms))
+            with self._lock:
+                if not self.is_active:
+                    return None
+                pkt_size = wintypes.DWORD(0)
+                ptr = self._dll.WintunReceivePacket(self._session, ctypes.byref(pkt_size))
+                if ptr:
+                    try:
+                        return ctypes.string_at(ptr, pkt_size.value)
+                    finally:
+                        self._dll.WintunReleaseReceivePacket(self._session, ptr)
         return None
 
     def write_packet(self, data: bytes) -> bool:
-        if not self.is_active or not data:
+        if not data:
             return False
-        ptr = self._dll.WintunAllocateSendPacket(self._session, wintypes.DWORD(len(data)))
-        if not ptr:
-            return False
-        ctypes.memmove(ptr, data, len(data))
-        self._dll.WintunSendPacket(self._session, ptr)
-        return True
+        with self._lock:
+            if not self.is_active:
+                return False
+            ptr = self._dll.WintunAllocateSendPacket(self._session, wintypes.DWORD(len(data)))
+            if not ptr:
+                return False
+            ctypes.memmove(ptr, data, len(data))
+            self._dll.WintunSendPacket(self._session, ptr)
+            return True
 
     def close(self) -> None:
-        self._active = False
-        if self._dll and self._session:
-            try:
-                self._dll.WintunEndSession(self._session)
-            except Exception:
-                pass
-            self._session = None
-        if self._dll and self._adapter:
-            try:
-                self._dll.WintunCloseAdapter(self._adapter)
-            except Exception:
-                pass
-            self._adapter = None
-        self._read_event = None
+        with self._lock:
+            self._active = False
+            if self._dll and self._session:
+                try:
+                    self._dll.WintunEndSession(self._session)
+                except Exception:
+                    pass
+                self._session = None
+            if self._dll and self._adapter:
+                try:
+                    self._dll.WintunCloseAdapter(self._adapter)
+                except Exception:
+                    pass
+                self._adapter = None
+            self._read_event = None

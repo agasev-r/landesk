@@ -210,15 +210,25 @@ func (h *RelayHub) IsRoomOnline(roomID string) bool {
 	if h.store.IsBlocked(roomID) {
 		return false
 	}
+	ttl := time.Duration(h.cfg.RoomTTLSec) * time.Second
 	h.mu.RLock()
 	rs, ok := h.rooms[roomID]
-	if !ok {
-		h.mu.RUnlock()
-		return false
+	var hb time.Time
+	if ok {
+		hb = rs.LastHeartbeat
 	}
-	hb := rs.LastHeartbeat
 	h.mu.RUnlock()
-	return time.Since(hb) <= time.Duration(h.cfg.RoomTTLSec)*time.Second
+	if ok && time.Since(hb) <= ttl {
+		return true
+	}
+	// Standalone LanRelay.exe and Android LanRelay.apk stay online via /lanrelay/device/{id}/key and UDP STUN.
+	if dev, dok := h.store.GetDevice(roomID); dok {
+		cutoff := time.Now().Unix() - int64(h.cfg.RoomTTLSec)
+		if dev.LastSeen >= cutoff || dev.UDPSeenAt >= cutoff {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *RelayHub) SetBlocked(deviceID string, blocked bool) {
@@ -832,17 +842,27 @@ func (h *RelayHub) handleAdminDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *RelayHub) handleAdminStats(w http.ResponseWriter, r *http.Request) {
+	seenOnline := make(map[string]bool)
 	h.mu.RLock()
 	rooms := len(h.rooms)
-	online := 0
-	cutoff := time.Now().Add(-time.Duration(h.cfg.RoomTTLSec) * time.Second)
-	for id, rs := range h.rooms {
-		if rs.LastHeartbeat.After(cutoff) && !h.store.IsBlocked(id) {
-			online++
-		}
+	roomIDs := make([]string, 0, len(h.rooms))
+	for id := range h.rooms {
+		roomIDs = append(roomIDs, id)
 	}
 	sessions := len(h.sessions)
 	h.mu.RUnlock()
+
+	for _, id := range roomIDs {
+		if h.IsRoomOnline(id) {
+			seenOnline[id] = true
+		}
+	}
+	for _, d := range h.store.ListDevices() {
+		if h.IsRoomOnline(d.DeviceID) {
+			seenOnline[d.DeviceID] = true
+		}
+	}
+	online := len(seenOnline)
 
 	devCount, grpCount, blkCount := h.store.Counts()
 	resp := map[string]interface{}{

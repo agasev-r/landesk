@@ -773,3 +773,49 @@ func TestAdminTokenSeparation(t *testing.T) {
 		t.Fatalf("admin devices via X-Admin-Token failed: %d %s", code, resp)
 	}
 }
+
+func TestStandaloneLanRelayOnlineStatus(t *testing.T) {
+	store, err := NewLanRelayStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientTok := "client-tok"
+	adminTok := "admin-tok"
+	hub := NewRelayHub(Config{
+		RelayToken:    clientTok,
+		AdminToken:    adminTok,
+		RoomTTLSec:    45,
+		SessionTTLSec: 120,
+	}, store)
+	mux := http.NewServeMux()
+	hub.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Device registers only via /lanrelay/device/{id}/key (no HTTP host_poll)
+	st, body := doReq(t, http.MethodPost, srv.URL+"/lanrelay/device/800000001/key", clientTok, []byte(`{"pub_key":"pk1","hostname":"Phone"}`))
+	if st != http.StatusOK {
+		t.Fatalf("key register failed: %d %s", st, body)
+	}
+	if !hub.IsRoomOnline("800000001") {
+		t.Fatalf("expected standalone LanRelay device to report online")
+	}
+
+	st, sBody := doReq(t, http.MethodGet, srv.URL+"/admin/stats", adminTok, nil)
+	if st != http.StatusOK {
+		t.Fatalf("admin stats failed: %d %s", st, sBody)
+	}
+	var sr struct {
+		OnlineDevices int `json:"online_devices"`
+	}
+	_ = json.Unmarshal(sBody, &sr)
+	if sr.OnlineDevices != 1 {
+		t.Fatalf("expected online_devices=1, got %d (%s)", sr.OnlineDevices, sBody)
+	}
+
+	// Blocking must immediately make it offline
+	hub.SetBlocked("800000001", true)
+	if hub.IsRoomOnline("800000001") {
+		t.Fatalf("blocked device must not be online")
+	}
+}

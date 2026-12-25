@@ -31,9 +31,23 @@ from .wintun_drv import (
     apply_route,
     bind_socket_to_interface,
     configure_adapter_ip,
+    configure_gateway_nat,
     get_physical_interface_index,
     remove_route,
+    set_adapter_dns,
 )
+
+
+def _is_lanrelay_ip(ip_str: str) -> bool:
+    """Точная проверка принадлежности IPv4-адреса пулу RFC 6598 (100.64.0.0/10)."""
+    parts = (ip_str or "").strip().split(".")
+    if len(parts) != 4:
+        return False
+    try:
+        b0, b1, b2, b3 = (int(p) for p in parts)
+    except ValueError:
+        return False
+    return b0 == 100 and 64 <= b1 <= 127 and 0 <= b2 <= 255 and 0 <= b3 <= 255
 
 UDP_MAGIC = b"LDR1"
 UDP_TYPE_REGISTER = 0x01
@@ -226,6 +240,7 @@ class LanRelaySnapshot:
     vrf_routes: List[Dict] = field(default_factory=list)
     bypass_domains: List[str] = field(default_factory=lambda: list(DEFAULT_BYPASS_DOMAINS))
     udp_endpoint: str = ""
+    nat_status: str = ""
     fw_stats: Dict = field(default_factory=dict)
 
 
@@ -279,6 +294,7 @@ class LanRelayAgent:
                 vrf_routes=list(self._snap.vrf_routes),
                 bypass_domains=list(self._snap.bypass_domains),
                 udp_endpoint=self._snap.udp_endpoint,
+                nat_status=self._snap.nat_status,
                 fw_stats=self.firewall.stats(),
             )
 
@@ -311,6 +327,18 @@ class LanRelayAgent:
 
     def set_gateway(self, enabled: bool) -> None:
         self.is_gateway = bool(enabled)
+        if self.is_gateway and self._adapter is not None and self._adapter.is_active:
+            adapter_name = self._adapter.name
+            phys_if = self._phys_if
+
+            def _enable_nat() -> None:
+                _ok, msg = configure_gateway_nat(adapter_name, phys_if)
+                with self._lock:
+                    self._snap.nat_status = msg
+                self.refresh_now()
+
+            threading.Thread(target=_enable_nat, daemon=True).start()
+            return
         threading.Thread(target=self.refresh_now, daemon=True).start()
 
     def refresh_now(self) -> LanRelaySnapshot:
@@ -451,22 +479,31 @@ class LanRelayAgent:
             self._ensure_udp_stun()
             adapter = WintunAdapter()
             adapter.open()
-            ok, err = configure_adapter_ip(adapter.name, snap.virtual_ip, prefix=10, dns_ip="100.64.0.1")
+            ok, err = configure_adapter_ip(adapter.name, snap.virtual_ip, prefix=10, dns_ip=None, mtu=1380)
             if not ok:
                 adapter.close()
                 raise WintunError(err)
 
-            dns_proxy = FqdnDnsProxy(
-                router=self.router,
-                listen_host="100.64.0.1",
-                listen_port=53,
-                physical_if_index=self._phys_if,
-                on_route_discovered=self._on_dns_route,
-            )
-            try:
-                dns_proxy.start()
-            except OSError:
-                dns_proxy = None
+            dns_proxy = None
+            has_domain_routes = any(str(rt.get("kind") or "").lower() == "domain" for rt in snap.vrf_routes)
+            if has_domain_routes:
+                cand = FqdnDnsProxy(
+                    router=self.router,
+                    listen_host=snap.virtual_ip,
+                    listen_port=53,
+                    physical_if_index=self._phys_if,
+                    on_route_discovered=self._on_dns_route,
+                )
+                try:
+                    cand.start()
+                    dns_proxy = cand
+                    set_adapter_dns(adapter.name, snap.virtual_ip)
+                except OSError:
+                    dns_proxy = None
+
+            nat_msg = ""
+            if self.is_gateway:
+                _nat_ok, nat_msg = configure_gateway_nat(adapter.name, self._phys_if)
 
             self._tunnel_stop.clear()
             self._adapter = adapter
@@ -480,6 +517,7 @@ class LanRelayAgent:
             with self._lock:
                 self._snap.tunnel_state = "active"
                 self._snap.last_error = ""
+                self._snap.nat_status = nat_msg
             self._reconcile_subnet_routes()
             self._emit()
             return True, ""
@@ -499,12 +537,14 @@ class LanRelayAgent:
         for cidr, nh in list(self._applied_routes):
             remove_route(cidr, nh)
         self._applied_routes.clear()
+        threads = list(self._tun_threads)
+        self._tun_threads.clear()
+        for th in threads:
+            if th is not threading.current_thread():
+                th.join(timeout=1.5)
         if self._adapter:
             self._adapter.close()
             self._adapter = None
-        for th in self._tun_threads:
-            th.join(timeout=1.0)
-        self._tun_threads.clear()
         with self._lock:
             if self._snap.tunnel_state != "stopped":
                 self._snap.tunnel_state = "stopped"
@@ -515,13 +555,19 @@ class LanRelayAgent:
             pkt = self._adapter.read_packet(timeout_ms=200)
             if not pkt or len(pkt) < 20 or (pkt[0] >> 4) != 4:
                 continue
-            if not self.firewall.check_packet(pkt, "out"):
+            with self._lock:
+                my_vip = self._snap.virtual_ip
+            if not my_vip:
                 continue
             src_ip = socket.inet_ntoa(pkt[12:16])
             dst_ip = socket.inet_ntoa(pkt[16:20])
+            is_transit_reply = self.is_gateway and (src_ip != my_vip) and _is_lanrelay_ip(dst_ip)
+            if not is_transit_reply and not self.firewall.check_packet(pkt, "out"):
+                continue
+
             # Resolve next-hop for subnet/exit traffic outside 100.64.0.0/10
             next_hop = dst_ip
-            if not dst_ip.startswith("100."):
+            if not _is_lanrelay_ip(dst_ip):
                 dec = self.router.resolve_ip_route(dst_ip)
                 if dec.get("action") != "tunnel" or not dec.get("next_hop"):
                     continue
@@ -533,7 +579,9 @@ class LanRelayAgent:
                 continue
             try:
                 enc = self.crypto.encrypt_for_peer(peer_pub, pkt)
-                hdr = UDP_MAGIC + bytes([UDP_TYPE_RELAY]) + socket.inet_aton(src_ip) + socket.inet_aton(next_hop)
+                # Always put our own virtual IP in the outer LDR1 header so transit replies
+                # (e.g. src=1.1.1.1 -> dst=100.71.x.y) pass relay ACL and decrypt on the peer.
+                hdr = UDP_MAGIC + bytes([UDP_TYPE_RELAY]) + socket.inet_aton(my_vip) + socket.inet_aton(next_hop)
                 self._udp_sock.sendto(hdr + enc, self._udp_addr)
             except Exception:
                 pass
@@ -563,11 +611,16 @@ class LanRelayAgent:
             src_ip = socket.inet_ntoa(data[5:9])
             with self._lock:
                 peer_pub = self._peer_pub_by_ip.get(src_ip)
+                my_vip = self._snap.virtual_ip
             if not peer_pub:
                 continue
             try:
                 plain = self.crypto.decrypt_from_peer(peer_pub, data[13:])
-                if not self.firewall.check_packet(plain, "in"):
+                if len(plain) < 20 or (plain[0] >> 4) != 4:
+                    continue
+                inner_dst = socket.inet_ntoa(plain[16:20])
+                is_transit_req = self.is_gateway and bool(my_vip) and (inner_dst != my_vip)
+                if not is_transit_req and not self.firewall.check_packet(plain, "in"):
                     continue
                 self._adapter.write_packet(plain)
             except Exception:

@@ -2653,6 +2653,122 @@ def test_lanrelay_standalone_window_and_service_paths(tmp_path: Path):
         win.quit_app()
 
 
+def test_lanrelay_gateway_transit_header_and_strict_fw(tmp_path: Path):
+    """Перевіряє коректний outer LDR1 src=my_vip для транзитних відповідей і пропуск транзитних пакетів на шлюзі."""
+    import socket as _sock
+    import threading as _th
+    from landesk.config import SecretBox
+    from landesk.lanrelay import LanRelayAgent, PeerCrypto, UDP_MAGIC, UDP_TYPE_RELAY, _is_lanrelay_ip
+    from landesk.lanrelay_fw import LanRelayFirewall
+
+    assert _is_lanrelay_ip("100.64.0.1") is True
+    assert _is_lanrelay_ip("100.127.255.254") is True
+    assert _is_lanrelay_ip("100.63.255.255") is False
+    assert _is_lanrelay_ip("100.128.0.1") is False
+    assert _is_lanrelay_ip("1.1.1.1") is False
+
+    box = SecretBox(tmp_path / "gw.key")
+    fw = LanRelayFirewall(enabled=True, default_in="deny", allow_icmp=False)  # stealth mode!
+    gw = LanRelayAgent(
+        device_id="679587108",
+        relay_url="https://relay.hostnet.space",
+        token="dummy",
+        secret_box=box,
+        is_gateway=True,
+        firewall=fw,
+    )
+    peer = PeerCrypto()
+    gw_vip = "100.121.175.133"
+    peer_vip = "100.71.74.204"
+    gw._snap.virtual_ip = gw_vip
+    gw._peer_pub_by_ip = {peer_vip: peer.public_key_b64()}
+
+    # 1. Outbound transit reply (src=1.1.1.1 -> dst=100.71.74.204): outer LDR1 header MUST use gw_vip
+    sent = []
+
+    class _FakeSock:
+        def sendto(self, data, addr):
+            sent.append((data, addr))
+            gw._tunnel_stop.set()
+
+    class _FakeAdapterTx:
+        def __init__(self, pkt):
+            self.is_active = True
+            self._pkt = pkt
+            self._done = False
+
+        def read_packet(self, timeout_ms=200):
+            if self._done:
+                return None
+            self._done = True
+            return self._pkt
+
+    def _make_tcp_pkt(src: str, dst: str, sport: int, dport: int, flags: int = 0x12) -> bytes:
+        import struct as _st
+
+        hdr = bytearray(20)
+        hdr[0] = 0x45
+        hdr[9] = 6
+        hdr[12:16] = _sock.inet_aton(src)
+        hdr[16:20] = _sock.inet_aton(dst)
+        tcp = bytearray(20)
+        tcp[0:4] = _st.pack("!HH", sport, dport)
+        tcp[13] = flags
+        return bytes(hdr + tcp)
+
+    reply_pkt = _make_tcp_pkt("1.1.1.1", peer_vip, 443, 55123)
+    gw._udp_sock = _FakeSock()
+    gw._udp_addr = ("127.0.0.1", 5981)
+    gw._adapter = _FakeAdapterTx(reply_pkt)
+    gw._tunnel_stop.clear()
+    gw._tun_to_udp_loop()
+
+    assert len(sent) == 1
+    raw_frame = sent[0][0]
+    assert raw_frame.startswith(UDP_MAGIC) and raw_frame[4] == UDP_TYPE_RELAY
+    outer_src = _sock.inet_ntoa(raw_frame[5:9])
+    outer_dst = _sock.inet_ntoa(raw_frame[9:13])
+    assert outer_src == gw_vip, f"outer_src must be gateway VIP {gw_vip}, got {outer_src}"
+    assert outer_dst == peer_vip
+    decrypted = peer.decrypt_from_peer(gw.crypto.public_key_b64(), raw_frame[13:])
+    assert decrypted == reply_pkt
+
+    # 2. Inbound transit request (src=100.71.74.204 -> dst=1.1.1.1): MUST bypass gateway local stealth FW
+    written = []
+
+    class _FakeAdapterRx:
+        def __init__(self):
+            self.is_active = True
+
+        def write_packet(self, pkt):
+            written.append(pkt)
+            gw._tunnel_stop.set()
+            return True
+
+    req_pkt = _make_tcp_pkt(peer_vip, "1.1.1.1", 55123, 443)
+    enc_req = peer.encrypt_for_peer(gw.crypto.public_key_b64(), req_pkt)
+    in_frame = UDP_MAGIC + bytes([UDP_TYPE_RELAY]) + _sock.inet_aton(peer_vip) + _sock.inet_aton(gw_vip) + enc_req
+
+    class _FakeSockRx:
+        def __init__(self, frame):
+            self._frame = frame
+            self._done = False
+
+        def recvfrom(self, _n):
+            if self._done:
+                raise OSError("done")
+            self._done = True
+            return self._frame, ("127.0.0.1", 5981)
+
+    gw._udp_sock = _FakeSockRx(in_frame)
+    gw._adapter = _FakeAdapterRx()
+    gw._tunnel_stop.clear()
+    gw._udp_to_tun_loop()
+
+    assert written == [req_pkt]
+
+
+
 
 
 
