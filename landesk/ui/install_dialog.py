@@ -252,6 +252,12 @@ class InstallDialog(ctk.CTkToplevel):
     def _do_uninstall(self) -> None:
         if not messagebox.askyesno(t("install_title"), t("uninstall_ask"), parent=self):
             return
+        try:
+            agent = getattr(self.master, "lanrelay_agent", None)
+            if agent is not None:
+                agent.stop()
+        except Exception:
+            pass
         uninstall_application()
         if self._on_changed:
             try:

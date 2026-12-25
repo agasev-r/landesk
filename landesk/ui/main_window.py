@@ -489,6 +489,30 @@ class MainWindow(ctk.CTk):
         self.after(150, self._poll_wake)
         if not self._client_only and self.config.get_cloud_token(self.secret_box):
             self.after(450, self._restore_cloud_session_async)
+        self.after(5000, self._check_update_async)
+
+    def _check_update_async(self) -> None:
+        if getattr(self, "_quitting", False) or not self.winfo_exists():
+            return
+        app_key = "landesk_client" if self._client_only else "landesk"
+
+        def _worker() -> None:
+            try:
+                from ..updater import check_for_update
+
+                info = check_for_update(app_key, __version__)
+                if info is not None and not getattr(self, "_quitting", False):
+                    def _prompt() -> None:
+                        if self.winfo_exists() and not getattr(self, "_quitting", False):
+                            from .update_dialog import UpdateDialog
+
+                            UpdateDialog(self, info, icon_name="landesk")
+
+                    self.after(0, _prompt)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="LanDesk-AutoUpdateCheck").start()
 
     def _window_title(self) -> str:
         return t("client_app_title", version=__version__) if self._client_only else t("app_title", version=__version__)

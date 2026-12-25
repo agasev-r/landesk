@@ -218,14 +218,99 @@ def install_windows_service(exe_path: Path, *, service_name: str = SERVICE_NAME)
     )
 
 
-def uninstall_windows_service(service_name: str = SERVICE_NAME) -> None:
+def _query_service_bin_path(service_name: str) -> Optional[Path]:
     if sys.platform != "win32":
-        return
-    if not is_service_installed(service_name):
-        return
+        return None
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    subprocess.run(["sc.exe", "stop", service_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creationflags)
-    subprocess.run(["sc.exe", "delete", service_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creationflags)
+    try:
+        res = subprocess.run(
+            ["sc.exe", "qc", service_name],
+            capture_output=True,
+            text=True,
+            encoding="oem",
+            errors="replace",
+            creationflags=creationflags,
+        )
+        for line in (res.stdout or "").splitlines():
+            if "BINARY_PATH_NAME" in line and ":" in line:
+                raw = line.split(":", 1)[1].strip()
+                if raw.startswith('"'):
+                    exe_str = raw.split('"', 2)[1]
+                else:
+                    exe_str = raw.split()[0]
+                if exe_str:
+                    return Path(exe_str)
+    except Exception:
+        pass
+    return None
+
+
+def stop_and_delete_service(service_name: str, wait_sec: float = 8.0) -> bool:
+    """Останавливает службу Windows, дожидается завершения, убивает зависший процесс и удаляет службу."""
+    if sys.platform != "win32" or not is_service_installed(service_name):
+        return False
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    old_bin = _query_service_bin_path(service_name)
+    try:
+        subprocess.run(["sc.exe", "stop", service_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creationflags)
+    except Exception:
+        pass
+    deadline = time.monotonic() + max(1.0, float(wait_sec))
+    while time.monotonic() < deadline:
+        if not is_service_running(service_name):
+            break
+        time.sleep(0.4)
+    if old_bin is not None:
+        try:
+            _terminate_processes_using_exe(old_bin)
+        except Exception:
+            pass
+    try:
+        res = subprocess.run(["sc.exe", "delete", service_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creationflags)
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def cleanup_lanrelay_artifacts() -> None:
+    """Удаляет временные файлы статуса служб и пробует отключить адаптер LanRelay (best-effort)."""
+    if sys.platform == "win32":
+        programdata = Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData")
+        for rel in (("LanRelay", "service_status.json"), ("LanDesk", "service_status.json")):
+            p = programdata / rel[0] / rel[1]
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            subprocess.run(
+                ["netsh", "interface", "set", "interface", "LanRelay", "admin=disabled"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creationflags,
+                timeout=6,
+            )
+        except Exception:
+            pass
+
+
+def launch_elevated_uninstall(script_name: str = "main.py") -> bool:
+    """Перезапускает текущий EXE с запросом UAC для полного удаления служб и Program Files."""
+    if sys.platform != "win32":
+        return False
+    exe = str(Path(sys.executable).resolve())
+    if getattr(sys, "frozen", False):
+        params = "--uninstall"
+    else:
+        script = str(Path(__file__).resolve().parent.parent / script_name)
+        params = subprocess.list2cmdline([script, "--uninstall"])
+    ok, rc = run_elevated_and_wait(exe, params)
+    return bool(ok and rc == 0)
+
+
+def uninstall_windows_service(service_name: str = SERVICE_NAME) -> None:
+    stop_and_delete_service(service_name)
 
 
 def run_elevated_and_wait(exe: str, params: str, timeout_ms: int = 120000) -> tuple[bool, int]:
@@ -613,17 +698,69 @@ def install_application(
     return install_dir
 
 
+def _schedule_remove_dir(install_dir: Path) -> None:
+    if not install_dir.exists():
+        return
+    is_current = False
+    try:
+        is_current = getattr(sys, "frozen", False) and Path(sys.executable).resolve().parent == install_dir.resolve()
+    except OSError:
+        pass
+    if is_current:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.Popen(
+            ["cmd", "/c", f'ping 127.0.0.1 -n 3 >nul & rmdir /s /q "{install_dir}"'],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+        )
+    else:
+        shutil.rmtree(install_dir, ignore_errors=True)
+
+
 def uninstall_application() -> None:
-    """Удаляет ярлыки, автозапуск, службу (если есть права), записи в реестре и папку установки."""
+    """Удаляет ярлыки, автозапуск, обе службы (LanDeskService + LanRelayService), адаптер, реестр и папки установки."""
     if sys.platform != "win32":
         return
 
     import winreg
 
+    pf_dir = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
+    lr_landesk_exe = pf_dir / "LanRelay" / f"{APP_NAME}.exe"
+
+    needs_elevated = (
+        is_service_installed(SERVICE_NAME)
+        or is_service_installed("LanRelayService")
+        or get_all_users_install_dir().exists()
+        or lr_landesk_exe.exists()
+    )
+    if not is_user_admin() and needs_elevated:
+        launch_elevated_uninstall("main.py")
+
     roots = [winreg.HKEY_CURRENT_USER]
     if is_user_admin():
         roots.append(winreg.HKEY_LOCAL_MACHINE)
-        uninstall_windows_service()
+        stop_and_delete_service(SERVICE_NAME)
+        stop_and_delete_service("LanRelayService")
+        cleanup_lanrelay_artifacts()
+        for exe_name in (f"{APP_NAME}.exe", f"{APP_NAME}Client.exe"):
+            _terminate_processes_using_exe(get_all_users_install_dir() / exe_name)
+        if lr_landesk_exe.exists():
+            _terminate_processes_using_exe(lr_landesk_exe)
+            try:
+                lr_landesk_exe.unlink(missing_ok=True)
+            except OSError:
+                pass
+            lr_dir = lr_landesk_exe.parent
+            if lr_dir.exists() and not (lr_dir / "LanRelay.exe").exists():
+                try:
+                    if not any(lr_dir.iterdir()):
+                        lr_dir.rmdir()
+                except OSError:
+                    pass
+    else:
+        for exe_name in (f"{APP_NAME}.exe", f"{APP_NAME}Client.exe"):
+            _terminate_processes_using_exe(get_install_dir() / exe_name)
 
     for root in roots:
         try:
@@ -651,20 +788,4 @@ def uninstall_application() -> None:
         dirs_to_remove.append(get_all_users_install_dir())
 
     for install_dir in dirs_to_remove:
-        if not install_dir.exists():
-            continue
-        is_current = False
-        try:
-            is_current = getattr(sys, "frozen", False) and Path(sys.executable).resolve().parent == install_dir.resolve()
-        except OSError:
-            pass
-        if is_current:
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            subprocess.Popen(
-                ["cmd", "/c", f'ping 127.0.0.1 -n 3 >nul & rmdir /s /q "{install_dir}"'],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=creationflags,
-            )
-        else:
-            shutil.rmtree(install_dir, ignore_errors=True)
+        _schedule_remove_dir(install_dir)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
@@ -117,6 +118,7 @@ type LanRelayStore struct {
 	groups     map[string]*Group
 	joinIdx    map[string]string
 	vpnClients map[string]*VPNClient
+	dirty      bool
 }
 
 func normalizeDistance(d int) int {
@@ -212,7 +214,45 @@ func (s *LanRelayStore) saveLocked() error {
 func (s *LanRelayStore) SaveNow() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.saveLocked()
+	err := s.saveLocked()
+	if err == nil {
+		s.dirty = false
+	}
+	return err
+}
+
+func (s *LanRelayStore) markDirtyLocked() {
+	s.dirty = true
+}
+
+func (s *LanRelayStore) FlushIfDirty() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.dirty {
+		return nil
+	}
+	err := s.saveLocked()
+	if err == nil {
+		s.dirty = false
+	}
+	return err
+}
+
+func (s *LanRelayStore) RunSaver(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			_ = s.FlushIfDirty()
+			return
+		case <-ticker.C:
+			_ = s.FlushIfDirty()
+		}
+	}
 }
 
 func (s *LanRelayStore) allocateUniqueIPLocked() string {
@@ -293,7 +333,7 @@ func (s *LanRelayStore) UpsertDevice(deviceID, hostname, localIP, clientIP, ver 
 	}
 	d.LastSeen = now
 	if dirty {
-		_ = s.saveLocked()
+		s.markDirtyLocked()
 	}
 	return *d, !ok
 }
@@ -324,7 +364,7 @@ func (s *LanRelayStore) UpdateUDPEndpoint(deviceID, endpoint string) DeviceRecor
 	d.UDPSeenAt = now
 	d.LastSeen = now
 	if dirty {
-		_ = s.saveLocked()
+		s.markDirtyLocked()
 	}
 	return *d
 }
@@ -439,7 +479,7 @@ func (s *LanRelayStore) SetDeviceKey(deviceID, pubKey, hostname, localIP string,
 	}
 	d.LastSeen = now
 	if dirty {
-		_ = s.saveLocked()
+		s.markDirtyLocked()
 	}
 	return *d, !ok
 }

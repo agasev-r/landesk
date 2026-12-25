@@ -354,23 +354,59 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
                 $pdo->prepare('DELETE FROM admins WHERE id = ?')->execute([$aid]);
                 $flash = 'Адміністратора видалено.';
-            // --- Завантаження EXE ---
+            // --- Завантаження EXE / APK та версійність ---
             } elseif ($act === 'upload_exe' && isset($_FILES['exe_file'])) {
+                $tab = 'settings';
                 $f = $_FILES['exe_file'];
                 if ($f['error'] !== UPLOAD_ERR_OK) {
                     throw new RuntimeException('Помилка завантаження файлу (код ' . $f['error'] . ').');
                 }
-                if (strtolower(pathinfo((string)$f['name'], PATHINFO_EXTENSION)) !== 'exe') {
-                    throw new RuntimeException('Дозволено лише файл .exe.');
+                $pkgMap = [
+                    'landesk' => ['file' => 'LanDesk.exe', 'ext' => 'exe'],
+                    'landesk_client' => ['file' => 'LanDeskClient.exe', 'ext' => 'exe'],
+                    'lanrelay' => ['file' => 'LanRelay.exe', 'ext' => 'exe'],
+                    'landesk_apk' => ['file' => 'LanDesk.apk', 'ext' => 'apk'],
+                    'lanrelay_apk' => ['file' => 'LanRelay.apk', 'ext' => 'apk'],
+                ];
+                $pkgKey = (string)($_POST['pkg_key'] ?? 'landesk');
+                if (!isset($pkgMap[$pkgKey])) {
+                    $pkgKey = 'landesk';
+                }
+                $targetFile = $pkgMap[$pkgKey]['file'];
+                $wantExt = $pkgMap[$pkgKey]['ext'];
+                if (strtolower(pathinfo((string)$f['name'], PATHINFO_EXTENSION)) !== $wantExt) {
+                    throw new RuntimeException("Дозволено лише файл .{$wantExt} для {$targetFile}.");
                 }
                 $dlDir = __DIR__ . '/downloads';
                 if (!is_dir($dlDir)) {
                     @mkdir($dlDir, 0755, true);
                 }
-                if (!move_uploaded_file((string)$f['tmp_name'], $dlDir . '/LanDesk.exe')) {
-                    throw new RuntimeException('Не вдалося зберегти downloads/LanDesk.exe.');
+                $destPath = $dlDir . '/' . $targetFile;
+                if (!move_uploaded_file((string)$f['tmp_name'], $destPath)) {
+                    throw new RuntimeException("Не вдалося зберегти downloads/{$targetFile}.");
                 }
-                $flash = 'Файл downloads/LanDesk.exe оновлено.';
+                $newVer = ltrim(trim((string)($_POST['pkg_version'] ?? '')), 'vV');
+                $logUk = trim((string)($_POST['changelog_uk'] ?? ''));
+                $logEn = trim((string)($_POST['changelog_en'] ?? ''));
+                if ($newVer !== '') {
+                    $verFile = $dlDir . '/versions.json';
+                    $verData = is_file($verFile) ? (json_decode((string)@file_get_contents($verFile), true) ?: []) : [];
+                    if (!is_array($verData)) $verData = [];
+                    if (!isset($verData['apps']) || !is_array($verData['apps'])) $verData['apps'] = [];
+                    $verData['latest_version'] = $newVer;
+                    $verData['updated_at'] = gmdate('c');
+                    $verData['apps'][$pkgKey] = [
+                        'version' => $newVer,
+                        'file' => $targetFile,
+                        'url' => ld_base_url() . '/downloads/' . $targetFile,
+                        'sha256' => (string)hash_file('sha256', $destPath),
+                        'size' => (int)filesize($destPath),
+                        'changelog_uk' => $logUk !== '' ? $logUk : (string)($verData['apps'][$pkgKey]['changelog_uk'] ?? ''),
+                        'changelog_en' => $logEn !== '' ? $logEn : (string)($verData['apps'][$pkgKey]['changelog_en'] ?? ''),
+                    ];
+                    @file_put_contents($verFile, json_encode($verData, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+                }
+                $flash = "Файл downloads/{$targetFile} оновлено" . ($newVer !== '' ? " (v{$newVer})." : '.');
             } elseif ($act === 'prune_logs') {
                 $del = ld_prune_old_connection_logs($pdo, 30);
                 $flash = "Очищено старих записів історії (> 30 дн.): {$del}.";
@@ -2123,13 +2159,42 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                 </div>
             </div>
             <div class="card">
-                <h3 style="margin-top:0;">Клієнт LanDesk.exe</h3>
-                <p style="font-size:12px;color:var(--text-sec);margin-top:0;">Завантажте зібраний <code>dist\LanDesk.exe</code> — він з’явиться на головній сторінці.</p>
+                <h3 style="margin-top:0;">Оновлення клієнтів та версії</h3>
+                <?php
+                    $vfPath = __DIR__ . '/downloads/versions.json';
+                    $vfData = is_file($vfPath) ? (json_decode((string)@file_get_contents($vfPath), true) ?: []) : [];
+                    $vfApps = isset($vfData['apps']) && is_array($vfData['apps']) ? $vfData['apps'] : [];
+                ?>
+                <?php if (!empty($vfApps)): ?>
+                    <div style="font-size:11.5px;color:var(--text-sec);margin-bottom:8px;" class="mono">
+                        <?php foreach ($vfApps as $vk => $vv): ?>
+                            <div><strong><?= ld_h((string)($vv['file'] ?? $vk)) ?></strong>: v<?= ld_h((string)($vv['version'] ?? '?')) ?></div>
+                        <?php endforeach; ?>
+                    </div>
+                <?php endif; ?>
                 <form method="post" enctype="multipart/form-data">
                     <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
                     <input type="hidden" name="act" value="upload_exe">
-                    <div class="form-group"><input type="file" name="exe_file" accept=".exe" required></div>
-                    <button type="submit" class="btn btn-primary btn-sm">Завантажити .exe</button>
+                    <div class="form-group" style="margin-bottom:6px;">
+                        <select name="pkg_key" style="padding:5px 8px;font-size:12.5px;">
+                            <option value="landesk">LanDesk.exe</option>
+                            <option value="landesk_client">LanDeskClient.exe</option>
+                            <option value="lanrelay">LanRelay.exe</option>
+                            <option value="landesk_apk">LanDesk.apk</option>
+                            <option value="lanrelay_apk">LanRelay.apk</option>
+                        </select>
+                    </div>
+                    <div class="form-group" style="margin-bottom:6px;">
+                        <input type="text" name="pkg_version" value="<?= ld_h((string)($vfData['latest_version'] ?? '2.2.0')) ?>" placeholder="Версія (напр. 2.2.1)" style="padding:5px 8px;font-size:12.5px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:6px;">
+                        <input type="text" name="changelog_uk" placeholder="Опис змін (UA)" style="padding:5px 8px;font-size:12px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:6px;">
+                        <input type="text" name="changelog_en" placeholder="Changelog (EN)" style="padding:5px 8px;font-size:12px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:8px;"><input type="file" name="exe_file" accept=".exe,.apk" required></div>
+                    <button type="submit" class="btn btn-primary btn-sm">Завантажити та оновити версію</button>
                 </form>
             </div>
         </div>

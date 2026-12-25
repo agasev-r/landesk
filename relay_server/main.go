@@ -83,6 +83,7 @@ func main() {
 
 	go telemetry.RunSampler(ctx)
 	go hub.RunGC(ctx)
+	go store.RunSaver(ctx, 5*time.Second)
 
 	udpPlane, err := NewUDPPlane(cfg.ListenUDP, store, hub)
 	if err != nil {
@@ -123,7 +124,7 @@ func main() {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
 	go func() {
-		log.Printf("landesk-relay v3.1 listening HTTP=%s UDP=%s data=%s vpn_bridge=%v", cfg.ListenHTTP, cfg.ListenUDP, cfg.DataDir, cfg.VPNBridgeEnabled)
+		log.Printf("landesk-relay v3.2 listening HTTP=%s UDP=%s data=%s vpn_bridge=%v", cfg.ListenHTTP, cfg.ListenUDP, cfg.DataDir, cfg.VPNBridgeEnabled)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http server error: %v", err)
 		}

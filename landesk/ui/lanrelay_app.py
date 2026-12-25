@@ -132,6 +132,12 @@ class LanRelayInstallDialog(ctk.CTkToplevel):
     def _do_uninstall(self) -> None:
         if not messagebox.askyesno(t("warning"), t("lr_uninstall_ask"), parent=self):
             return
+        try:
+            agent = getattr(self.master, "agent", None)
+            if agent is not None:
+                agent.stop()
+        except Exception:
+            pass
         uninstall_lanrelay_application()
         messagebox.showinfo(t("ok"), t("lr_uninstall_ok"), parent=self)
         if self._on_changed:
@@ -207,6 +213,29 @@ class LanRelayWindow(ctk.CTk):
         self.after(200, self._start_backend)
         self.after(100, self._poll_queue)
         self.after(2000, self._poll_live_status)
+        self.after(5000, self._check_update_async)
+
+    def _check_update_async(self) -> None:
+        if self._quitting or not self.winfo_exists():
+            return
+
+        def _worker() -> None:
+            try:
+                from ..updater import check_for_update
+
+                info = check_for_update("lanrelay", __version__)
+                if info is not None and not self._quitting:
+                    def _prompt() -> None:
+                        if self.winfo_exists() and not self._quitting:
+                            from .update_dialog import UpdateDialog
+
+                            UpdateDialog(self, info, icon_name="lanrelay")
+
+                    self._enqueue_ui(_prompt)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="LanRelay-AutoUpdateCheck").start()
 
     def _enqueue_ui(self, fn: Callable[[], None]) -> None:
         if not self._quitting:

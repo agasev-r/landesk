@@ -19,8 +19,8 @@ import (
 
 const (
 	maxPushBytes    = 8 * 1024 * 1024
-	maxOnlineRooms  = 200
-	relayVersionStr = "3.1"
+	maxOnlineRooms  = 500
+	relayVersionStr = "3.2"
 	relayServiceStr = "HostNet LanDesk Go Relay"
 )
 
@@ -402,7 +402,7 @@ func (h *RelayHub) handleHostPoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	waitSec := clampFloat(parseFloatOr(q.Get("wait"), 3.0), 0.0, 5.0)
+	waitSec := clampFloat(parseFloatOr(q.Get("wait"), 20.0), 0.0, 30.0)
 	hostname := strings.TrimSpace(q.Get("hostname"))
 	localIP := strings.TrimSpace(q.Get("local_ip"))
 	ver := strings.TrimSpace(q.Get("ver"))

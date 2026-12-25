@@ -1,0 +1,51 @@
+{
+  "latest_version": "2.2.0",
+  "updated_at": "2026-12-25T21:17:07Z",
+  "apps": {
+    "landesk": {
+      "version": "2.2.0",
+      "file": "LanDesk.exe",
+      "url": "https://desk.hostnet.space/downloads/LanDesk.exe",
+      "sha256": "a2ee5a6864693e511402d2a9553575b9bba37a2f221966282748fe668b5216e1",
+      "size": 27128391,
+      "changelog_uk": "Автоматична перевірка оновлень, виправлено повне видалення служб і тунелю LanRelay, оптимізація long-poll (Relay v3.2).",
+      "changelog_en": "Automatic update check, fixed full removal of LanDesk/LanRelay services and tunnel, long-poll scaling (Relay v3.2)."
+    },
+    "landesk_client": {
+      "version": "2.2.0",
+      "file": "LanDeskClient.exe",
+      "url": "https://desk.hostnet.space/downloads/LanDeskClient.exe",
+      "sha256": "336a6ebb30c2e4d17c074372093ae11392e8c8f9a32c3bc64da9da6fa3324763",
+      "size": 27126888,
+      "changelog_uk": "Автоматична перевірка оновлень, виправлено повне видалення служб і тунелю LanRelay, оптимізація long-poll (Relay v3.2).",
+      "changelog_en": "Automatic update check, fixed full removal of LanDesk/LanRelay services and tunnel, long-poll scaling (Relay v3.2)."
+    },
+    "lanrelay": {
+      "version": "2.2.0",
+      "file": "LanRelay.exe",
+      "url": "https://desk.hostnet.space/downloads/LanRelay.exe",
+      "sha256": "ddf050d7c5dbc316a7174c6c8265649e2f607b0b508dcee9031a20cbd91f7bd6",
+      "size": 25948483,
+      "changelog_uk": "Автоматична перевірка оновлень, виправлено повне видалення служб і тунелю LanRelay, оптимізація long-poll (Relay v3.2).",
+      "changelog_en": "Automatic update check, fixed full removal of LanDesk/LanRelay services and tunnel, long-poll scaling (Relay v3.2)."
+    },
+    "landesk_apk": {
+      "version": "2.1.0",
+      "file": "LanDesk.apk",
+      "url": "https://desk.hostnet.space/downloads/LanDesk.apk",
+      "sha256": "ba52e53426901201fed4f263aa5257b37ce42b6c4c61632ae0b48835b4da8a17",
+      "size": 1945334,
+      "changelog_uk": "Версія 2.1.0: віддалений доступ, PIN + власний пароль, LanRelay.",
+      "changelog_en": "v2.1.0: remote access, PIN + custom password, LanRelay."
+    },
+    "lanrelay_apk": {
+      "version": "2.2.0",
+      "file": "LanRelay.apk",
+      "url": "https://desk.hostnet.space/downloads/LanRelay.apk",
+      "sha256": "322ecf5007af5d038dc2a26cee39a98b127b7a56d0c1dce848eb9b0070533037",
+      "size": 1998910,
+      "changelog_uk": "Підтримка версії 2.2.0, дистанції груп (1..255) та маршрутів/доменів LanRelay.",
+      "changelog_en": "v2.2.0 release with group distance (1..255) and LanRelay subnet/domain routes."
+    }
+  }
+}

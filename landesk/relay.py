@@ -368,7 +368,7 @@ class RelayHostAgent:
         on_incoming_session: Callable[[PhpRelayTransport, str], None],
         on_status_changed: Optional[Callable[[RelayStatus], None]] = None,
         on_blocked: Optional[Callable[[], None]] = None,
-        poll_wait: float = 3.0,
+        poll_wait: float = 20.0,
     ) -> None:
         self._on_incoming = on_incoming_session
         self._on_status = on_status_changed

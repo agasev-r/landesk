@@ -43,6 +43,26 @@ $relayApkExists = is_file($relayApkPath);
 $relayApkSizeMb = $relayApkExists ? number_format(filesize($relayApkPath) / (1024 * 1024), 1) : '';
 $relayApkMtime = $relayApkExists ? (int)filemtime($relayApkPath) : 0;
 
+$versionsFile = __DIR__ . '/downloads/versions.json';
+$versionsData = [];
+if (is_file($versionsFile)) {
+    $vDecoded = json_decode((string)@file_get_contents($versionsFile), true);
+    if (is_array($vDecoded)) {
+        $versionsData = $vDecoded;
+    }
+}
+$latestVersion = trim((string)($versionsData['latest_version'] ?? '2.2.0')) ?: '2.2.0';
+$appVersions = isset($versionsData['apps']) && is_array($versionsData['apps']) ? $versionsData['apps'] : [];
+$getAppVer = static function (string $key) use ($appVersions, $latestVersion): string {
+    $v = trim((string)($appVersions[$key]['version'] ?? ''));
+    return $v !== '' ? $v : $latestVersion;
+};
+$verLandesk = $getAppVer('landesk');
+$verClient = $getAppVer('landesk_client');
+$verRelay = $getAppVer('lanrelay');
+$verApk = $getAppVer('landesk_apk');
+$verRelayApk = $getAppVer('lanrelay_apk');
+
 $latestMtime = max($exeMtime, $clientExeMtime, $apkMtime, $relayExeMtime, $relayApkMtime);
 $latestDate = $latestMtime > 0 ? date('d.m.Y', $latestMtime) : '';
 
@@ -53,7 +73,7 @@ $T = $lang === 'en' ? [
     'nav_guide' => 'How it works',
     'nav_contacts' => 'Contacts',
     'nav_account' => 'Account',
-    'eyebrow' => 'v2.1.0 · Windows · Android · Web · LanRelay',
+    'eyebrow' => "v{$latestVersion} · Windows · Android · Web · LanRelay",
     'h1_a' => 'Instant remote access',
     'h1_b' => 'by 9-digit ID or IP',
     'hero_sub' => 'Fast remote desktop and private virtual networks (LanRelay) for Windows PCs, servers, Android smartphones, and your browser. Protected with end-to-end encryption — ready in seconds.',
@@ -149,7 +169,7 @@ $T = $lang === 'en' ? [
     'nav_guide' => 'Як працює',
     'nav_contacts' => 'Контакти',
     'nav_account' => 'Акаунт',
-    'eyebrow' => 'v2.1.0 · Windows · Android · Web · LanRelay',
+    'eyebrow' => "v{$latestVersion} · Windows · Android · Web · LanRelay",
     'h1_a' => 'Швидкий віддалений доступ',
     'h1_b' => 'за 9-значним ID або IP',
     'hero_sub' => 'Легкий додаток для віддаленого керування та приватних віртуальних мереж (LanRelay) для ПК Windows, серверів, смартфонів Android і браузера. Захищений наскрізним шифруванням.',
@@ -291,7 +311,7 @@ $T = $lang === 'en' ? [
                             <path d="M3 5.5 10.5 4.4v7.1H3V5.5zm8.5-1.2L21 3v8.5h-9.5V4.3zM3 12.5h7.5v7.1L3 18.5v-6zm8.5 0H21V21l-9.5-1.3v-7.2z"/>
                         </svg>
                         <span>
-                            <?= ld_h($T['dl_client_t']) ?>
+                            <?= ld_h($T['dl_client_t']) ?> <span class="ver-tag" style="margin-left:4px;">v<?= ld_h($verClient) ?></span>
                             <small><?= ld_h($T['dl_client_s']) ?> (<?= ld_h($clientExeSizeMb) ?> MB)</small>
                         </span>
                     </a>
@@ -303,7 +323,7 @@ $T = $lang === 'en' ? [
                             <path d="M3 5.5 10.5 4.4v7.1H3V5.5zm8.5-1.2L21 3v8.5h-9.5V4.3zM3 12.5h7.5v7.1L3 18.5v-6zm8.5 0H21V21l-9.5-1.3v-7.2z"/>
                         </svg>
                         <span>
-                            <?= ld_h($T['dl_win_t']) ?>
+                            <?= ld_h($T['dl_win_t']) ?> <span class="ver-tag" style="margin-left:4px;">v<?= ld_h($verLandesk) ?></span>
                             <small><?= ld_h($T['dl_win_s']) ?> (<?= ld_h($exeSizeMb) ?> MB)</small>
                         </span>
                     </a>
@@ -317,7 +337,7 @@ $T = $lang === 'en' ? [
                             <path d="M17.6 9.48l1.84-3.18c.16-.31.04-.69-.26-.85a.637.637 0 0 0-.83.22l-1.88 3.24a11.463 11.463 0 0 0-8.94 0L5.65 5.67a.643.643 0 0 0-.87-.2c-.28.18-.37.54-.22.83L6.4 9.48A10.78 10.78 0 0 0 1 18h22a10.78 10.78 0 0 0-5.4-8.52zM7 15.25a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5zm10 0a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5z"/>
                         </svg>
                         <span>
-                            <?= ld_h($T['dl_and_t']) ?>
+                            <?= ld_h($T['dl_and_t']) ?> <span class="ver-tag" style="margin-left:4px;">v<?= ld_h($verApk) ?></span>
                             <small><?= ld_h($T['dl_and_s']) ?> (<?= ld_h($apkSizeMb) ?> MB)</small>
                         </span>
                     </a>
@@ -327,7 +347,7 @@ $T = $lang === 'en' ? [
                     <a class="ld-btn-dl ld-btn-relay" href="downloads/LanRelay.exe" download>
                         <img src="assets/lanrelay.svg" alt="" width="20" height="20" style="border-radius:5px;">
                         <span>
-                            <?= ld_h($T['dl_lr_t']) ?>
+                            <?= ld_h($T['dl_lr_t']) ?> <span class="ver-tag" style="margin-left:4px;">v<?= ld_h($verRelay) ?></span>
                             <small><?= ld_h($T['dl_lr_s']) ?> (<?= ld_h($relayExeSizeMb) ?> MB)</small>
                         </span>
                     </a>
@@ -337,7 +357,7 @@ $T = $lang === 'en' ? [
                     <a class="ld-btn-dl ld-btn-relay" href="downloads/LanRelay.apk" download>
                         <img src="assets/lanrelay.svg" alt="" width="20" height="20" style="border-radius:5px;">
                         <span>
-                            <?= ld_h($T['dl_lr_apk_t']) ?>
+                            <?= ld_h($T['dl_lr_apk_t']) ?> <span class="ver-tag" style="margin-left:4px;">v<?= ld_h($verRelayApk) ?></span>
                             <small><?= ld_h($T['dl_lr_apk_s']) ?> (<?= ld_h($relayApkSizeMb) ?> MB)</small>
                         </span>
                     </a>

@@ -54,7 +54,16 @@ def main() -> int:
     parser.add_argument("--no-startmenu", action="store_true")
     parser.add_argument("--no-autostart", action="store_true")
     parser.add_argument("--autostart-mode", type=str, default="tray")
+    parser.add_argument("--apply-update", type=str, default="", help="Replace target EXE with current binary")
+    parser.add_argument("--restart-gui", action="store_true", help="Restart target GUI after --apply-update")
     args = parser.parse_args()
+
+    if args.apply_update:
+        from landesk.updater import apply_update_in_place
+
+        src = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else Path(__file__).resolve()
+        apply_update_in_place(src, Path(args.apply_update), app_key="lanrelay", restart_gui=args.restart_gui)
+        return 0
 
     if args.service:
         return run_lanrelay_service()

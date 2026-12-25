@@ -16,7 +16,16 @@ from typing import Dict, List, Optional
 from . import DEFAULT_RELAY_URL
 from .autostart import is_autostart_enabled, set_autostart
 from .config import AppConfig, SecretBox, get_data_dir, write_registry_device_id
-from .installer import _grant_service_status_read_acl, _terminate_processes_using_exe, create_shortcut, safe_replace_exe
+from .installer import (
+    _grant_service_status_read_acl,
+    _schedule_remove_dir,
+    _terminate_processes_using_exe,
+    cleanup_lanrelay_artifacts,
+    create_shortcut,
+    launch_elevated_uninstall,
+    safe_replace_exe,
+    stop_and_delete_service,
+)
 from .lanrelay import LanRelayAgent
 from .lanrelay_fw import LanRelayFirewall
 from .wts_sessions import is_service_installed, is_service_running, is_user_admin
@@ -516,10 +525,17 @@ def install_lanrelay_application(
 def uninstall_lanrelay_application() -> None:
     if sys.platform != "win32":
         return
-    if is_lanrelay_service_installed() and is_user_admin():
-        subprocess.run(["sc", "stop", LANRELAY_SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_CREATE_NO_WINDOW)
-        subprocess.run(["sc", "delete", LANRELAY_SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_CREATE_NO_WINDOW)
-    for all_users in (False, True):
+    needs_elevated = is_lanrelay_service_installed() or get_lanrelay_all_users_dir().exists()
+    if not is_user_admin() and needs_elevated:
+        launch_elevated_uninstall("lanrelay_main.py")
+    if is_user_admin():
+        stop_and_delete_service(LANRELAY_SERVICE_NAME)
+        cleanup_lanrelay_artifacts()
+        _terminate_processes_using_exe(get_lanrelay_all_users_dir() / f"{LANRELAY_APP_NAME}.exe")
+    else:
+        _terminate_processes_using_exe(get_lanrelay_install_dir() / f"{LANRELAY_APP_NAME}.exe")
+
+    for all_users in ((False, True) if is_user_admin() else (False,)):
         for lnk in (
             _desktop_dir(all_users) / f"{LANRELAY_APP_NAME}.lnk",
             _start_menu_dir(all_users) / f"{LANRELAY_APP_NAME}.lnk",
@@ -535,10 +551,24 @@ def uninstall_lanrelay_application() -> None:
             winreg.DeleteKey(hive, _UNINSTALL_KEY)
         except OSError:
             pass
+        try:
+            import winreg
+
+            hive = winreg.HKEY_LOCAL_MACHINE if all_users else winreg.HKEY_CURRENT_USER
+            with winreg.OpenKey(hive, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_SET_VALUE) as rk:
+                winreg.DeleteValue(rk, LANRELAY_APP_NAME)
+        except OSError:
+            pass
     try:
         set_autostart(False)
     except Exception:
         pass
+
+    dirs_to_remove = [get_lanrelay_install_dir()]
+    if is_user_admin():
+        dirs_to_remove.append(get_lanrelay_all_users_dir())
+    for d in dirs_to_remove:
+        _schedule_remove_dir(d)
 
 
 def run_lanrelay_service() -> int:

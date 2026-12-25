@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import webbrowser
+from typing import Optional
 
 import customtkinter as ctk
 
@@ -24,19 +25,21 @@ from . import theme
 class AboutDialog(ctk.CTkToplevel):
     """Окно информации о LanDesk и контактов разработчика."""
 
-    def __init__(self, master: ctk.CTk) -> None:
+    def __init__(self, master: ctk.CTk, *, app_key: Optional[str] = None, icon_name: str = "landesk") -> None:
         super().__init__(master)
+        self._app_key = app_key or ("landesk_client" if getattr(master, "_client_only", False) else "landesk")
+        self._icon_name = icon_name
         self.title(t("about_title"))
         sw = self.winfo_screenwidth()
         sh = self.winfo_screenheight()
         w = min(440, max(340, sw - 40))
-        h = min(450, max(360, sh - 80))
+        h = min(460, max(360, sh - 80))
         x = max(0, (sw - w) // 2)
         y = max(0, (sh - h) // 2)
         self.geometry(f"{w}x{h}+{x}+{y}")
         self.resizable(False, False)
         self.configure(fg_color=theme.BG_APP)
-        apply_window_icon(self)
+        apply_window_icon(self, icon_name=icon_name)
         self.transient(master)
         self.grab_set()
 
@@ -79,6 +82,16 @@ class AboutDialog(ctk.CTkToplevel):
 
         footer = ctk.CTkFrame(card, fg_color="transparent")
         footer.pack(fill="x", padx=20, pady=(12, 16))
+        self.upd_btn = ctk.CTkButton(
+            footer,
+            text=t("about_check_updates"),
+            width=164,
+            height=34,
+            **theme.secondary_btn_style(),
+            font=theme.font_body(11, bold=True),
+            command=self._check_updates,
+        )
+        self.upd_btn.pack(side="left")
         ctk.CTkButton(
             footer,
             text=t("close"),
@@ -93,6 +106,31 @@ class AboutDialog(ctk.CTkToplevel):
 
         self.bind("<Escape>", lambda _e: self.destroy())
         self.wait_window(self)
+
+    def _check_updates(self) -> None:
+        import threading
+        from tkinter import messagebox
+
+        from ..updater import check_for_update
+        from .update_dialog import UpdateDialog
+
+        self.upd_btn.configure(state="disabled")
+
+        def _worker() -> None:
+            info = check_for_update(self._app_key, __version__)
+
+            def _done() -> None:
+                if not self.winfo_exists():
+                    return
+                self.upd_btn.configure(state="normal")
+                if info is not None:
+                    UpdateDialog(self.master, info, icon_name=self._icon_name)
+                else:
+                    messagebox.showinfo(t("upd_title"), t("upd_up_to_date", version=__version__), parent=self)
+
+            self.after(0, _done)
+
+        threading.Thread(target=_worker, daemon=True, name="LanDesk-CheckUpdate").start()
 
     def _add_contact_row(self, parent: ctk.CTkFrame, label: str, value: str, url: str | None, copy_value: str) -> None:
         row = ctk.CTkFrame(parent, fg_color=theme.BG_CARD_ALT, corner_radius=9, border_width=1, border_color=theme.BORDER_SUBTLE)

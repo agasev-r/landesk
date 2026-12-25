@@ -3937,6 +3937,145 @@ def test_admin_split_tabs_search_and_vpn_clients_ui(tmp_path: Path):
         mock_th.join(timeout=1.5)
 
 
+def test_updater_version_compare_and_sha256_verification(tmp_path: Path):
+    """Перевіряє порівняння версій, завантаження через HTTP, перевірку SHA-256 та відхилення пошкоджених файлів."""
+    import hashlib
+    import http.server
+    import threading
+    from landesk.updater import check_for_update, download_update, is_newer_version, parse_version
+
+    assert parse_version("v2.2.0") == (2, 2, 0)
+    assert is_newer_version("2.2.0", "2.1.0") is True
+    assert is_newer_version("2.10.0", "2.2.0") is True
+    assert is_newer_version("2.2.0", "2.2.0") is False
+    assert is_newer_version("2.1.9", "2.2.0") is False
+
+    good_blob = b"LANDESK-BINARY-PAYLOAD-OK"
+    good_sha = hashlib.sha256(good_blob).hexdigest()
+    versions_doc = {
+        "latest_version": "2.5.0",
+        "apps": {
+            "landesk": {
+                "version": "2.5.0",
+                "file": "LanDesk.exe",
+                "sha256": good_sha,
+                "size": len(good_blob),
+                "changelog_uk": "Тестові зміни UA",
+                "changelog_en": "Test changes EN",
+            }
+        },
+    }
+    serve_bad = {"flag": False}
+
+    class _H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_a):
+            pass
+
+        def do_GET(self):
+            if self.path.endswith("versions.json"):
+                raw = json.dumps(versions_doc).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(raw)
+            else:
+                data = b"CORRUPTED-DATA" if serve_bad["flag"] else good_blob
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        vurl = f"http://127.0.0.1:{port}/versions.json"
+        assert check_for_update("landesk", "2.5.0", versions_url=vurl) is None
+        info = check_for_update("landesk", "2.2.0", versions_url=vurl)
+        assert info is not None and info.version == "2.5.0"
+        assert info.changelog("uk") == "Тестові зміни UA"
+        assert info.changelog("en") == "Test changes EN"
+
+        dl = download_update(info, dest_dir=tmp_path / "ok")
+        assert dl.read_bytes() == good_blob
+
+        serve_bad["flag"] = True
+        with pytest.raises(ValueError, match="SHA-256 mismatch"):
+            download_update(info, dest_dir=tmp_path / "bad")
+        assert not (tmp_path / "bad" / "LanDesk.exe.new").exists()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=1.5)
+
+
+def test_uninstall_stops_both_services_and_cleans_lanrelay_artifacts(monkeypatch, tmp_path: Path):
+    """Перевіряє, що деінсталятор зупиняє і видаляє LanDeskService та LanRelayService, чистить статус і адаптер."""
+    from landesk import installer, lanrelay_service
+
+    calls = []
+    monkeypatch.setattr(installer.sys, "platform", "win32")
+    monkeypatch.setattr(lanrelay_service.sys, "platform", "win32")
+    monkeypatch.setattr(installer, "is_user_admin", lambda: True)
+    monkeypatch.setattr(lanrelay_service, "is_user_admin", lambda: True)
+    monkeypatch.setattr(installer, "stop_and_delete_service", lambda name, wait_sec=8.0: calls.append(("svc", name)) or True)
+    monkeypatch.setattr(lanrelay_service, "stop_and_delete_service", lambda name, wait_sec=8.0: calls.append(("lr_svc", name)) or True)
+    monkeypatch.setattr(installer, "cleanup_lanrelay_artifacts", lambda: calls.append(("cleanup", "")))
+    monkeypatch.setattr(lanrelay_service, "cleanup_lanrelay_artifacts", lambda: calls.append(("lr_cleanup", "")))
+    monkeypatch.setattr(installer, "_terminate_processes_using_exe", lambda p: calls.append(("kill", str(p))))
+    monkeypatch.setattr(lanrelay_service, "_terminate_processes_using_exe", lambda p: calls.append(("lr_kill", str(p))))
+    monkeypatch.setattr(installer, "_schedule_remove_dir", lambda d: calls.append(("rmdir", str(d))))
+    monkeypatch.setattr(lanrelay_service, "_schedule_remove_dir", lambda d: calls.append(("lr_rmdir", str(d))))
+    monkeypatch.setattr(installer, "get_install_dir", lambda: tmp_path / "u_ld")
+    monkeypatch.setattr(installer, "get_all_users_install_dir", lambda: tmp_path / "a_ld")
+    monkeypatch.setattr(lanrelay_service, "get_lanrelay_install_dir", lambda: tmp_path / "u_lr")
+    monkeypatch.setattr(lanrelay_service, "get_lanrelay_all_users_dir", lambda: tmp_path / "a_lr")
+    monkeypatch.setattr(lanrelay_service, "set_autostart", lambda *a, **kw: None)
+    monkeypatch.setattr(lanrelay_service, "is_lanrelay_service_installed", lambda: True)
+    monkeypatch.setattr(installer, "is_service_installed", lambda _n: True)
+
+    installer.uninstall_application()
+    assert ("svc", "LanDeskService") in calls
+    assert ("svc", "LanRelayService") in calls
+    assert ("cleanup", "") in calls
+    assert ("rmdir", str(tmp_path / "a_ld")) in calls
+
+    calls.clear()
+    lanrelay_service.uninstall_lanrelay_application()
+    assert ("lr_svc", "LanRelayService") in calls
+    assert ("lr_cleanup", "") in calls
+    assert ("lr_rmdir", str(tmp_path / "u_lr")) in calls
+    assert ("lr_rmdir", str(tmp_path / "a_lr")) in calls
+
+
+@pytest.mark.skipif(shutil.which("php") is None, reason="PHP CLI не установлен")
+def test_index_php_displays_versions_from_versions_json(tmp_path: Path):
+    """Перевіряє, що головна сторінка index.php підтягує версії з downloads/versions.json."""
+    site = tmp_path / "site_ver"
+    shutil.copytree(WEB_SITE_DIR, site)
+    dl = site / "downloads"
+    dl.mkdir(exist_ok=True)
+    for fn in ("LanDesk.exe", "LanDeskClient.exe", "LanRelay.exe", "LanDesk.apk", "LanRelay.apk"):
+        (dl / fn).write_bytes(b"X" * 1024)
+    (dl / "versions.json").write_text(
+        json.dumps({
+            "latest_version": "2.9.1",
+            "apps": {
+                "landesk": {"version": "2.9.1", "file": "LanDesk.exe"},
+                "landesk_client": {"version": "2.9.0", "file": "LanDeskClient.exe"},
+                "lanrelay": {"version": "2.8.5", "file": "LanRelay.exe"},
+                "landesk_apk": {"version": "2.4.0", "file": "LanDesk.apk"},
+                "lanrelay_apk": {"version": "2.8.5", "file": "LanRelay.apk"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    out = subprocess.check_output(["php", str(site / "index.php")], text=True, encoding="utf-8", errors="replace")
+    for want in ("v2.9.1", "v2.9.0", "v2.8.5", "v2.4.0"):
+        assert want in out, f"Missing {want} in index.php output"
+
+
 
 
 
