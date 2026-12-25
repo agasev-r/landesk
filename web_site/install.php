@@ -72,6 +72,7 @@ if (!$alreadyInstalled && $_SERVER['REQUEST_METHOD'] === 'POST') {
             'admin_user' => $defaults['admin_user'],
             'admin_pass_hash' => password_hash($adminPass, PASSWORD_DEFAULT),
             'relay_secret' => $defaults['relay_secret'],
+            'external_relay_url' => 'https://relay.hostnet.space',
             'relay_storage' => LANDESK_STORAGE . '/relay_queue',
             'room_ttl_sec' => 45,
             'session_ttl_sec' => 120,
@@ -148,7 +149,7 @@ if (!$alreadyInstalled && $_SERVER['REQUEST_METHOD'] === 'POST') {
             </div>
             <div class="form-group">
                 <label>URL Relay для вставки в настройки LanDesk</label>
-                <div class="code-box"><?= ld_h($installedSiteUrl . '/relay.php') ?></div>
+                <div class="code-box">https://relay.hostnet.space/relay.php</div>
             </div>
             <div class="form-group">
                 <label>Секретный ключ (X-Relay-Token)</label>

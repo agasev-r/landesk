@@ -1,0 +1,348 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func newTestServer(t *testing.T) (*httptest.Server, *RelayHub, *LanRelayStore, string) {
+	t.Helper()
+	token := "test-secret-token-12345"
+	store, err := NewLanRelayStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("store init failed: %v", err)
+	}
+	cfg := Config{
+		RelayToken:    token,
+		RoomTTLSec:    45,
+		SessionTTLSec: 120,
+	}
+	hub := NewRelayHub(cfg, store)
+	mux := http.NewServeMux()
+	hub.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv, hub, store, token
+}
+
+func doReq(t *testing.T, method, url, token string, body []byte) (int, []byte) {
+	t.Helper()
+	var r io.Reader
+	if body != nil {
+		r = bytes.NewReader(body)
+	}
+	req, err := http.NewRequest(method, url, r)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	if token != "" {
+		req.Header.Set("X-Relay-Token", token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do request %s %s: %v", method, url, err)
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, data
+}
+
+func TestRelayHTTPFullFlowAndInstantBlock(t *testing.T) {
+	srv, hub, _, token := newTestServer(t)
+
+	// Token enforcement
+	st, _ := doReq(t, http.MethodGet, srv.URL+"/relay.php?action=ping", "wrong", nil)
+	if st != http.StatusForbidden {
+		t.Fatalf("expected 403 for wrong token, got %d", st)
+	}
+
+	// Ping
+	st, body := doReq(t, http.MethodGet, srv.URL+"/relay.php?action=ping", token, nil)
+	if st != http.StatusOK || !strings.Contains(string(body), relayVersionStr) {
+		t.Fatalf("unexpected ping: %d %s", st, body)
+	}
+
+	// Host poll registers device and allocates permanent 100.64.x.y IP
+	st, body = doReq(t, http.MethodGet, srv.URL+"/relay.php?action=host_poll&room=111222333&wait=0&hostname=PC1", token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("host_poll failed: %d %s", st, body)
+	}
+	var pollResp struct {
+		OK        bool   `json:"ok"`
+		VirtualIP string `json:"virtual_ip"`
+	}
+	_ = json.Unmarshal(body, &pollResp)
+	if !strings.HasPrefix(pollResp.VirtualIP, "100.") {
+		t.Fatalf("expected CGNAT virtual_ip, got %q", pollResp.VirtualIP)
+	}
+	firstVIP := pollResp.VirtualIP
+
+	// Repeated poll keeps the exact same permanent IP
+	st, body = doReq(t, http.MethodGet, srv.URL+"/relay.php?action=host_poll&room=111222333&wait=0", token, nil)
+	_ = json.Unmarshal(body, &pollResp)
+	if pollResp.VirtualIP != firstVIP {
+		t.Fatalf("virtual_ip changed: %s -> %s", firstVIP, pollResp.VirtualIP)
+	}
+
+	// Check online
+	st, body = doReq(t, http.MethodGet, srv.URL+"/relay.php?action=check_online&rooms=111222333,999888777", token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("check_online failed: %d", st)
+	}
+	var onlineResp struct {
+		Online map[string]bool `json:"online"`
+	}
+	_ = json.Unmarshal(body, &onlineResp)
+	if !onlineResp.Online["111222333"] || onlineResp.Online["999888777"] {
+		t.Fatalf("unexpected online map: %+v", onlineResp.Online)
+	}
+
+	// Client connect & push/pull streaming (including web:<username> caller label)
+	st, body = doReq(t, http.MethodPost, srv.URL+"/relay.php?action=client_connect&room=111222333&caller=web:roman", token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("client_connect failed: %d %s", st, body)
+	}
+	var connResp struct {
+		SID string `json:"sid"`
+	}
+	_ = json.Unmarshal(body, &connResp)
+	if connResp.SID == "" {
+		t.Fatalf("empty sid")
+	}
+
+	// Host receives pending session immediately with preserved caller label
+	st, body = doReq(t, http.MethodGet, srv.URL+"/relay.php?action=host_poll&room=111222333&wait=0", token, nil)
+	if st != http.StatusOK || !strings.Contains(string(body), connResp.SID) || !strings.Contains(string(body), `"caller":"web:roman"`) {
+		t.Fatalf("host did not receive sid/caller: %d %s", st, body)
+	}
+
+	// Push c2s and pull coalesced payload
+	st, _ = doReq(t, http.MethodPost, srv.URL+"/relay.php?action=push&sid="+connResp.SID+"&dir=c2s", token, []byte("HELLO-"))
+	if st != http.StatusOK {
+		t.Fatalf("push 1 failed: %d", st)
+	}
+	st, _ = doReq(t, http.MethodPost, srv.URL+"/relay.php?action=push&sid="+connResp.SID+"&dir=c2s", token, []byte("WORLD"))
+	if st != http.StatusOK {
+		t.Fatalf("push 2 failed: %d", st)
+	}
+	st, body = doReq(t, http.MethodGet, srv.URL+"/relay.php?action=pull&sid="+connResp.SID+"&dir=c2s&wait=0", token, nil)
+	if st != http.StatusOK || string(body) != "HELLO-WORLD" {
+		t.Fatalf("unexpected pull: %d %q", st, body)
+	}
+
+	// Block device immediately kills session (410) and blocks future polls (403)
+	hub.SetBlocked("111222333", true)
+	st, _ = doReq(t, http.MethodPost, srv.URL+"/relay.php?action=push&sid="+connResp.SID+"&dir=c2s", token, []byte("X"))
+	if st != http.StatusGone {
+		t.Fatalf("expected 410 after block push, got %d", st)
+	}
+	st, _ = doReq(t, http.MethodGet, srv.URL+"/relay.php?action=pull&sid="+connResp.SID+"&dir=c2s&wait=0", token, nil)
+	if st != http.StatusGone {
+		t.Fatalf("expected 410 after block pull, got %d", st)
+	}
+	st, _ = doReq(t, http.MethodGet, srv.URL+"/relay.php?action=host_poll&room=111222333&wait=0", token, nil)
+	if st != http.StatusForbidden {
+		t.Fatalf("expected 403 after block host_poll, got %d", st)
+	}
+}
+
+func TestLanRelayGroupsACLVRFAndSelfLoopProtection(t *testing.T) {
+	srv, _, store, token := newTestServer(t)
+
+	// Register 4 devices
+	d1, _ := store.UpsertDevice("100000001", "AdminPC", "192.168.1.10", "1.1.1.1", "3.0")
+	d2, _ := store.UpsertDevice("100000002", "ClientA", "192.168.1.20", "1.1.1.2", "3.0")
+	d3, _ := store.UpsertDevice("100000003", "ClientB", "192.168.1.30", "1.1.1.3", "3.0")
+	d4, _ := store.UpsertDevice("100000004", "Outsider", "192.168.1.40", "1.1.1.4", "3.0")
+
+	// Default deny before joining any group
+	if store.CanCommunicate(d1.VirtualIP, d2.VirtualIP) {
+		t.Fatal("default-deny violated")
+	}
+
+	// Create admin_only group
+	createBody, _ := json.Marshal(map[string]string{"name": "Support", "owner": "roman", "mode": "admin_only"})
+	st, body := doReq(t, http.MethodPost, srv.URL+"/lanrelay/groups", token, createBody)
+	if st != http.StatusOK {
+		t.Fatalf("create group failed: %d %s", st, body)
+	}
+	var grpResp struct {
+		Group Group `json:"group"`
+	}
+	_ = json.Unmarshal(body, &grpResp)
+	g := grpResp.Group
+
+	join := func(id, role string) {
+		b, _ := json.Marshal(map[string]string{"device_id": id, "join_code": g.JoinCode, "role": role})
+		st, resp := doReq(t, http.MethodPost, srv.URL+"/lanrelay/join", token, b)
+		if st != http.StatusOK {
+			t.Fatalf("join %s failed: %d %s", id, st, resp)
+		}
+	}
+	join("100000001", "admin")
+	join("100000002", "member")
+	join("100000003", "member")
+
+	// admin_only: admin <-> clients allowed, client <-> client denied, outsider denied
+	if !store.CanCommunicate(d1.VirtualIP, d2.VirtualIP) {
+		t.Fatal("admin should reach client")
+	}
+	if store.CanCommunicate(d2.VirtualIP, d3.VirtualIP) {
+		t.Fatal("clients must not reach each other in admin_only mode")
+	}
+	if store.CanCommunicate(d1.VirtualIP, d4.VirtualIP) {
+		t.Fatal("outsider must not be reachable")
+	}
+
+	// Configure VRF routes: FQDN + subnet + exit node (primary = 100000001)
+	routesBody, _ := json.Marshal(map[string]interface{}{
+		"routes": []VrfRoute{
+			{Kind: "domain", Target: "erp.company.ua", PrimaryDeviceID: "100000001", Enabled: true},
+			{Kind: "subnet", Target: "192.168.50.0/24", PrimaryDeviceID: "100000002", Enabled: true},
+			{Kind: "exit", Target: "0.0.0.0/0", PrimaryDeviceID: "100000001", BackupDeviceID: "100000002", Enabled: true},
+		},
+	})
+	st, body = doReq(t, http.MethodPut, srv.URL+"/lanrelay/groups/"+g.ID+"/routes", token, routesBody)
+	if st != http.StatusOK {
+		t.Fatalf("put routes failed: %d %s", st, body)
+	}
+
+	// Primary exit node (100000001) must NOT receive its own exit route (self-loop protection)
+	cfg1, _ := store.BuildDeviceConfig("100000001", nil)
+	for _, rt := range cfg1.VrfRoutes {
+		if rt.Kind == "exit" {
+			t.Fatal("primary exit node must not receive self exit route")
+		}
+	}
+	// Peer list for admin contains ClientA & ClientB, never Outsider
+	if len(cfg1.Peers) != 2 {
+		t.Fatalf("expected 2 peers for admin, got %d", len(cfg1.Peers))
+	}
+
+	// ClientA (100000002) receives exit route + bypass_domains
+	cfg2, _ := store.BuildDeviceConfig("100000002", nil)
+	hasExit := false
+	for _, rt := range cfg2.VrfRoutes {
+		if rt.Kind == "exit" && rt.PrimaryIP == d1.VirtualIP {
+			hasExit = true
+		}
+	}
+	if !hasExit {
+		t.Fatal("client should receive exit route pointing to primary admin IP")
+	}
+	if len(cfg2.BypassDomains) == 0 || cfg2.BypassDomains[0] != "*.hostnet.space" {
+		t.Fatalf("unexpected bypass domains: %+v", cfg2.BypassDomains)
+	}
+	// In admin_only mode, ClientA only sees AdminPC
+	if len(cfg2.Peers) != 1 || cfg2.Peers[0].DeviceID != "100000001" {
+		t.Fatalf("expected only admin peer for client, got %+v", cfg2.Peers)
+	}
+
+	// Mesh group allows peer-to-peer
+	meshBody, _ := json.Marshal(map[string]string{"name": "Office", "owner": "roman", "mode": "mesh"})
+	_, body = doReq(t, http.MethodPost, srv.URL+"/lanrelay/groups", token, meshBody)
+	var meshResp struct {
+		Group Group `json:"group"`
+	}
+	_ = json.Unmarshal(body, &meshResp)
+	for _, id := range []string{"100000002", "100000003"} {
+		b, _ := json.Marshal(map[string]string{"device_id": id, "join_code": meshResp.Group.JoinCode, "role": "member"})
+		doReq(t, http.MethodPost, srv.URL+"/lanrelay/join", token, b)
+	}
+	if !store.CanCommunicate(d2.VirtualIP, d3.VirtualIP) {
+		t.Fatal("mesh members should communicate")
+	}
+}
+
+func TestUDPPlaneSTUNAndACLEnforcement(t *testing.T) {
+	_, hub, store, _ := newTestServer(t)
+	udp, err := NewUDPPlane("127.0.0.1:0", store, hub)
+	if err != nil {
+		t.Fatalf("udp start: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer udp.Close()
+	go udp.Serve(ctx)
+
+	serverAddr, _ := net.ResolveUDPAddr("udp", udp.Addr())
+	c1, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	c2, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	register := func(c *net.UDPConn, id string) string {
+		pkt := append([]byte(udpMagic), udpTypeRegister)
+		pkt = append(pkt, []byte(id)...)
+		if _, err := c.WriteToUDP(pkt, serverAddr); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 2048)
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, _, err := c.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("register resp error: %v", err)
+		}
+		var resp struct {
+			OK        bool   `json:"ok"`
+			VirtualIP string `json:"virtual_ip"`
+		}
+		if err := json.Unmarshal(buf[5:n], &resp); err != nil || !resp.OK {
+			t.Fatalf("bad stun resp: %q", buf[:n])
+		}
+		return resp.VirtualIP
+	}
+
+	ip1 := register(c1, "200000001")
+	ip2 := register(c2, "200000002")
+
+	makeRelayPkt := func(src, dst string, payload []byte) []byte {
+		out := make([]byte, 0, 13+len(payload))
+		out = append(out, []byte(udpMagic)...)
+		out = append(out, udpTypeRelay)
+		out = append(out, net.ParseIP(src).To4()...)
+		out = append(out, net.ParseIP(dst).To4()...)
+		out = append(out, payload...)
+		return out
+	}
+
+	// Before joining a group: packet must be dropped silently
+	_, _ = c1.WriteToUDP(makeRelayPkt(ip1, ip2, []byte("secret")), serverAddr)
+	buf := make([]byte, 2048)
+	_ = c2.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, _, err := c2.ReadFromUDP(buf); err == nil {
+		t.Fatal("expected packet to be dropped by default-deny ACL")
+	}
+
+	// Add both to a mesh group -> packet is forwarded
+	g, err := store.CreateGroup("TestMesh", "roman", "mesh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = store.JoinGroup("200000001", g.JoinCode, "member")
+	_, _, _ = store.JoinGroup("200000002", g.JoinCode, "member")
+
+	_, _ = c1.WriteToUDP(makeRelayPkt(ip1, ip2, []byte("E2E-OK")), serverAddr)
+	_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err := c2.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("expected forwarded packet, got err: %v", err)
+	}
+	if string(buf[13:n]) != "E2E-OK" {
+		t.Fatalf("unexpected payload: %q", buf[13:n])
+	}
+}

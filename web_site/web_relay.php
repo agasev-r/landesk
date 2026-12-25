@@ -134,6 +134,9 @@ if ($uid <= 0) {
 $cfg = ld_config();
 $STORAGE_DIR = (string)($cfg['relay_storage'] ?? (LANDESK_STORAGE . '/relay_queue'));
 $ROOM_TTL_SEC = (int)($cfg['room_ttl_sec'] ?? 45);
+$EXT_RELAY_BASE = ld_external_relay_base($cfg);
+$EXT_RELAY_TOKEN = (string)($cfg['relay_secret'] ?? '');
+$EXT_SESS_DIR = $STORAGE_DIR . '/web_ext_sessions';
 $MAX_PUSH_BYTES = 8 * 1024 * 1024;
 
 $action = (string)($_GET['action'] ?? '');
@@ -205,6 +208,48 @@ switch ($action) {
             }
         }
 
+        $clientIp = ld_client_ip() ?: 'web';
+        $callerLabel = 'web:' . substr($uname, 0, 40);
+
+        // Спочатку пробуємо зовнішній Go-релей (якщо увімкнений)
+        if ($EXT_RELAY_BASE !== '' && $EXT_RELAY_TOKEN !== '') {
+            $extResp = ld_external_relay_http(
+                $EXT_RELAY_BASE,
+                $EXT_RELAY_TOKEN,
+                'POST',
+                '/relay.php?action=client_connect&room=' . rawurlencode($room) . '&caller=' . rawurlencode($callerLabel),
+                null,
+                5.0
+            );
+            $extData = $extResp['body'] !== '' ? json_decode($extResp['body'], true) : null;
+            if ($extResp['status'] === 200 && is_array($extData) && !empty($extData['sid'])) {
+                $extSid = (string)$extData['sid'];
+                wr_atomic_write($EXT_SESS_DIR . '/' . $extSid, $uid . "\n" . $room);
+                try {
+                    $pdo = ld_pdo();
+                    ld_log_connection($pdo, $room, $clientIp, $callerLabel);
+                    if (mt_rand(1, 20) === 1) {
+                        ld_prune_old_connection_logs($pdo, 30);
+                    }
+                } catch (Throwable $e) {
+                    // ignore logging errors
+                }
+                wr_json(200, ['ok' => true, 'sid' => $extSid]);
+            }
+            if ($extResp['status'] === 403) {
+                $errMsg = is_array($extData) && !empty($extData['error'])
+                    ? (string)$extData['error']
+                    : 'Цільовий ПК заблоковано адміністратором.';
+                wr_json(403, ['ok' => false, 'error' => $errMsg]);
+            }
+            if (!ld_is_room_online($STORAGE_DIR, $room, $ROOM_TTL_SEC)) {
+                wr_json(404, [
+                    'ok' => false,
+                    'error' => 'ПК з ID ' . ld_format_id($room) . ' зараз не в мережі.',
+                ]);
+            }
+        }
+
         if (!ld_is_room_online($STORAGE_DIR, $room, $ROOM_TTL_SEC)) {
             wr_json(404, [
                 'ok' => false,
@@ -221,8 +266,6 @@ switch ($action) {
         wr_atomic_write($sdir . '/web_owner', (string)$uid);
         wr_touch_file($sdir . '/activity');
 
-        $clientIp = ld_client_ip() ?: 'web';
-        $callerLabel = 'web:' . substr($uname, 0, 40);
         $notify = json_encode([
             'sid' => $sid,
             'client_ip' => $clientIp,
@@ -252,6 +295,44 @@ switch ($action) {
         $sid = (string)($_GET['sid'] ?? '');
         if (!wr_validate_sid($sid)) {
             wr_json(400, ['ok' => false, 'error' => 'Некоректний sid.']);
+        }
+        $extMeta = $EXT_SESS_DIR . '/' . $sid;
+        if (is_file($extMeta) && $EXT_RELAY_BASE !== '' && $EXT_RELAY_TOKEN !== '') {
+            $parts = array_map('trim', explode("\n", (string)@file_get_contents($extMeta)));
+            $owner = $parts[0] ?? '';
+            $roomId = $parts[1] ?? '';
+            if ($owner === '' || !hash_equals($owner, (string)$uid)) {
+                wr_json(403, ['ok' => false, 'error' => 'Немає доступу до цієї сесії.']);
+            }
+            if ($roomId !== '' && ld_is_block_marker_set($STORAGE_DIR, $roomId)) {
+                http_response_code(410);
+                exit;
+            }
+            $body = file_get_contents('php://input');
+            if ($body === false || $body === '') {
+                http_response_code(204);
+                exit;
+            }
+            if (strlen($body) > $MAX_PUSH_BYTES) {
+                wr_json(413, ['ok' => false, 'error' => 'Перевищено ліміт пакета.']);
+            }
+            $extResp = ld_external_relay_http(
+                $EXT_RELAY_BASE,
+                $EXT_RELAY_TOKEN,
+                'POST',
+                '/relay.php?action=push&sid=' . rawurlencode($sid) . '&dir=c2s',
+                $body,
+                6.0,
+                'application/octet-stream'
+            );
+            $code = $extResp['status'];
+            if ($code === 410) {
+                @unlink($extMeta);
+                http_response_code(410);
+                exit;
+            }
+            http_response_code($code > 0 ? $code : 502);
+            exit;
         }
         $sdir = $STORAGE_DIR . '/sessions/' . $sid;
         if (!is_dir($sdir) || is_file($sdir . '/closed')) {
@@ -286,6 +367,43 @@ switch ($action) {
         $sid = (string)($_GET['sid'] ?? '');
         if (!wr_validate_sid($sid)) {
             wr_json(400, ['ok' => false, 'error' => 'Некоректний sid.']);
+        }
+        $extMeta = $EXT_SESS_DIR . '/' . $sid;
+        if (is_file($extMeta) && $EXT_RELAY_BASE !== '' && $EXT_RELAY_TOKEN !== '') {
+            $parts = array_map('trim', explode("\n", (string)@file_get_contents($extMeta)));
+            $owner = $parts[0] ?? '';
+            $roomId = $parts[1] ?? '';
+            if ($owner === '' || !hash_equals($owner, (string)$uid)) {
+                wr_json(403, ['ok' => false, 'error' => 'Немає доступу до цієї сесії.']);
+            }
+            if ($roomId !== '' && ld_is_block_marker_set($STORAGE_DIR, $roomId)) {
+                http_response_code(410);
+                exit;
+            }
+            $wait = max(0.0, min(3.0, (float)($_GET['wait'] ?? 1.5)));
+            $extResp = ld_external_relay_http(
+                $EXT_RELAY_BASE,
+                $EXT_RELAY_TOKEN,
+                'GET',
+                '/relay.php?action=pull&sid=' . rawurlencode($sid) . '&dir=s2c&wait=' . rawurlencode((string)$wait),
+                null,
+                min(6.0, $wait + 3.0)
+            );
+            $code = $extResp['status'];
+            if ($code === 410) {
+                @unlink($extMeta);
+                http_response_code(410);
+                exit;
+            }
+            if ($code === 200) {
+                header('Content-Type: application/octet-stream');
+                header('Content-Length: ' . strlen($extResp['body']));
+                http_response_code(200);
+                echo $extResp['body'];
+                exit;
+            }
+            http_response_code($code === 204 ? 204 : 502);
+            exit;
         }
         $sdir = $STORAGE_DIR . '/sessions/' . $sid;
         if (!is_dir($sdir) || is_file($sdir . '/closed')) {
@@ -344,6 +462,24 @@ switch ($action) {
         $sid = (string)($_GET['sid'] ?? '');
         if (!wr_validate_sid($sid)) {
             wr_json(400, ['ok' => false, 'error' => 'Некоректний sid.']);
+        }
+        $extMeta = $EXT_SESS_DIR . '/' . $sid;
+        if (is_file($extMeta) && $EXT_RELAY_BASE !== '' && $EXT_RELAY_TOKEN !== '') {
+            $parts = array_map('trim', explode("\n", (string)@file_get_contents($extMeta)));
+            $owner = $parts[0] ?? '';
+            if ($owner === '' || !hash_equals($owner, (string)$uid)) {
+                wr_json(403, ['ok' => false, 'error' => 'Немає доступу до цієї сесії.']);
+            }
+            ld_external_relay_http(
+                $EXT_RELAY_BASE,
+                $EXT_RELAY_TOKEN,
+                'POST',
+                '/relay.php?action=close&sid=' . rawurlencode($sid),
+                null,
+                3.0
+            );
+            @unlink($extMeta);
+            wr_json(200, ['ok' => true]);
         }
         $sdir = $STORAGE_DIR . '/sessions/' . $sid;
         if (is_dir($sdir)) {

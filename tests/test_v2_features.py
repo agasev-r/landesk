@@ -1399,3 +1399,227 @@ def test_client_only_mode_has_settings_and_no_admin(tmp_path: Path):
         win.quit_app()
 
 
+@pytest.mark.skipif(shutil.which("php") is None, reason="PHP CLI не установлен")
+def test_web_site_external_relay_proxy_online_block_and_web_relay(tmp_path: Path):
+    """Перевіряє роботу web_site із зовнішнім Go-релеєм (online, sync devices, block, web_relay proxy)."""
+    import http.cookiejar
+    import http.server
+    import threading
+    import urllib.parse
+
+    token = "ext-relay-test-tok-123456"
+    state = {"blocked": [], "closed": [], "c2s": b"", "sid": "0123456789abcdef0123456789abcdef"}
+
+    class MockRelayHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def _check_tok(self):
+            if self.headers.get("X-Relay-Token") != token:
+                self.send_response(403)
+                self.end_headers()
+                return False
+            return True
+
+        def do_GET(self):
+            if not self._check_tok():
+                return
+            p = urllib.parse.urlsplit(self.path)
+            qs = urllib.parse.parse_qs(p.query)
+            if p.path == "/admin/devices":
+                body = json.dumps({
+                    "ok": True,
+                    "devices": [{
+                        "device_id": "555666777",
+                        "hostname": "GO-PC",
+                        "local_ip": "10.0.0.5",
+                        "client_ip": "9.9.9.9",
+                        "version": "3.0",
+                        "online": True,
+                    }],
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+            elif p.path == "/relay.php":
+                act = qs.get("action", [""])[0]
+                if act == "check_online":
+                    rooms = qs.get("rooms", [""])[0].split(",")
+                    body = json.dumps({"ok": True, "online": {r: (r == "555666777") for r in rooms if r}}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif act == "pull":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.end_headers()
+                    self.wfile.write(b"S2C:" + state["c2s"])
+                else:
+                    self.send_response(400)
+                    self.end_headers()
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self):
+            if not self._check_tok():
+                return
+            p = urllib.parse.urlsplit(self.path)
+            qs = urllib.parse.parse_qs(p.query)
+            ln = int(self.headers.get("Content-Length", "0") or "0")
+            data = self.rfile.read(ln) if ln > 0 else b""
+            if p.path == "/admin/block":
+                obj = json.loads(data.decode("utf-8"))
+                state["blocked"].append((obj["device_id"], obj["blocked"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+            elif p.path == "/relay.php":
+                act = qs.get("action", [""])[0]
+                if act == "client_connect":
+                    assert qs.get("room", [""])[0] == "555666777"
+                    assert qs.get("caller", [""])[0] == "web:viewer"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"ok": True, "sid": state["sid"]}).encode("utf-8"))
+                elif act == "push":
+                    state["c2s"] = data
+                    self.send_response(200)
+                    self.end_headers()
+                elif act == "close":
+                    state["closed"].append(qs.get("sid", [""])[0])
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"ok":true}')
+                else:
+                    self.send_response(400)
+                    self.end_headers()
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    mock = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockRelayHandler)
+    mock_port = mock.server_address[1]
+    mock_thread = threading.Thread(target=mock.serve_forever, daemon=True)
+    mock_thread.start()
+
+    site = tmp_path / "site_ext"
+    shutil.copytree(WEB_SITE_DIR, site)
+    storage = site / "storage"
+    storage.mkdir(exist_ok=True)
+    db_file = storage / "landesk.sqlite"
+    queue_dir = storage / "relay_queue"
+    cfg_php = (
+        "<?php\n"
+        "if (!defined('LANDESK_APP')) exit;\n"
+        "return [\n"
+        "  'site_title' => 'desk.hostnet.space',\n"
+        "  'db_driver' => 'sqlite',\n"
+        f"  'sqlite_path' => {json.dumps(str(db_file))},\n"
+        f"  'relay_secret' => {json.dumps(token)},\n"
+        f"  'external_relay_url' => 'http://127.0.0.1:{mock_port}',\n"
+        f"  'relay_storage' => {json.dumps(str(queue_dir))},\n"
+        "  'room_ttl_sec' => 45,\n"
+        "  'session_ttl_sec' => 120,\n"
+        "];\n"
+    )
+    (storage / "config.php").write_text(cfg_php, encoding="utf-8")
+    (storage / "installed.lock").write_text("ok", encoding="utf-8")
+    db_php = str(site / "lib" / "db.php").replace("\\", "/")
+
+    # 1. Тест sync_external_devices, check_rooms_online_map та set_device_blocked
+    php_check = (
+        f"define('LANDESK_APP', true); require '{db_php}'; "
+        "$cfg = ld_config(); $pdo = ld_pdo($cfg); ld_init_schema($pdo, 'sqlite'); "
+        "ld_sync_external_devices($pdo, $cfg); "
+        "$on = ld_check_rooms_online_map($cfg, ['555666777', '111000222']); "
+        "if (!$on['555666777'] || $on['111000222']) exit(2); "
+        "$row = $pdo->query(\"SELECT hostname FROM devices WHERE id_9='555666777'\")->fetch(); "
+        "if (!$row || $row['hostname'] !== 'GO-PC') exit(3); "
+        "ld_set_device_blocked($pdo, $cfg['relay_storage'], '555666777', true, $cfg); "
+        "$pdo->prepare('INSERT INTO users (username, email, password_hash, is_verified, is_blocked, created_at) VALUES (?,?,?,1,0,?)')"
+        "->execute(['viewer', 'v@example.com', password_hash('Pass1234', PASSWORD_DEFAULT), ld_now()]); "
+        "echo 'PHP_EXT_OK';"
+    )
+    r = subprocess.run(["php", "-r", php_check], capture_output=True, text=True)
+    assert r.returncode == 0 and "PHP_EXT_OK" in r.stdout, f"{r.returncode} {r.stdout} {r.stderr}"
+    assert state["blocked"] == [("555666777", True)]
+
+    # 2. Розблокуємо й перевіряємо web_relay.php proxy (connect -> push -> pull -> close)
+    subprocess.run(
+        ["php", "-r", f"define('LANDESK_APP', true); require '{db_php}'; $c=ld_config(); ld_set_device_blocked(ld_pdo($c), $c['relay_storage'], '555666777', false, $c);"],
+        check=True,
+    )
+    php_port = _free_port()
+    proc = subprocess.Popen(
+        ["php", "-S", f"127.0.0.1:{php_port}", "-t", str(site)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        base = f"http://127.0.0.1:{php_port}"
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(f"{base}/account.php", timeout=2.0) as resp:
+                    if resp.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.1)
+
+        cj = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+        login_data = urllib.parse.urlencode({"act": "login", "login": "viewer", "password": "Pass1234"}).encode("utf-8")
+        html_acc = opener.open(urllib.request.Request(f"{base}/account.php", data=login_data, method="POST"), timeout=5.0).read().decode("utf-8")
+        import re as _re
+        m = _re.search(r'name="csrf"\s+value="([^"]+)"', html_acc)
+        assert m, "CSRF token not found in account.php"
+        csrf = m.group(1)
+
+        # connect
+        req_c = urllib.request.Request(
+            f"{base}/web_relay.php?action=connect",
+            data=json.dumps({"room": "555666777"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": csrf},
+            method="POST",
+        )
+        sid = json.loads(opener.open(req_c, timeout=5.0).read().decode("utf-8"))["sid"]
+        assert sid == state["sid"]
+
+        # push
+        req_p = urllib.request.Request(
+            f"{base}/web_relay.php?action=push&sid={sid}",
+            data=b"HELLO-GO",
+            headers={"Content-Type": "application/octet-stream", "X-CSRF-Token": csrf},
+            method="POST",
+        )
+        assert opener.open(req_p, timeout=5.0).status == 200
+
+        # pull
+        got = opener.open(f"{base}/web_relay.php?action=pull&sid={sid}&wait=0.5", timeout=5.0).read()
+        assert got == b"S2C:HELLO-GO"
+
+        # close
+        req_cl = urllib.request.Request(
+            f"{base}/web_relay.php?action=close&sid={sid}",
+            headers={"X-CSRF-Token": csrf},
+            method="POST",
+        )
+        assert opener.open(req_cl, timeout=5.0).status == 200
+        assert state["closed"] == [state["sid"]]
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            proc.kill()
+        mock.shutdown()
+        mock.server_close()
+
+
+

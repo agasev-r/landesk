@@ -490,14 +490,50 @@ if ($curUser !== null) {
     $storageDir = (string)($cfg['relay_storage'] ?? (LANDESK_STORAGE . '/relay_queue'));
     $roomTtl = (int)($cfg['room_ttl_sec'] ?? 45);
 
+    // Власні контакти та вхідні спільні групи — спочатку збираємо всі ID для пакетної перевірки онлайн
+    $cStmt = $pdo->prepare('SELECT id, name, host, port, password_enc, group_name, notes, last_connected FROM user_contacts WHERE user_id = ? ORDER BY LOWER(name), LOWER(host)');
+    $cStmt->execute([$uid]);
+    $ownContactRows = $cStmt->fetchAll();
+
+    $rawIncoming = ld_get_incoming_group_shares($pdo, $uid);
+    $sharedRowsByShare = [];
+    $allIdsForCheck = [];
+    $extractId9 = static function (string $hostRaw): string {
+        $stripped = preg_replace('/^relay:/i', '', trim($hostRaw)) ?? trim($hostRaw);
+        $cleaned = preg_replace('/[\s-]+/', '', $stripped) ?? '';
+        return preg_match('/^\d{9}$/', $cleaned) ? $cleaned : '';
+    };
+    foreach ($ownContactRows as $c) {
+        $id9 = $extractId9((string)($c['host'] ?? ''));
+        if ($id9 !== '') {
+            $allIdsForCheck[] = $id9;
+        }
+    }
+    if (!empty($rawIncoming)) {
+        $scStmt = $pdo->prepare('SELECT id, name, host, port, password_enc, group_name, notes, last_connected FROM user_contacts WHERE user_id = ? AND group_name = ? ORDER BY LOWER(name), LOWER(host)');
+        foreach ($rawIncoming as $s) {
+            $sid = (int)$s['share_id'];
+            $scStmt->execute([(int)$s['owner_user_id'], (string)$s['group_name']]);
+            $rows = $scStmt->fetchAll();
+            $sharedRowsByShare[$sid] = $rows;
+            foreach ($rows as $c) {
+                $id9 = $extractId9((string)($c['host'] ?? ''));
+                if ($id9 !== '') {
+                    $allIdsForCheck[] = $id9;
+                }
+            }
+        }
+    }
+    $onlineMap = ld_check_rooms_online_map($cfg, $allIdsForCheck);
+
     // Допоміжна функція збагачення контакту статусом онлайн та розшифрованим паролем
-    $enrichContact = function (array $c, bool $shared, string $ownerName, string $groupKey, string $groupLabel, int $shareId = 0) use ($pdo, $storageDir, $roomTtl, $cfg, &$onlineCount): array {
+    $enrichContact = function (array $c, bool $shared, string $ownerName, string $groupKey, string $groupLabel, int $shareId = 0) use ($pdo, $storageDir, $onlineMap, $cfg, &$onlineCount): array {
         $hostRaw = trim((string)($c['host'] ?? ''));
         $stripped = preg_replace('/^relay:/i', '', $hostRaw) ?? $hostRaw;
         $cleaned = preg_replace('/[\s-]+/', '', $stripped) ?? '';
         $id9 = preg_match('/^\d{9}$/', $cleaned) ? $cleaned : '';
         if ($id9 !== '') {
-            $isOnline = !ld_is_blocked_fast($pdo, $storageDir, $id9) && ld_is_room_online($storageDir, $id9, $roomTtl);
+            $isOnline = !ld_is_blocked_fast($pdo, $storageDir, $id9) && !empty($onlineMap[$id9]);
             $status = $isOnline ? 'online' : 'offline';
             if ($isOnline) {
                 $onlineCount++;
@@ -549,9 +585,7 @@ if ($curUser !== null) {
     }
 
     // Власні контакти
-    $cStmt = $pdo->prepare('SELECT id, name, host, port, password_enc, group_name, notes, last_connected FROM user_contacts WHERE user_id = ? ORDER BY LOWER(name), LOWER(host)');
-    $cStmt->execute([$uid]);
-    foreach ($cStmt->fetchAll() as $c) {
+    foreach ($ownContactRows as $c) {
         $gn = (string)($c['group_name'] ?: 'Загальні');
         $gk = 'own:' . ld_lower($gn);
         $ownGroupCounts[ld_lower($gn)] = ($ownGroupCounts[ld_lower($gn)] ?? 0) + 1;
@@ -568,18 +602,14 @@ if ($curUser !== null) {
     }
 
     // Вхідні спільні групи та їх пристрої
-    $rawIncoming = ld_get_incoming_group_shares($pdo, $uid);
     if (!empty($rawIncoming)) {
-        $scStmt = $pdo->prepare('SELECT id, name, host, port, password_enc, group_name, notes, last_connected FROM user_contacts WHERE user_id = ? AND group_name = ? ORDER BY LOWER(name), LOWER(host)');
         foreach ($rawIncoming as $s) {
             $sid = (int)$s['share_id'];
-            $ownerId = (int)$s['owner_user_id'];
             $ownerName = (string)$s['owner_username'];
             $origGroup = (string)$s['group_name'];
             $gKey = 'shared:' . $sid;
             $gLabel = '🤝 ' . $ownerName . ': ' . $origGroup;
-            $scStmt->execute([$ownerId, $origGroup]);
-            $rows = $scStmt->fetchAll();
+            $rows = $sharedRowsByShare[$sid] ?? [];
             $shOnline = 0;
             foreach ($rows as $c) {
                 $enriched = $enrichContact($c, true, $ownerName, $gKey, $gLabel, $sid);

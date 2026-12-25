@@ -276,8 +276,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 }
 
-// Збір статистики
+// Збір статистики (синхронізація із зовнішнім Go-релеєм, якщо увімкнений)
+ld_sync_external_devices($pdo, $cfg);
 $allDevices = $pdo->query('SELECT * FROM devices ORDER BY last_seen DESC')->fetchAll();
+$allDeviceIds = array_map(static fn($row) => (string)$row['id_9'], $allDevices);
+$onlineMap = ld_check_rooms_online_map($cfg, $allDeviceIds);
 $nowTs = time();
 $countTotal = count($allDevices);
 $countOnline = 0;
@@ -290,7 +293,7 @@ $devices = [];
 foreach ($allDevices as $d) {
     $id9 = (string)$d['id_9'];
     $blocked = ((int)$d['is_blocked']) === 1 || ld_is_block_marker_set($storageDir, $id9);
-    $online = !$blocked && ld_is_room_online($storageDir, $id9, $roomTtl);
+    $online = !$blocked && !empty($onlineMap[$id9]);
     $lastTs = strtotime((string)$d['last_seen']) ?: 0;
     $inactive30 = ($nowTs - $lastTs) > (30 * 86400);
 

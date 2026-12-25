@@ -13,7 +13,7 @@ object AppConfig {
     const val APP_NAME = "LanDesk"
     const val APP_VERSION = "2.1.0-android"
     const val DEFAULT_PORT = 5980
-    const val RELAY_URL = "https://desk.hostnet.space/relay.php"
+    const val RELAY_URL = "https://relay.hostnet.space/relay.php"
     const val API_URL = "https://desk.hostnet.space/api.php"
     const val RELAY_TOKEN = "1eed8f958d5b1d08af3f90857c4301ac"
 }

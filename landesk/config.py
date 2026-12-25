@@ -343,7 +343,11 @@ class AppConfig:
             cfg.last_window_mode = "normal"
         if cfg.ui_mode not in ("user", "admin"):
             cfg.ui_mode = "user"
-        if not cfg.relay_url:
+        relay_url_clean = (cfg.relay_url or "").strip()
+        if not relay_url_clean or relay_url_clean.lower() in (
+            "https://desk.hostnet.space/relay.php",
+            "http://desk.hostnet.space/relay.php",
+        ):
             cfg.relay_url = DEFAULT_RELAY_URL
         if not cfg.api_url:
             cfg.api_url = DEFAULT_API_URL

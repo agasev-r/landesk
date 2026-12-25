@@ -401,6 +401,173 @@ function ld_now(): string
     return date('Y-m-d H:i:s');
 }
 
+function ld_external_relay_base(array $cfg): string
+{
+    if (array_key_exists('external_relay_url', $cfg)) {
+        return rtrim(trim((string)$cfg['external_relay_url']), '/');
+    }
+    if (PHP_SAPI === 'cli' || PHP_SAPI === 'cli-server') {
+        return '';
+    }
+    $host = strtolower(trim((string)($_SERVER['HTTP_HOST'] ?? '')));
+    if ($host === '' || strpos($host, '127.0.0.1') === 0 || strpos($host, 'localhost') === 0) {
+        return '';
+    }
+    if ((string)($cfg['relay_secret'] ?? '') === '1eed8f958d5b1d08af3f90857c4301ac') {
+        return 'https://relay.hostnet.space';
+    }
+    return '';
+}
+
+function ld_external_relay_http(
+    string $baseUrl,
+    string $token,
+    string $method,
+    string $pathAndQuery,
+    ?string $body = null,
+    float $timeout = 5.0,
+    string $contentType = ''
+): array {
+    $url = rtrim($baseUrl, '/') . '/' . ltrim($pathAndQuery, '/');
+    $method = strtoupper($method);
+    $headers = ['X-Relay-Token: ' . $token];
+    if ($contentType !== '') {
+        $headers[] = 'Content-Type: ' . $contentType;
+    }
+
+    if (function_exists('curl_init')) {
+        $ch = curl_init($url);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
+        curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT_MS, max(1000, (int)min(3000, $timeout * 1000)));
+        curl_setopt($ch, CURLOPT_TIMEOUT_MS, max(1000, (int)($timeout * 1000)));
+        if ($body !== null) {
+            curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
+        }
+        $respBody = curl_exec($ch);
+        $status = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        $respType = (string)curl_getinfo($ch, CURLINFO_CONTENT_TYPE);
+        curl_close($ch);
+        return [
+            'status' => $status,
+            'body' => is_string($respBody) ? $respBody : '',
+            'content_type' => $respType,
+        ];
+    }
+
+    $httpOpts = [
+        'method' => $method,
+        'header' => implode("\r\n", $headers) . "\r\nConnection: close\r\n",
+        'timeout' => max(1.0, $timeout),
+        'ignore_errors' => true,
+    ];
+    if ($body !== null) {
+        $httpOpts['content'] = $body;
+    }
+    $ctx = stream_context_create(['http' => $httpOpts]);
+    $respBody = @file_get_contents($url, false, $ctx);
+    $status = 0;
+    $respType = '';
+    if (isset($http_response_header) && is_array($http_response_header)) {
+        foreach ($http_response_header as $idx => $hdr) {
+            if ($idx === 0 && preg_match('#\s(\d{3})\b#', $hdr, $m)) {
+                $status = (int)$m[1];
+            } elseif (stripos($hdr, 'Content-Type:') === 0) {
+                $respType = trim(substr($hdr, 13));
+            }
+        }
+    }
+    return [
+        'status' => $status,
+        'body' => is_string($respBody) ? $respBody : '',
+        'content_type' => $respType,
+    ];
+}
+
+function ld_check_rooms_online_map(array $cfg, array $roomIds): array
+{
+    $storageDir = (string)($cfg['relay_storage'] ?? (LANDESK_STORAGE . '/relay_queue'));
+    $roomTtl = (int)($cfg['room_ttl_sec'] ?? 45);
+    $unique = [];
+    foreach ($roomIds as $raw) {
+        $id = preg_replace('/\D+/', '', (string)$raw) ?? '';
+        if (strlen($id) === 9) {
+            $unique[$id] = true;
+        }
+    }
+    $ids = array_map('strval', array_keys($unique));
+    $result = [];
+    foreach ($ids as $id) {
+        $result[$id] = !ld_is_block_marker_set($storageDir, $id) && ld_is_room_online($storageDir, $id, $roomTtl);
+    }
+
+    $extBase = ld_external_relay_base($cfg);
+    $token = (string)($cfg['relay_secret'] ?? '');
+    if ($extBase !== '' && $token !== '' && !empty($ids)) {
+        foreach (array_chunk($ids, 200) as $chunk) {
+            $resp = ld_external_relay_http(
+                $extBase,
+                $token,
+                'GET',
+                '/relay.php?action=check_online&rooms=' . rawurlencode(implode(',', $chunk)),
+                null,
+                2.5
+            );
+            if ($resp['status'] === 200 && $resp['body'] !== '') {
+                $data = json_decode($resp['body'], true);
+                if (is_array($data) && isset($data['online']) && is_array($data['online'])) {
+                    foreach ($data['online'] as $k => $v) {
+                        $kid = (string)$k;
+                        if ($v && !ld_is_block_marker_set($storageDir, $kid)) {
+                            $result[$kid] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return $result;
+}
+
+function ld_sync_external_devices(PDO $pdo, array $cfg): void
+{
+    $extBase = ld_external_relay_base($cfg);
+    $token = (string)($cfg['relay_secret'] ?? '');
+    if ($extBase === '' || $token === '') {
+        return;
+    }
+    $resp = ld_external_relay_http($extBase, $token, 'GET', '/admin/devices', null, 2.5);
+    if ($resp['status'] !== 200 || $resp['body'] === '') {
+        return;
+    }
+    $data = json_decode($resp['body'], true);
+    if (!is_array($data) || !isset($data['devices']) || !is_array($data['devices'])) {
+        return;
+    }
+    foreach ($data['devices'] as $d) {
+        if (!is_array($d)) {
+            continue;
+        }
+        $id9 = preg_replace('/\D+/', '', (string)($d['device_id'] ?? '')) ?? '';
+        if (strlen($id9) !== 9) {
+            continue;
+        }
+        try {
+            ld_upsert_device(
+                $pdo,
+                $id9,
+                (string)($d['hostname'] ?? ''),
+                (string)($d['local_ip'] ?? ''),
+                (string)($d['client_ip'] ?? ''),
+                (string)($d['version'] ?? '')
+            );
+        } catch (Throwable $e) {
+            // ignore individual sync errors
+        }
+    }
+}
+
 function ld_is_room_online(string $storageDir, string $roomId, int $ttlSec = 45): bool
 {
     $hb = rtrim($storageDir, '/\\') . '/rooms/' . $roomId . '/heartbeat';
@@ -459,7 +626,7 @@ function ld_is_blocked_fast(PDO $pdo, string $storageDir, string $id9): bool
     return false;
 }
 
-function ld_set_device_blocked(PDO $pdo, string $storageDir, string $id9, bool $blocked): void
+function ld_set_device_blocked(PDO $pdo, string $storageDir, string $id9, bool $blocked, ?array $cfg = null): void
 {
     $stmt = $pdo->prepare('UPDATE devices SET is_blocked = ? WHERE id_9 = ?');
     $stmt->execute([$blocked ? 1 : 0, $id9]);
@@ -506,6 +673,27 @@ function ld_set_device_blocked(PDO $pdo, string $storageDir, string $id9, bool $
     } else {
         if (is_file($mp)) {
             @unlink($mp);
+        }
+    }
+
+    // Синхронизируем мгновенную блокировку с внешним Go-релеем (если включён)
+    $effCfg = $cfg;
+    if ($effCfg === null && function_exists('ld_is_installed') && ld_is_installed()) {
+        $effCfg = ld_config();
+    }
+    if (is_array($effCfg)) {
+        $extBase = ld_external_relay_base($effCfg);
+        $token = (string)($effCfg['relay_secret'] ?? '');
+        if ($extBase !== '' && $token !== '') {
+            ld_external_relay_http(
+                $extBase,
+                $token,
+                'POST',
+                '/admin/block',
+                (string)json_encode(['device_id' => $id9, 'blocked' => $blocked]),
+                2.5,
+                'application/json'
+            );
         }
     }
 }

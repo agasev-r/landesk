@@ -59,7 +59,15 @@ def test_config_theme_migration_mini_mode_and_relay_token(tmp_path: Path):
     assert migrated.appearance == "light"
     assert migrated.theme_version == 2
     assert len(migrated.relay_room_id) == 9 and migrated.relay_room_id.isdigit()
-    assert migrated.relay_url == "https://desk.hostnet.space/relay.php"
+    assert migrated.relay_url == "https://relay.hostnet.space/relay.php"
+
+    # Старый URL desk.hostnet.space/relay.php автоматически мигрирует на Go-релей relay.hostnet.space
+    legacy_url_path = tmp_path / "legacy_url.json"
+    legacy_url_path.write_text(
+        json.dumps({"relay_url": "https://desk.hostnet.space/relay.php"}),
+        encoding="utf-8",
+    )
+    assert AppConfig.load(legacy_url_path).relay_url == "https://relay.hostnet.space/relay.php"
 
     # Конфиг v2 сохраняет выбранную тему, режим мини-окна и шифрованный Relay-токен
     migrated.appearance = "dark"

@@ -1,0 +1,835 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	maxPushBytes    = 8 * 1024 * 1024
+	maxOnlineRooms  = 200
+	relayVersionStr = "3.0"
+	relayServiceStr = "HostNet LanDesk Go Relay"
+)
+
+var (
+	reNineDigits = regexp.MustCompile(`^\d{9}$`)
+	reRoomSlug   = regexp.MustCompile(`^[A-Za-z0-9._-]{2,48}$`)
+	reCallerSlug = regexp.MustCompile(`^[A-Za-z0-9._:@-]{2,48}$`)
+	reSid        = regexp.MustCompile(`^[a-f0-9]{16,64}$`)
+	reSpacesDash = regexp.MustCompile(`[\s-]+`)
+)
+
+type PendingSession struct {
+	SID      string `json:"sid"`
+	ClientIP string `json:"client_ip"`
+	Caller   string `json:"caller"`
+	TS       int64  `json:"ts"`
+}
+
+type RoomState struct {
+	ID            string
+	Hostname      string
+	LocalIP       string
+	ClientIP      string
+	Version       string
+	LastHeartbeat time.Time
+	Pending       []PendingSession
+	Notify        chan struct{}
+}
+
+func (r *RoomState) signalLocked() {
+	select {
+	case r.Notify <- struct{}{}:
+	default:
+	}
+}
+
+type StreamPipe struct {
+	Chunks [][]byte
+	Notify chan struct{}
+}
+
+func newStreamPipe() *StreamPipe {
+	return &StreamPipe{Notify: make(chan struct{}, 1)}
+}
+
+func (p *StreamPipe) signalLocked() {
+	select {
+	case p.Notify <- struct{}{}:
+	default:
+	}
+}
+
+type RelaySession struct {
+	SID          string
+	RoomID       string
+	CallerID     string
+	CreatedAt    time.Time
+	LastActivity time.Time
+	Closed       bool
+	C2S          *StreamPipe
+	S2C          *StreamPipe
+	mu           sync.Mutex
+}
+
+func (s *RelaySession) closeLocked() {
+	if s.Closed {
+		return
+	}
+	s.Closed = true
+	s.C2S.Chunks = nil
+	s.S2C.Chunks = nil
+	s.C2S.signalLocked()
+	s.S2C.signalLocked()
+}
+
+type RelayHub struct {
+	cfg   Config
+	store *LanRelayStore
+
+	mu       sync.RWMutex
+	rooms    map[string]*RoomState
+	sessions map[string]*RelaySession
+}
+
+func NewRelayHub(cfg Config, store *LanRelayStore) *RelayHub {
+	if cfg.RoomTTLSec <= 0 {
+		cfg.RoomTTLSec = 45
+	}
+	if cfg.SessionTTLSec <= 0 {
+		cfg.SessionTTLSec = 120
+	}
+	return &RelayHub{
+		cfg:      cfg,
+		store:    store,
+		rooms:    make(map[string]*RoomState),
+		sessions: make(map[string]*RelaySession),
+	}
+}
+
+func (h *RelayHub) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/health", h.handleHealth)
+	mux.HandleFunc("/relay.php", h.withToken(h.handleRelay))
+	mux.HandleFunc("/api/relay", h.withToken(h.handleRelay))
+	mux.HandleFunc("/admin/block", h.withToken(h.handleAdminBlock))
+	mux.HandleFunc("/admin/stats", h.withToken(h.handleAdminStats))
+	mux.HandleFunc("/admin/devices", h.withToken(h.handleAdminDevices))
+	mux.HandleFunc("/lanrelay/", h.withToken(h.handleLanRelay))
+}
+
+func (h *RelayHub) withToken(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+		w.Header().Set("X-Accel-Buffering", "no")
+		tok := strings.TrimSpace(r.Header.Get("X-Relay-Token"))
+		if h.cfg.RelayToken == "" || tok == "" || subtle.ConstantTimeCompare([]byte(h.cfg.RelayToken), []byte(tok)) != 1 {
+			writeJSON(w, http.StatusForbidden, map[string]interface{}{
+				"ok":    false,
+				"error": "Неверный X-Relay-Token.",
+			})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (h *RelayHub) handleHealth(w http.ResponseWriter, r *http.Request) {
+	h.mu.RLock()
+	roomCount := len(h.rooms)
+	sessCount := len(h.sessions)
+	h.mu.RUnlock()
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":       true,
+		"service":  relayServiceStr,
+		"version":  relayVersionStr,
+		"rooms":    roomCount,
+		"sessions": sessCount,
+	})
+}
+
+func (h *RelayHub) IsRoomOnline(roomID string) bool {
+	if h.store.IsBlocked(roomID) {
+		return false
+	}
+	h.mu.RLock()
+	rs, ok := h.rooms[roomID]
+	if !ok {
+		h.mu.RUnlock()
+		return false
+	}
+	hb := rs.LastHeartbeat
+	h.mu.RUnlock()
+	return time.Since(hb) <= time.Duration(h.cfg.RoomTTLSec)*time.Second
+}
+
+func (h *RelayHub) SetBlocked(deviceID string, blocked bool) {
+	norm := normalizeRoomID(deviceID)
+	if norm == "" {
+		return
+	}
+	h.store.SetBlocked(norm, blocked)
+	if !blocked {
+		return
+	}
+	// Immediately drop pending host_poll and close active sessions.
+	h.mu.Lock()
+	if rs, ok := h.rooms[norm]; ok {
+		rs.Pending = nil
+		rs.signalLocked()
+		delete(h.rooms, norm)
+	}
+	var toClose []*RelaySession
+	for sid, sess := range h.sessions {
+		if sess.RoomID == norm || sess.CallerID == norm {
+			toClose = append(toClose, sess)
+			delete(h.sessions, sid)
+		}
+	}
+	h.mu.Unlock()
+	for _, sess := range toClose {
+		sess.mu.Lock()
+		sess.closeLocked()
+		sess.mu.Unlock()
+	}
+}
+
+func (h *RelayHub) RunGC(ctx context.Context) {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			h.gcOnce()
+		}
+	}
+}
+
+func (h *RelayHub) gcOnce() {
+	now := time.Now()
+	roomMaxAge := time.Duration(h.cfg.RoomTTLSec*4) * time.Second
+	if roomMaxAge < 5*time.Minute {
+		roomMaxAge = 5 * time.Minute
+	}
+	sessMaxAge := time.Duration(h.cfg.SessionTTLSec) * time.Second
+
+	h.mu.Lock()
+	for id, rs := range h.rooms {
+		if now.Sub(rs.LastHeartbeat) > roomMaxAge {
+			rs.signalLocked()
+			delete(h.rooms, id)
+		}
+	}
+	var expired []*RelaySession
+	for sid, sess := range h.sessions {
+		sess.mu.Lock()
+		idle := now.Sub(sess.LastActivity) > sessMaxAge
+		sess.mu.Unlock()
+		if idle {
+			expired = append(expired, sess)
+			delete(h.sessions, sid)
+		}
+	}
+	h.mu.Unlock()
+
+	for _, sess := range expired {
+		sess.mu.Lock()
+		sess.closeLocked()
+		sess.mu.Unlock()
+	}
+}
+
+func (h *RelayHub) handleRelay(w http.ResponseWriter, r *http.Request) {
+	action := r.URL.Query().Get("action")
+	switch action {
+	case "ping":
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"ok":      true,
+			"service": relayServiceStr,
+			"version": relayVersionStr,
+		})
+	case "check_online":
+		h.handleCheckOnline(w, r)
+	case "host_poll":
+		h.handleHostPoll(w, r)
+	case "host_offline":
+		h.handleHostOffline(w, r)
+	case "client_connect":
+		h.handleClientConnect(w, r)
+	case "push":
+		h.handlePush(w, r)
+	case "pull":
+		h.handlePull(w, r)
+	case "close":
+		h.handleClose(w, r)
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"ok":    false,
+			"error": "Неизвестное действие.",
+		})
+	}
+}
+
+func (h *RelayHub) handleCheckOnline(w http.ResponseWriter, r *http.Request) {
+	raw := r.URL.Query().Get("rooms")
+	out := make(map[string]bool)
+	for _, part := range strings.Split(raw, ",") {
+		id := normalizeRoomID(part)
+		if id == "" || !validateRoom(id) {
+			continue
+		}
+		out[id] = h.IsRoomOnline(id)
+		if len(out) >= maxOnlineRooms {
+			break
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":     true,
+		"online": out,
+	})
+}
+
+func (h *RelayHub) handleHostPoll(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	room := normalizeRoomID(q.Get("room"))
+	if !validateRoom(room) {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"ok":    false,
+			"error": "Некоректний ID пристрою (потрібно 9 цифр).",
+		})
+		return
+	}
+	if h.store.IsBlocked(room) {
+		writeJSON(w, http.StatusForbidden, map[string]interface{}{
+			"ok":    false,
+			"error": "Заблоковано адміністратором",
+		})
+		return
+	}
+
+	waitSec := clampFloat(parseFloatOr(q.Get("wait"), 3.0), 0.0, 5.0)
+	hostname := strings.TrimSpace(q.Get("hostname"))
+	localIP := strings.TrimSpace(q.Get("local_ip"))
+	ver := strings.TrimSpace(q.Get("ver"))
+	clientIP := clientIPFromRequest(r)
+
+	dev, _ := h.store.UpsertDevice(room, hostname, localIP, clientIP, ver)
+
+	h.mu.Lock()
+	rs, ok := h.rooms[room]
+	if !ok {
+		rs = &RoomState{
+			ID:     room,
+			Notify: make(chan struct{}, 1),
+		}
+		h.rooms[room] = rs
+	}
+	if hostname != "" {
+		rs.Hostname = hostname
+	}
+	if localIP != "" {
+		rs.LocalIP = localIP
+	}
+	if clientIP != "" {
+		rs.ClientIP = clientIP
+	}
+	if ver != "" {
+		rs.Version = ver
+	}
+	rs.LastHeartbeat = time.Now()
+	if len(rs.Pending) > 0 {
+		sessions := rs.Pending
+		rs.Pending = nil
+		h.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"ok":         true,
+			"sessions":   sessions,
+			"virtual_ip": dev.VirtualIP,
+		})
+		return
+	}
+	notifyCh := rs.Notify
+	h.mu.Unlock()
+
+	if waitSec > 0 {
+		timer := time.NewTimer(time.Duration(waitSec * float64(time.Second)))
+		defer timer.Stop()
+		select {
+		case <-notifyCh:
+		case <-timer.C:
+		case <-r.Context().Done():
+			return
+		}
+	}
+
+	if h.store.IsBlocked(room) {
+		writeJSON(w, http.StatusForbidden, map[string]interface{}{
+			"ok":    false,
+			"error": "Заблоковано адміністратором",
+		})
+		return
+	}
+
+	var sessions []PendingSession
+	h.mu.Lock()
+	if cur, ok := h.rooms[room]; ok {
+		cur.LastHeartbeat = time.Now()
+		if len(cur.Pending) > 0 {
+			sessions = cur.Pending
+			cur.Pending = nil
+		}
+	}
+	h.mu.Unlock()
+
+	if sessions == nil {
+		sessions = []PendingSession{}
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":         true,
+		"sessions":   sessions,
+		"virtual_ip": dev.VirtualIP,
+	})
+}
+
+func (h *RelayHub) handleHostOffline(w http.ResponseWriter, r *http.Request) {
+	room := normalizeRoomID(r.URL.Query().Get("room"))
+	if !validateRoom(room) {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"ok":    false,
+			"error": "Некоректний ID.",
+		})
+		return
+	}
+	h.mu.Lock()
+	if rs, ok := h.rooms[room]; ok {
+		rs.signalLocked()
+		delete(h.rooms, room)
+	}
+	h.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
+}
+
+func (h *RelayHub) handleClientConnect(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	room := normalizeRoomID(q.Get("room"))
+	caller := normalizeRoomID(q.Get("caller"))
+	if !validateRoom(room) {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"ok":    false,
+			"error": "Некоректний ID пристрою.",
+		})
+		return
+	}
+	if caller != "" && !reCallerSlug.MatchString(caller) {
+		caller = ""
+	}
+	if h.store.IsBlocked(room) {
+		writeJSON(w, http.StatusForbidden, map[string]interface{}{
+			"ok":    false,
+			"error": "Цільовий ПК заблоковано адміністратором.",
+		})
+		return
+	}
+	if caller != "" && h.store.IsBlocked(caller) {
+		writeJSON(w, http.StatusForbidden, map[string]interface{}{
+			"ok":    false,
+			"error": "Ваш ПК заблоковано адміністратором.",
+		})
+		return
+	}
+	if !h.IsRoomOnline(room) {
+		writeJSON(w, http.StatusNotFound, map[string]interface{}{
+			"ok":    false,
+			"error": "ПК з ID " + formatDeviceID(room) + " зараз не в мережі.",
+		})
+		return
+	}
+
+	sid, err := randomHex(16)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
+			"ok":    false,
+			"error": "Не вдалося створити сесію.",
+		})
+		return
+	}
+	clientIP := clientIPFromRequest(r)
+	if clientIP == "" {
+		clientIP = "relay"
+	}
+	now := time.Now()
+	sess := &RelaySession{
+		SID:          sid,
+		RoomID:       room,
+		CallerID:     caller,
+		CreatedAt:    now,
+		LastActivity: now,
+		C2S:          newStreamPipe(),
+		S2C:          newStreamPipe(),
+	}
+
+	h.mu.Lock()
+	rs, ok := h.rooms[room]
+	if !ok || time.Since(rs.LastHeartbeat) > time.Duration(h.cfg.RoomTTLSec)*time.Second {
+		h.mu.Unlock()
+		writeJSON(w, http.StatusNotFound, map[string]interface{}{
+			"ok":    false,
+			"error": "ПК з ID " + formatDeviceID(room) + " зараз не в мережі.",
+		})
+		return
+	}
+	h.sessions[sid] = sess
+	rs.Pending = append(rs.Pending, PendingSession{
+		SID:      sid,
+		ClientIP: clientIP,
+		Caller:   caller,
+		TS:       now.Unix(),
+	})
+	rs.signalLocked()
+	h.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":  true,
+		"sid": sid,
+	})
+}
+
+func (h *RelayHub) isSessionBlocked(sess *RelaySession) bool {
+	if h.store.IsBlocked(sess.RoomID) {
+		return true
+	}
+	if sess.CallerID != "" && h.store.IsBlocked(sess.CallerID) {
+		return true
+	}
+	return false
+}
+
+func (h *RelayHub) handlePush(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	sid := q.Get("sid")
+	dir := q.Get("dir")
+	if !reSid.MatchString(sid) || (dir != "c2s" && dir != "s2c") {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"ok":    false,
+			"error": "Некорректные параметры push.",
+		})
+		return
+	}
+
+	h.mu.RLock()
+	sess, ok := h.sessions[sid]
+	h.mu.RUnlock()
+	if !ok {
+		w.WriteHeader(http.StatusGone)
+		return
+	}
+
+	if h.isSessionBlocked(sess) {
+		sess.mu.Lock()
+		sess.closeLocked()
+		sess.mu.Unlock()
+		w.WriteHeader(http.StatusGone)
+		return
+	}
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxPushBytes+1))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
+			"ok":    false,
+			"error": "Ошибка чтения данных.",
+		})
+		return
+	}
+	if len(body) == 0 {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if len(body) > maxPushBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]interface{}{
+			"ok":    false,
+			"error": "Превышен лимит пакета.",
+		})
+		return
+	}
+
+	sess.mu.Lock()
+	if sess.Closed {
+		sess.mu.Unlock()
+		w.WriteHeader(http.StatusGone)
+		return
+	}
+	pipe := sess.C2S
+	if dir == "s2c" {
+		pipe = sess.S2C
+	}
+	pipe.Chunks = append(pipe.Chunks, body)
+	pipe.signalLocked()
+	sess.LastActivity = time.Now()
+	sess.mu.Unlock()
+
+	w.WriteHeader(http.StatusOK)
+}
+
+func (h *RelayHub) handlePull(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	sid := q.Get("sid")
+	dir := q.Get("dir")
+	if !reSid.MatchString(sid) || (dir != "c2s" && dir != "s2c") {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"ok":    false,
+			"error": "Некорректные параметры pull.",
+		})
+		return
+	}
+
+	h.mu.RLock()
+	sess, ok := h.sessions[sid]
+	h.mu.RUnlock()
+	if !ok {
+		w.WriteHeader(http.StatusGone)
+		return
+	}
+
+	waitSec := clampFloat(parseFloatOr(q.Get("wait"), 2.0), 0.0, 4.0)
+	deadline := time.Now().Add(time.Duration(waitSec * float64(time.Second)))
+
+	for {
+		if h.isSessionBlocked(sess) {
+			sess.mu.Lock()
+			sess.closeLocked()
+			sess.mu.Unlock()
+			w.WriteHeader(http.StatusGone)
+			return
+		}
+
+		sess.mu.Lock()
+		if sess.Closed {
+			sess.mu.Unlock()
+			w.WriteHeader(http.StatusGone)
+			return
+		}
+		pipe := sess.C2S
+		if dir == "s2c" {
+			pipe = sess.S2C
+		}
+		if len(pipe.Chunks) > 0 {
+			chunks := pipe.Chunks
+			pipe.Chunks = nil
+			sess.LastActivity = time.Now()
+			sess.mu.Unlock()
+
+			total := 0
+			for _, c := range chunks {
+				total += len(c)
+			}
+			payload := make([]byte, 0, total)
+			for _, c := range chunks {
+				payload = append(payload, c...)
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+			return
+		}
+		notifyCh := pipe.Notify
+		sess.mu.Unlock()
+
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			break
+		}
+		timer := time.NewTimer(rem)
+		select {
+		case <-notifyCh:
+			timer.Stop()
+		case <-timer.C:
+		case <-r.Context().Done():
+			timer.Stop()
+			return
+		}
+	}
+
+	sess.mu.Lock()
+	sess.LastActivity = time.Now()
+	sess.mu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *RelayHub) handleClose(w http.ResponseWriter, r *http.Request) {
+	sid := r.URL.Query().Get("sid")
+	if !reSid.MatchString(sid) {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
+			"ok":    false,
+			"error": "Некорректный sid.",
+		})
+		return
+	}
+	h.mu.Lock()
+	sess, ok := h.sessions[sid]
+	h.mu.Unlock()
+	if ok {
+		sess.mu.Lock()
+		sess.closeLocked()
+		sess.LastActivity = time.Now()
+		sess.mu.Unlock()
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
+}
+
+func (h *RelayHub) handleAdminBlock(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{"ok": false, "error": "Method not allowed"})
+		return
+	}
+	var req struct {
+		DeviceID string `json:"device_id"`
+		Blocked  bool   `json:"blocked"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid JSON"})
+		return
+	}
+	id := normalizeRoomID(req.DeviceID)
+	if !validateRoom(id) {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid device_id"})
+		return
+	}
+	h.SetBlocked(id, req.Blocked)
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":        true,
+		"device_id": id,
+		"blocked":   req.Blocked,
+	})
+}
+
+func (h *RelayHub) handleAdminStats(w http.ResponseWriter, r *http.Request) {
+	h.mu.RLock()
+	rooms := len(h.rooms)
+	online := 0
+	cutoff := time.Now().Add(-time.Duration(h.cfg.RoomTTLSec) * time.Second)
+	for id, rs := range h.rooms {
+		if rs.LastHeartbeat.After(cutoff) && !h.store.IsBlocked(id) {
+			online++
+		}
+	}
+	sessions := len(h.sessions)
+	h.mu.RUnlock()
+
+	devCount, grpCount, blkCount := h.store.Counts()
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":             true,
+		"service":        relayServiceStr,
+		"version":        relayVersionStr,
+		"rooms_cached":   rooms,
+		"online_devices": online,
+		"active_sessions": sessions,
+		"total_devices":  devCount,
+		"groups":         grpCount,
+		"blocked":        blkCount,
+	})
+}
+
+func (h *RelayHub) handleAdminDevices(w http.ResponseWriter, r *http.Request) {
+	devs := h.store.ListDevices()
+	type DeviceView struct {
+		DeviceRecord
+		Online bool `json:"online"`
+	}
+	out := make([]DeviceView, 0, len(devs))
+	for _, d := range devs {
+		out = append(out, DeviceView{
+			DeviceRecord: d,
+			Online:       h.IsRoomOnline(d.DeviceID),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":      true,
+		"devices": out,
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, data interface{}) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(data)
+}
+
+func normalizeRoomID(raw string) string {
+	clean := strings.TrimSpace(raw)
+	compact := reSpacesDash.ReplaceAllString(clean, "")
+	if reNineDigits.MatchString(compact) {
+		return compact
+	}
+	return clean
+}
+
+func validateRoom(room string) bool {
+	return reNineDigits.MatchString(room) || reRoomSlug.MatchString(room)
+}
+
+func formatDeviceID(id string) string {
+	if len(id) == 9 && reNineDigits.MatchString(id) {
+		return id[0:3] + " " + id[3:6] + " " + id[6:9]
+	}
+	return id
+}
+
+func clientIPFromRequest(r *http.Request) string {
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		parts := strings.Split(xff, ",")
+		if p := strings.TrimSpace(parts[0]); p != "" {
+			return p
+		}
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		return xri
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+func randomHex(nBytes int) (string, error) {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func parseFloatOr(s string, def float64) float64 {
+	if s == "" {
+		return def
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return def
+	}
+	return v
+}
+
+func clampFloat(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
