@@ -10,12 +10,20 @@ import (
 
 type VPNBridge struct{}
 
-func NewVPNBridge(store *LanRelayStore, udpPlane *UDPPlane, chapSecretsPath string) (*VPNBridge, error) {
+func NewVPNBridge(store *LanRelayStore, udpPlane *UDPPlane, chapSecretsPath string, wgEnabled bool, wgPort int, wgKeyFile string) (*VPNBridge, error) {
 	return nil, errors.New("vpn bridge is only supported on Linux")
 }
 
 func (b *VPNBridge) IsActive() bool {
 	return false
+}
+
+func (b *VPNBridge) WGPublicKey() string {
+	return ""
+}
+
+func (b *VPNBridge) SyncWireGuard() error {
+	return nil
 }
 
 func (b *VPNBridge) Close() error {

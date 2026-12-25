@@ -74,12 +74,14 @@ type VPNClient struct {
 	GroupID    string `json:"group_id"`
 	DeviceID   string `json:"device_id"`
 	Name       string `json:"name"`
-	Protocol   string `json:"protocol"` // "l2tp" | "pptp" | "both"
+	Protocol   string `json:"protocol"` // "wireguard" | "l2tp" | "pptp" | "both"
 	Username   string `json:"username"`
 	Password   string `json:"password"`
 	VirtualIP  string `json:"virtual_ip"`
 	PrivKeyB64 string `json:"priv_key_b64,omitempty"`
 	PubKeyB64  string `json:"pub_key_b64,omitempty"`
+	WGPrivKey  string `json:"wg_private_key,omitempty"`
+	WGPubKey   string `json:"wg_public_key,omitempty"`
 	Enabled    bool   `json:"enabled"`
 	CreatedAt  int64  `json:"created_at"`
 }
@@ -93,9 +95,17 @@ type VPNClientView struct {
 	Username  string `json:"username"`
 	Password  string `json:"password"`
 	VirtualIP string `json:"virtual_ip"`
+	WGPrivKey string `json:"wg_private_key,omitempty"`
+	WGPubKey  string `json:"wg_public_key,omitempty"`
 	Enabled   bool   `json:"enabled"`
 	Online    bool   `json:"online"`
 	CreatedAt int64  `json:"created_at"`
+}
+
+type WireGuardPeerEntry struct {
+	VirtualIP  string
+	WGPubKey   string
+	AllowedIPs []string
 }
 
 type ChapSecretEntry struct {
@@ -260,8 +270,8 @@ func isReservedPoolOffset(offset uint32) bool {
 	b1 := (offset >> 16) & 0xFF
 	b2 := (offset >> 8) & 0xFF
 	b3 := offset & 0xFF
-	// Skip network (.0.0), local FQDN DNS / gateway (.0.1), and host .0/.255 edges
-	if offset == 0 || offset == 1 || b3 == 0 || b3 == 255 {
+	// Skip network (.0.0), local FQDN DNS / gateway (.0.1), WireGuard server (.0.2), and host .0/.255 edges
+	if offset == 0 || offset == 1 || offset == 2 || b3 == 0 || b3 == 255 {
 		return true
 	}
 	// Reserve PPTP fallback (100.127.250.0/24), L2TP fallback (100.127.251.0/24), and top /24 (100.127.255.0/24)
@@ -288,7 +298,7 @@ func (s *LanRelayStore) allocateUniqueIPLocked() string {
 		}
 	}
 	// Deterministic fallback scan
-	for offset := uint32(2); offset < cgnatPoolSize; offset++ {
+	for offset := uint32(3); offset < cgnatPoolSize; offset++ {
 		if isReservedPoolOffset(offset) {
 			continue
 		}
@@ -878,6 +888,8 @@ func vpnClientToView(vc *VPNClient, online bool) VPNClientView {
 		Username:  vc.Username,
 		Password:  vc.Password,
 		VirtualIP: vc.VirtualIP,
+		WGPrivKey: vc.WGPrivKey,
+		WGPubKey:  vc.WGPubKey,
 		Enabled:   vc.Enabled,
 		Online:    online,
 		CreatedAt: vc.CreatedAt,
@@ -893,23 +905,38 @@ func (s *LanRelayStore) CreateVPNClient(groupID, name, protocol, username, passw
 	if protocol == "" {
 		protocol = "both"
 	}
-	if protocol != "l2tp" && protocol != "pptp" && protocol != "both" {
-		return VPNClientView{}, fmt.Errorf("invalid protocol (allowed: l2tp, pptp, both)")
-	}
-	username = strings.TrimSpace(username)
-	if !isValidVPNUsername(username) {
-		return VPNClientView{}, fmt.Errorf("username must be 3-32 chars (A-Z, a-z, 0-9, ., _, -)")
-	}
-	password = strings.TrimSpace(password)
-	if password == "" {
-		password = generateVPNPassword(16)
-	}
-	if len(password) < 6 || len(password) > 64 {
-		return VPNClientView{}, fmt.Errorf("password must be 6-64 chars")
+	if protocol != "wireguard" && protocol != "l2tp" && protocol != "pptp" && protocol != "both" {
+		return VPNClientView{}, fmt.Errorf("invalid protocol (allowed: wireguard, l2tp, pptp, both)")
 	}
 	vid, err := randomHex(6)
 	if err != nil {
 		return VPNClientView{}, err
+	}
+	username = strings.TrimSpace(username)
+	password = strings.TrimSpace(password)
+	wgPriv, wgPub := "", ""
+	if protocol == "wireguard" {
+		if username == "" {
+			username = "wg_" + vid
+		}
+		if !isValidVPNUsername(username) {
+			return VPNClientView{}, fmt.Errorf("username must be 3-32 chars (A-Z, a-z, 0-9, ., _, -)")
+		}
+		password = ""
+		wgPriv, wgPub, err = GenerateX25519Keypair()
+		if err != nil {
+			return VPNClientView{}, fmt.Errorf("wireguard keygen failed: %w", err)
+		}
+	} else {
+		if !isValidVPNUsername(username) {
+			return VPNClientView{}, fmt.Errorf("username must be 3-32 chars (A-Z, a-z, 0-9, ., _, -)")
+		}
+		if password == "" {
+			password = generateVPNPassword(16)
+		}
+		if len(password) < 6 || len(password) > 64 {
+			return VPNClientView{}, fmt.Errorf("password must be 6-64 chars")
+		}
 	}
 	privB64, pubB64, err := GenerateX25519Keypair()
 	if err != nil {
@@ -944,6 +971,8 @@ func (s *LanRelayStore) CreateVPNClient(groupID, name, protocol, username, passw
 		VirtualIP:  vip,
 		PrivKeyB64: privB64,
 		PubKeyB64:  pubB64,
+		WGPrivKey:  wgPriv,
+		WGPubKey:   wgPub,
 		Enabled:    true,
 		CreatedAt:  now,
 	}
@@ -1196,7 +1225,7 @@ func (s *LanRelayStore) RenderChapSecretsEntries() []ChapSecretEntry {
 	defer s.mu.RUnlock()
 	out := make([]ChapSecretEntry, 0, len(s.vpnClients))
 	for _, vc := range s.vpnClients {
-		if !vc.Enabled || vc.Username == "" || vc.Password == "" || vc.VirtualIP == "" {
+		if !vc.Enabled || vc.Protocol == "wireguard" || vc.Username == "" || vc.Password == "" || vc.VirtualIP == "" {
 			continue
 		}
 		out = append(out, ChapSecretEntry{
@@ -1208,6 +1237,78 @@ func (s *LanRelayStore) RenderChapSecretsEntries() []ChapSecretEntry {
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Username < out[j].Username
 	})
+	return out
+}
+
+func (s *LanRelayStore) GetVPNClientByWGPubKey(pub string) (VPNClient, bool) {
+	pub = strings.TrimSpace(pub)
+	if pub == "" {
+		return VPNClient{}, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, vc := range s.vpnClients {
+		if vc.Protocol == "wireguard" && vc.WGPubKey == pub {
+			return *vc, true
+		}
+	}
+	return VPNClient{}, false
+}
+
+// RenderWireGuardPeers returns all enabled WireGuard VPN clients with deduplicated AllowedIPs
+// (always <vip>/32, plus enabled subnet VRF route targets where PrimaryDeviceID == vc.DeviceID,
+// and at most one 0.0.0.0/0 if an enabled exit route targets a WG client).
+func (s *LanRelayStore) RenderWireGuardPeers() []WireGuardPeerEntry {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var list []*VPNClient
+	for _, vc := range s.vpnClients {
+		if vc.Enabled && vc.Protocol == "wireguard" && vc.WGPubKey != "" && vc.VirtualIP != "" {
+			list = append(list, vc)
+		}
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].CreatedAt != list[j].CreatedAt {
+			return list[i].CreatedAt < list[j].CreatedAt
+		}
+		return list[i].ID < list[j].ID
+	})
+
+	claimedCIDR := make(map[string]bool)
+	out := make([]WireGuardPeerEntry, 0, len(list))
+	for _, vc := range list {
+		allowed := []string{vc.VirtualIP + "/32"}
+		claimedCIDR[vc.VirtualIP+"/32"] = true
+		if g, ok := s.groups[vc.GroupID]; ok {
+			for _, rt := range g.Routes {
+				if !rt.Enabled || rt.PrimaryDeviceID != vc.DeviceID {
+					continue
+				}
+				kind := strings.ToLower(strings.TrimSpace(rt.Kind))
+				target := strings.TrimSpace(rt.Target)
+				if kind == "subnet" && target != "" {
+					if _, ipNet, err := net.ParseCIDR(target); err == nil {
+						cidr := ipNet.String()
+						if !claimedCIDR[cidr] {
+							claimedCIDR[cidr] = true
+							allowed = append(allowed, cidr)
+						}
+					}
+				} else if kind == "exit" {
+					if !claimedCIDR["0.0.0.0/0"] {
+						claimedCIDR["0.0.0.0/0"] = true
+						allowed = append(allowed, "0.0.0.0/0")
+					}
+				}
+			}
+		}
+		out = append(out, WireGuardPeerEntry{
+			VirtualIP:  vc.VirtualIP,
+			WGPubKey:   vc.WGPubKey,
+			AllowedIPs: allowed,
+		})
+	}
 	return out
 }
 
@@ -1601,12 +1702,28 @@ func (h *RelayHub) handleLanRelay(w http.ResponseWriter, r *http.Request) {
 		if host == "" {
 			host = "relay.hostnet.space"
 		}
+		wgPub := ""
+		if h.bridge != nil {
+			wgPub = h.bridge.WGPublicKey()
+		}
+		if wgPub == "" && strings.TrimSpace(h.cfg.WGKeyFile) != "" {
+			if raw, err := os.ReadFile(strings.TrimSpace(h.cfg.WGKeyFile) + ".pub"); err == nil {
+				wgPub = strings.TrimSpace(string(raw))
+			}
+		}
+		wgPort := h.cfg.WGPort
+		if wgPort <= 0 {
+			wgPort = 51820
+		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"ok":                true,
 			"server_host":       host,
 			"l2tp_psk":          h.cfg.L2TPPSK,
 			"vpn_bridge_active": h.bridge != nil && h.bridge.IsActive(),
-			"protocols":         []string{"l2tp", "pptp", "both"},
+			"wg_enabled":        h.cfg.WGEnabled && wgPub != "",
+			"wg_port":           wgPort,
+			"wg_public_key":     wgPub,
+			"protocols":         []string{"wireguard", "l2tp", "pptp", "both"},
 			"subnet":            "100.64.0.0/10",
 			"vpn_clients_count": h.store.VPNClientCount(),
 		})
@@ -1950,6 +2067,7 @@ func (h *RelayHub) handleLanRelay(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": err.Error()})
 			return
 		}
+		h.notifyVPNChanged()
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "group": g})
 
 	case strings.HasPrefix(sub, "device/") && strings.HasSuffix(sub, "/ip") && r.Method == http.MethodPost:

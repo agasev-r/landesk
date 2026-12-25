@@ -1276,6 +1276,7 @@ func TestReservedPoolIPsExcluded(t *testing.T) {
 	for _, bad := range []string{
 		"100.64.0.0",
 		"100.64.0.1",
+		"100.64.0.2",
 		"100.127.250.1",
 		"100.127.250.5",
 		"100.127.251.1",
@@ -1289,12 +1290,79 @@ func TestReservedPoolIPsExcluded(t *testing.T) {
 		}
 	}
 	for _, good := range []string{
-		"100.64.0.2",
+		"100.64.0.3",
 		"100.70.1.5",
 		"100.127.249.5",
 	} {
 		if !isValidPoolIP(good) {
 			t.Fatalf("expected valid pool IP %s to be accepted", good)
 		}
+	}
+}
+
+func TestWireGuardVPNClientCreateAndSyncConfig(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewLanRelayStore(dir)
+	if err != nil {
+		t.Fatalf("NewLanRelayStore failed: %v", err)
+	}
+	g, err := store.CreateGroup("WGNet", "roman", "mesh")
+	if err != nil {
+		t.Fatalf("CreateGroup failed: %v", err)
+	}
+
+	vc, err := store.CreateVPNClient(g.ID, "MikroTik-WG", "wireguard", "", "")
+	if err != nil {
+		t.Fatalf("CreateVPNClient wireguard failed: %v", err)
+	}
+	if vc.Protocol != "wireguard" {
+		t.Fatalf("expected protocol wireguard, got %q", vc.Protocol)
+	}
+	if len(vc.WGPrivKey) != 44 || len(vc.WGPubKey) != 44 {
+		t.Fatalf("expected 44-char base64 WG keys, got priv=%d pub=%d", len(vc.WGPrivKey), len(vc.WGPubKey))
+	}
+	if vc.Password != "" {
+		t.Fatalf("expected empty password for wireguard, got %q", vc.Password)
+	}
+	dev, ok := store.GetDevice(vc.DeviceID)
+	if !ok || !dev.IsGateway || !dev.IsVPNBridge {
+		t.Fatalf("expected WG device to be gateway+bridge, got %+v", dev)
+	}
+
+	// Must NOT appear in PPP chap-secrets
+	if chap := store.RenderChapSecretsEntries(); len(chap) != 0 {
+		t.Fatalf("wireguard client must not appear in chap-secrets: %+v", chap)
+	}
+
+	// Add subnet route pointing to WG client -> must appear in AllowedIPs
+	if _, err := store.ReplaceRoutes(g.ID, []VrfRoute{
+		{ID: "r1", Kind: "subnet", Target: "192.168.55.0/24", PrimaryDeviceID: vc.DeviceID, Enabled: true},
+	}); err != nil {
+		t.Fatalf("ReplaceRoutes failed: %v", err)
+	}
+
+	peers := store.RenderWireGuardPeers()
+	if len(peers) != 1 {
+		t.Fatalf("expected 1 WG peer, got %d", len(peers))
+	}
+	if peers[0].WGPubKey != vc.WGPubKey {
+		t.Fatalf("WG pubkey mismatch")
+	}
+	if len(peers[0].AllowedIPs) != 2 || peers[0].AllowedIPs[0] != vc.VirtualIP+"/32" || peers[0].AllowedIPs[1] != "192.168.55.0/24" {
+		t.Fatalf("unexpected WG AllowedIPs: %+v", peers[0].AllowedIPs)
+	}
+
+	// Reverse lookup by WG pubkey
+	found, ok := store.GetVPNClientByWGPubKey(vc.WGPubKey)
+	if !ok || found.ID != vc.ID {
+		t.Fatalf("GetVPNClientByWGPubKey failed")
+	}
+
+	// Disabling removes from RenderWireGuardPeers
+	if _, err := store.ToggleVPNClient(vc.ID, false); err != nil {
+		t.Fatalf("ToggleVPNClient failed: %v", err)
+	}
+	if peers := store.RenderWireGuardPeers(); len(peers) != 0 {
+		t.Fatalf("disabled WG client must be excluded from RenderWireGuardPeers: %+v", peers)
 	}
 }

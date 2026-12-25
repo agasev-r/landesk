@@ -4148,6 +4148,18 @@ def test_quit_app_stops_service_tunnel_and_lanrelay_close_quits(monkeypatch, tmp
     assert "LanRelay" in ifaces
 
 
+def test_account_php_has_wireguard_ui_and_mikrotik_export():
+    """Перевіряє, що account.php містить WireGuard протокол, завантаження .conf і команди MikroTik."""
+    src = (WEB_SITE_DIR / "account.php").read_text(encoding="utf-8")
+    assert "in_array($vProto, ['wireguard', 'l2tp', 'pptp', 'both'], true)" in src
+    assert 'value="wireguard"' in src
+    assert "ldDownloadConf" in src
+    assert "/interface wireguard add name=wg-lanrelay" in src
+    assert "vpn_info" not in src or "wg_public_key" in src
+    assert "wg_public_key" in src
+    assert "wg_private_key" in src
+
+
 
 
 

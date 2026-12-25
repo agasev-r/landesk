@@ -22,17 +22,19 @@ import (
 )
 
 const (
-	tunDevicePath   = "/dev/net/tun"
-	tunIfaceName    = "lanrelay0"
-	tunIfaceCIDR    = "100.64.0.1/10"
-	tunIfaceMTU     = 1380
-	sysTunsetIFF    = 0x400454ca
-	iffTUN          = 0x0001
-	iffNoPI         = 0x1000
-	chapBeginMark   = "# BEGIN LANDESK-LANRELAY"
-	chapEndMark     = "# END LANDESK-LANRELAY"
-	transitMaxSize  = 32768
-	transitTTLSec   = 300
+	tunDevicePath  = "/dev/net/tun"
+	tunIfaceName   = "lanrelay0"
+	tunIfaceCIDR   = "100.64.0.1/10"
+	tunIfaceMTU    = 1380
+	wgIfaceName    = "wg0"
+	wgIfaceCIDR    = "100.64.0.2/32"
+	sysTunsetIFF   = 0x400454ca
+	iffTUN         = 0x0001
+	iffNoPI        = 0x1000
+	chapBeginMark  = "# BEGIN LANDESK-LANRELAY"
+	chapEndMark    = "# END LANDESK-LANRELAY"
+	transitMaxSize = 32768
+	transitTTLSec  = 300
 )
 
 type transitKey struct {
@@ -54,28 +56,47 @@ type VPNBridge struct {
 	udpPlane    *UDPPlane
 	chapSecrets string
 
+	wgEnabled    bool
+	wgPort       int
+	wgKeyFile    string
+	wgPubKey     string
+	wgMu         sync.Mutex
+	wgManagedIPs map[string]bool
+
 	mu             sync.RWMutex
 	tunFile        *os.File
 	rawSockFD      int
 	activePPPIP    map[string]bool
 	activePPPIface map[string]string
+	activeWGIP     map[string]bool
 	chapMu         sync.Mutex
 
 	transitMu    sync.RWMutex
 	transitOwner map[transitKey]transitEntry
 }
 
-func NewVPNBridge(store *LanRelayStore, udpPlane *UDPPlane, chapSecretsPath string) (*VPNBridge, error) {
+func NewVPNBridge(store *LanRelayStore, udpPlane *UDPPlane, chapSecretsPath string, wgEnabled bool, wgPort int, wgKeyFile string) (*VPNBridge, error) {
 	if strings.TrimSpace(chapSecretsPath) == "" {
 		chapSecretsPath = "/etc/ppp/chap-secrets"
+	}
+	if wgPort <= 0 {
+		wgPort = 51820
+	}
+	if strings.TrimSpace(wgKeyFile) == "" {
+		wgKeyFile = "/etc/landesk-relay/wg_server.key"
 	}
 	b := &VPNBridge{
 		store:          store,
 		udpPlane:       udpPlane,
 		chapSecrets:    chapSecretsPath,
+		wgEnabled:      wgEnabled,
+		wgPort:         wgPort,
+		wgKeyFile:      wgKeyFile,
+		wgManagedIPs:   make(map[string]bool),
 		rawSockFD:      -1,
 		activePPPIP:    make(map[string]bool),
 		activePPPIface: make(map[string]string),
+		activeWGIP:     make(map[string]bool),
 		transitOwner:   make(map[transitKey]transitEntry),
 	}
 	if err := b.openTUN(); err != nil {
@@ -86,7 +107,180 @@ func NewVPNBridge(store *LanRelayStore, udpPlane *UDPPlane, chapSecretsPath stri
 	} else {
 		log.Printf("vpn-bridge: warning: AF_PACKET socket open failed (transit inject will retry): %v", err)
 	}
+	if b.wgEnabled {
+		if err := b.ensureWGInterface(); err != nil {
+			log.Printf("vpn-bridge: wireguard init warning: %v", err)
+		}
+	}
 	return b, nil
+}
+
+func (b *VPNBridge) WGPublicKey() string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.wgPubKey
+}
+
+func (b *VPNBridge) ensureWGKeys() (string, string, error) {
+	if err := os.MkdirAll(filepath.Dir(b.wgKeyFile), 0700); err != nil {
+		return "", "", err
+	}
+	priv := ""
+	if raw, err := os.ReadFile(b.wgKeyFile); err == nil {
+		priv = strings.TrimSpace(string(raw))
+	} else if !os.IsNotExist(err) {
+		return "", "", err
+	}
+	if priv == "" {
+		genPriv, _, err := GenerateX25519Keypair()
+		if err != nil {
+			return "", "", err
+		}
+		priv = genPriv
+		if err := os.WriteFile(b.wgKeyFile, []byte(priv+"\n"), 0600); err != nil {
+			return "", "", err
+		}
+	}
+	cmd := exec.Command("wg", "pubkey")
+	cmd.Stdin = strings.NewReader(priv + "\n")
+	out, err := cmd.Output()
+	if err != nil {
+		return "", "", fmt.Errorf("wg pubkey failed: %w", err)
+	}
+	pub := strings.TrimSpace(string(out))
+	_ = os.WriteFile(b.wgKeyFile+".pub", []byte(pub+"\n"), 0644)
+	return priv, pub, nil
+}
+
+func (b *VPNBridge) ensureWGInterface() error {
+	_, pub, err := b.ensureWGKeys()
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
+	b.wgPubKey = pub
+	b.mu.Unlock()
+
+	if _, err := net.InterfaceByName(wgIfaceName); err != nil {
+		if out, aerr := exec.Command("ip", "link", "add", "dev", wgIfaceName, "type", "wireguard").CombinedOutput(); aerr != nil {
+			return fmt.Errorf("ip link add %s failed: %v (%s)", wgIfaceName, aerr, strings.TrimSpace(string(out)))
+		}
+	}
+	for _, args := range [][]string{
+		{"ip", "addr", "replace", wgIfaceCIDR, "dev", wgIfaceName},
+		{"ip", "link", "set", "dev", wgIfaceName, "mtu", strconv.Itoa(tunIfaceMTU), "up"},
+	} {
+		if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
+			return fmt.Errorf("%s failed: %v (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		}
+	}
+	log.Printf("vpn-bridge: WireGuard %s UP (%s port %d mtu %d)", wgIfaceName, wgIfaceCIDR, b.wgPort, tunIfaceMTU)
+	return nil
+}
+
+// SyncWireGuard applies live zero-downtime peer configuration to wg0 using `wg syncconf`.
+func (b *VPNBridge) SyncWireGuard() error {
+	if !b.wgEnabled {
+		return nil
+	}
+	b.wgMu.Lock()
+	defer b.wgMu.Unlock()
+
+	priv, pub, err := b.ensureWGKeys()
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
+	b.wgPubKey = pub
+	b.mu.Unlock()
+
+	if _, err := net.InterfaceByName(wgIfaceName); err != nil {
+		if err := b.ensureWGInterface(); err != nil {
+			return err
+		}
+	}
+
+	peers := b.store.RenderWireGuardPeers()
+	var sb strings.Builder
+	sb.WriteString("[Interface]\n")
+	sb.WriteString("PrivateKey = ")
+	sb.WriteString(priv)
+	sb.WriteByte('\n')
+	sb.WriteString("ListenPort = ")
+	sb.WriteString(strconv.Itoa(b.wgPort))
+	sb.WriteByte('\n')
+
+	newIPs := make(map[string]bool, len(peers))
+	for _, p := range peers {
+		sb.WriteString("\n[Peer]\n")
+		sb.WriteString("PublicKey = ")
+		sb.WriteString(p.WGPubKey)
+		sb.WriteByte('\n')
+		sb.WriteString("AllowedIPs = ")
+		sb.WriteString(strings.Join(p.AllowedIPs, ", "))
+		sb.WriteByte('\n')
+		newIPs[p.VirtualIP] = true
+	}
+
+	tmp, err := os.CreateTemp("", "landesk-wg-*.conf")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	_ = os.Chmod(tmpPath, 0600)
+	if _, err := tmp.WriteString(sb.String()); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+
+	if out, err := exec.Command("wg", "syncconf", wgIfaceName, tmpPath).CombinedOutput(); err != nil {
+		return fmt.Errorf("wg syncconf %s failed: %v (%s)", wgIfaceName, err, strings.TrimSpace(string(out)))
+	}
+
+	// Sync /32 kernel routes on wg0 for enabled WG peers
+	for vip := range newIPs {
+		_ = exec.Command("ip", "route", "replace", vip+"/32", "dev", wgIfaceName).Run()
+	}
+	for oldIP := range b.wgManagedIPs {
+		if !newIPs[oldIP] {
+			_ = exec.Command("ip", "route", "del", oldIP+"/32", "dev", wgIfaceName).Run()
+		}
+	}
+	b.wgManagedIPs = newIPs
+	return nil
+}
+
+func (b *VPNBridge) refreshWGHandshakes() {
+	if !b.wgEnabled {
+		return
+	}
+	out, err := exec.Command("wg", "show", wgIfaceName, "latest-handshakes").Output()
+	if err != nil {
+		return
+	}
+	now := time.Now().Unix()
+	found := make(map[string]bool)
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		pub := fields[0]
+		ts, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil || ts <= 0 || (now-ts) > 180 {
+			continue
+		}
+		if vc, ok := b.store.GetVPNClientByWGPubKey(pub); ok && vc.Enabled && vc.VirtualIP != "" {
+			found[vc.VirtualIP] = true
+		}
+	}
+	b.mu.Lock()
+	b.activeWGIP = found
+	b.mu.Unlock()
 }
 
 func (b *VPNBridge) ensureRawSock() (int, error) {
@@ -137,7 +331,7 @@ func (b *VPNBridge) openTUN() error {
 			return fmt.Errorf("%s failed: %v (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 		}
 	}
-	// Idempotent policy routing rule: route fwmark 0x64 (PPP -> 100.64.0.0/10) through lanrelay0 so Go enforces group ACL
+	// Idempotent policy routing rule: route fwmark 0x64 (PPP/WG -> 100.64.0.0/10) through lanrelay0 so Go enforces group ACL
 	_ = exec.Command("ip", "rule", "del", "fwmark", "0x64", "table", "200").Run()
 	if out, err := exec.Command("ip", "rule", "add", "fwmark", "0x64", "table", "200", "priority", "100").CombinedOutput(); err != nil {
 		log.Printf("vpn-bridge: warning: ip rule add fwmark 0x64 table 200 failed: %v (%s)", err, strings.TrimSpace(string(out)))
@@ -171,7 +365,7 @@ func (b *VPNBridge) Close() error {
 func (b *VPNBridge) IsIPOnlineOnPPP(virtualIP string) bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return b.activePPPIP[virtualIP]
+	return b.activePPPIP[virtualIP] || b.activeWGIP[virtualIP]
 }
 
 func (b *VPNBridge) getPPPIface(virtualIP string) string {
@@ -236,15 +430,7 @@ func (b *VPNBridge) WriteToTUN(ipPacket []byte) error {
 	return err
 }
 
-func (b *VPNBridge) sendDirectToPPP(virtualIP string, ipPacket []byte) error {
-	ifaceName := b.getPPPIface(virtualIP)
-	if ifaceName == "" {
-		b.refreshPPPRoutes()
-		ifaceName = b.getPPPIface(virtualIP)
-	}
-	if ifaceName == "" {
-		return fmt.Errorf("ppp interface for %s not found", virtualIP)
-	}
+func (b *VPNBridge) sendDirectToIface(ifaceName string, ipPacket []byte) error {
 	iface, err := net.InterfaceByName(ifaceName)
 	if err != nil {
 		return err
@@ -260,7 +446,19 @@ func (b *VPNBridge) sendDirectToPPP(virtualIP string, ipPacket []byte) error {
 	return syscall.Sendto(rawFD, ipPacket, 0, sa)
 }
 
-// DisconnectVPNClient immediately tears down the active pppX session for virtualIP.
+func (b *VPNBridge) sendDirectToPPP(virtualIP string, ipPacket []byte) error {
+	ifaceName := b.getPPPIface(virtualIP)
+	if ifaceName == "" {
+		b.refreshPPPRoutes()
+		ifaceName = b.getPPPIface(virtualIP)
+	}
+	if ifaceName == "" {
+		return fmt.Errorf("ppp interface for %s not found", virtualIP)
+	}
+	return b.sendDirectToIface(ifaceName, ipPacket)
+}
+
+// DisconnectVPNClient immediately tears down the active pppX session or wg0 route for virtualIP.
 func (b *VPNBridge) DisconnectVPNClient(virtualIP string) {
 	vip := strings.TrimSpace(virtualIP)
 	if vip == "" {
@@ -284,14 +482,18 @@ func (b *VPNBridge) DisconnectVPNClient(virtualIP string) {
 		_ = exec.Command("ip", "link", "set", "dev", iface, "down").Run()
 		log.Printf("vpn-bridge: disconnected %s (%s)", vip, iface)
 	}
+	if b.wgEnabled {
+		_ = exec.Command("ip", "route", "del", vip+"/32", "dev", wgIfaceName).Run()
+	}
 	b.mu.Lock()
 	delete(b.activePPPIP, vip)
 	delete(b.activePPPIface, vip)
+	delete(b.activeWGIP, vip)
 	b.mu.Unlock()
 }
 
 // WriteToVPNClient delivers packets addressed directly to vc.VirtualIP via TUN,
-// and injects gateway transit packets (Exit Node / LAN subnets) directly into the client's PPP interface.
+// and injects gateway transit packets (Exit Node / LAN subnets) directly into the client's PPP or WireGuard interface.
 func (b *VPNBridge) WriteToVPNClient(vc *VPNClient, ipPacket []byte) error {
 	if vc == nil || len(ipPacket) < 20 || (ipPacket[0]>>4) != 4 {
 		return fmt.Errorf("invalid ipv4 packet")
@@ -303,6 +505,9 @@ func (b *VPNBridge) WriteToVPNClient(vc *VPNClient, ipPacket []byte) error {
 	}
 
 	b.recordTransit(innerSrc, innerDst, vc.VirtualIP)
+	if vc.Protocol == "wireguard" {
+		return b.sendDirectToIface(wgIfaceName, ipPacket)
+	}
 	return b.sendDirectToPPP(vc.VirtualIP, ipPacket)
 }
 
@@ -310,7 +515,11 @@ func (b *VPNBridge) Serve(ctx context.Context) {
 	if err := b.SyncChapSecrets(); err != nil {
 		log.Printf("vpn-bridge: initial chap-secrets sync warning: %v", err)
 	}
+	if err := b.SyncWireGuard(); err != nil {
+		log.Printf("vpn-bridge: initial wireguard sync warning: %v", err)
+	}
 	b.refreshPPPRoutes()
+	b.refreshWGHandshakes()
 
 	go func() {
 		ticker := time.NewTicker(2 * time.Second)
@@ -321,6 +530,7 @@ func (b *VPNBridge) Serve(ctx context.Context) {
 				return
 			case <-ticker.C:
 				b.refreshPPPRoutes()
+				b.refreshWGHandshakes()
 				b.pruneTransit()
 			}
 		}
@@ -389,7 +599,11 @@ func (b *VPNBridge) Serve(ctx context.Context) {
 			if srcIP != vc.VirtualIP {
 				b.recordTransit(dstIP, srcIP, vc.VirtualIP)
 			}
-			_ = b.sendDirectToPPP(dstVC.VirtualIP, pkt)
+			if dstVC.Protocol == "wireguard" {
+				_ = b.sendDirectToIface(wgIfaceName, pkt)
+			} else {
+				_ = b.sendDirectToPPP(dstVC.VirtualIP, pkt)
+			}
 			continue
 		}
 		if dstDev.PubKey == "" || dstDev.UDPEndpoint == "" {

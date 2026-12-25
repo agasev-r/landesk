@@ -23,6 +23,9 @@ type Config struct {
 	ChapSecretsPath  string
 	L2TPPSK          string
 	VPNHost          string
+	WGEnabled        bool
+	WGPort           int
+	WGKeyFile        string
 }
 
 func envOr(key, def string) string {
@@ -46,6 +49,7 @@ func envIntOr(key string, def int) int {
 
 func loadConfig() Config {
 	vpnFlag := os.Getenv("LANDESK_VPN_BRIDGE")
+	wgFlag := os.Getenv("LANDESK_WG_ENABLED")
 	return Config{
 		ListenHTTP:       envOr("LANDESK_LISTEN_HTTP", "127.0.0.1:8080"),
 		ListenUDP:        envOr("LANDESK_LISTEN_UDP", ":5981"),
@@ -58,6 +62,9 @@ func loadConfig() Config {
 		ChapSecretsPath:  envOr("LANDESK_CHAP_SECRETS", "/etc/ppp/chap-secrets"),
 		L2TPPSK:          os.Getenv("LANDESK_L2TP_PSK"),
 		VPNHost:          envOr("LANDESK_VPN_HOST", "relay.hostnet.space"),
+		WGEnabled:        wgFlag == "1" || wgFlag == "true" || wgFlag == "yes",
+		WGPort:           envIntOr("LANDESK_WG_PORT", 51820),
+		WGKeyFile:        envOr("LANDESK_WG_KEY_FILE", "/etc/landesk-relay/wg_server.key"),
 	}
 }
 
@@ -94,7 +101,7 @@ func main() {
 	defer udpPlane.Close()
 
 	if cfg.VPNBridgeEnabled {
-		bridge, err := NewVPNBridge(store, udpPlane, cfg.ChapSecretsPath)
+		bridge, err := NewVPNBridge(store, udpPlane, cfg.ChapSecretsPath, cfg.WGEnabled, cfg.WGPort, cfg.WGKeyFile)
 		if err != nil {
 			log.Printf("vpn-bridge disabled due to init error: %v", err)
 		} else {
@@ -103,6 +110,9 @@ func main() {
 			hub.SetOnVPNChanged(func() {
 				if err := bridge.SyncChapSecrets(); err != nil {
 					log.Printf("vpn-bridge chap-secrets sync error: %v", err)
+				}
+				if err := bridge.SyncWireGuard(); err != nil {
+					log.Printf("vpn-bridge wireguard sync error: %v", err)
 				}
 			})
 			go bridge.Serve(ctx)

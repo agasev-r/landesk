@@ -508,8 +508,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     } elseif ($act === 'lr_vpn_add') {
                         $gid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['group_id'] ?? '')) ?? '';
                         $vName = trim((string)($_POST['vpn_name'] ?? ''));
-                        $vProto = strtolower(trim((string)($_POST['vpn_protocol'] ?? 'both')));
-                        if (!in_array($vProto, ['l2tp', 'pptp', 'both'], true)) {
+                        $vProto = strtolower(trim((string)($_POST['vpn_protocol'] ?? 'wireguard')));
+                        if (!in_array($vProto, ['wireguard', 'l2tp', 'pptp', 'both'], true)) {
                             $vProto = 'both';
                         }
                         $vUser = trim((string)($_POST['vpn_username'] ?? ''));
@@ -517,8 +517,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $res = $lrCall('POST', "/lanrelay/groups/{$gid}/vpn-clients?{$ownerQs}", [
                             'name' => $vName,
                             'protocol' => $vProto,
-                            'username' => $vUser,
-                            'password' => $vPass,
+                            'username' => $vProto === 'wireguard' ? '' : $vUser,
+                            'password' => $vProto === 'wireguard' ? '' : $vPass,
                         ]);
                         $vip = (string)($res['vpn_client']['virtual_ip'] ?? '');
                         $flash = $uk
@@ -1393,12 +1393,24 @@ $captcha = ld_captcha_create($cfg);
                 <div class="card" style="padding:14px 18px;">
                     <div class="toolbar" style="margin-bottom:0;">
                         <div style="font-size:13px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
-                            <strong>🔑 <?= $uk ? 'VPN-шлюз (L2TP/IPsec, PPTP):' : 'VPN Gateway (L2TP/IPsec, PPTP):' ?></strong>
+                            <strong>🔑 <?= $uk ? 'VPN-шлюз (WireGuard, L2TP/IPsec, PPTP):' : 'VPN Gateway (WireGuard, L2TP/IPsec, PPTP):' ?></strong>
                             <span><?= $uk ? 'Сервер:' : 'Server:' ?> <code class="mono" style="font-weight:700;"><?= ld_h((string)($vpnInfo['server_host'] ?? 'relay.hostnet.space')) ?></code></span>
                             <button type="button" class="btn btn-secondary btn-xs" data-copy="<?= ld_h((string)($vpnInfo['server_host'] ?? 'relay.hostnet.space')) ?>" onclick="ldCopyBtn(this)"><?= $uk ? 'Копія' : 'Copy' ?></button>
+                            <?php
+                                $wgEnabledInfo = !empty($vpnInfo['wg_enabled']) && !empty($vpnInfo['wg_public_key']);
+                                $wgPortInfo = (int)($vpnInfo['wg_port'] ?? 51820);
+                                $wgPubInfo = (string)($vpnInfo['wg_public_key'] ?? '');
+                            ?>
+                            <?php if ($wgEnabledInfo): ?>
+                                <span>· <strong>WireGuard:</strong> <code class="mono"><?= ld_h((string)($vpnInfo['server_host'] ?? 'relay.hostnet.space')) ?>:<?= $wgPortInfo ?></code></span>
+                                <span>PubKey:</span>
+                                <code class="mono" id="vpnWgMask" data-val="<?= ld_h($wgPubInfo) ?>" data-shown="0"><?= ld_h(substr($wgPubInfo, 0, 10) . '…') ?></code>
+                                <button type="button" class="btn btn-secondary btn-xs" onclick="ldToggleSecret('vpnWgMask', this)"><?= $uk ? 'Показати' : 'Show' ?></button>
+                                <button type="button" class="btn btn-secondary btn-xs" data-copy="<?= ld_h($wgPubInfo) ?>" onclick="ldCopyBtn(this)"><?= $uk ? 'Копія' : 'Copy' ?></button>
+                            <?php endif; ?>
                             <?php $pskVal = (string)($vpnInfo['l2tp_psk'] ?? ''); ?>
                             <?php if ($pskVal !== ''): ?>
-                                <span>IPsec PSK:</span>
+                                <span>· IPsec PSK:</span>
                                 <code class="mono" id="vpnPskMask" data-val="<?= ld_h($pskVal) ?>" data-shown="0">••••••••••••</code>
                                 <button type="button" class="btn btn-secondary btn-xs" onclick="ldToggleSecret('vpnPskMask', this)"><?= $uk ? 'Показати' : 'Show' ?></button>
                                 <button type="button" class="btn btn-secondary btn-xs" data-copy="<?= ld_h($pskVal) ?>" onclick="ldCopyBtn(this)"><?= $uk ? 'Копія' : 'Copy' ?></button>
@@ -1632,11 +1644,11 @@ $captcha = ld_captcha_create($cfg);
                             </form>
                         <?php endif; ?>
 
-                        <h3 style="margin:16px 0 8px;font-size:13.5px;">🔑 <?= $uk ? 'Підключення VPN-клієнтів (L2TP/IPsec, PPTP)' : 'VPN Clients (L2TP/IPsec, PPTP)' ?> (<?= count($lgVpnClients) ?>)</h3>
+                        <h3 style="margin:16px 0 8px;font-size:13.5px;">🔑 <?= $uk ? 'Підключення VPN-клієнтів (WireGuard, L2TP/IPsec, PPTP)' : 'VPN Clients (WireGuard, L2TP/IPsec, PPTP)' ?> (<?= count($lgVpnClients) ?>)</h3>
                         <p style="margin:0 0 8px;font-size:12px;color:var(--text-sec);">
                             <?= $uk
-                                ? 'Дозволяє підключати Windows, Android, iOS, MikroTik або Linux до цієї мережі без встановлення агента LanRelay. Адреса підмережі: 100.64.0.0/10.'
-                                : 'Connect Windows, Android, iOS, MikroTik, or Linux devices to this network without installing the LanRelay agent. Subnet: 100.64.0.0/10.' ?>
+                                ? 'Дозволяє підключати MikroTik, Windows, Android, iOS або Linux до цієї мережі без встановлення агента LanRelay. Підмережа: 100.64.0.0/10 (рекомендовано WireGuard).'
+                                : 'Connect MikroTik, Windows, Android, iOS, or Linux devices to this network without installing the LanRelay agent. Subnet: 100.64.0.0/10 (WireGuard recommended).' ?>
                         </p>
                         <div class="sheet-wrap" style="margin-bottom:8px;">
                             <table class="sheet-table">
@@ -1646,8 +1658,8 @@ $captcha = ld_captcha_create($cfg);
                                     <th><?= $uk ? 'Назва' : 'Name' ?></th>
                                     <th><?= $uk ? 'Протокол' : 'Protocol' ?></th>
                                     <th>Virtual IP</th>
-                                    <th><?= $uk ? 'Логін' : 'Username' ?></th>
-                                    <th><?= $uk ? 'Пароль' : 'Password' ?></th>
+                                    <th><?= $uk ? 'Логін / Ключ' : 'User / Key' ?></th>
+                                    <th><?= $uk ? 'Пароль / Конфіг' : 'Password / Config' ?></th>
                                     <th><?= $uk ? 'Дії' : 'Actions' ?></th>
                                 </tr>
                                 </thead>
@@ -1659,12 +1671,25 @@ $captcha = ld_captcha_create($cfg);
                                 <?php else: ?>
                                     <?php foreach ($lgVpnClients as $vc):
                                         $vcId = (string)($vc['id'] ?? '');
+                                        $vcName = (string)($vc['name'] ?? '');
+                                        $vcVip = (string)($vc['virtual_ip'] ?? '');
                                         $vcEn = !empty($vc['enabled']);
                                         $vcOn = !empty($vc['online']);
                                         $vcProto = strtoupper((string)($vc['protocol'] ?? 'both'));
                                         $vcUser = (string)($vc['username'] ?? '');
                                         $vcPass = (string)($vc['password'] ?? '');
+                                        $vcWgPriv = (string)($vc['wg_private_key'] ?? '');
+                                        $vcWgPub = (string)($vc['wg_public_key'] ?? '');
                                         $vcPwId = 'vpw_' . preg_replace('/[^A-Za-z0-9_]/', '', $vcId);
+                                        $wgHost = (string)($vpnInfo['server_host'] ?? 'relay.hostnet.space');
+                                        $wgPort = (int)($vpnInfo['wg_port'] ?? 51820);
+                                        $wgSrvPub = (string)($vpnInfo['wg_public_key'] ?? '');
+                                        $safeFile = preg_replace('/[^A-Za-z0-9_-]+/', '_', $vcName ?: 'lanrelay') . '.conf';
+                                        $wgConfText = "[Interface]\nPrivateKey = {$vcWgPriv}\nAddress = {$vcVip}/32\nMTU = 1380\n\n[Peer]\nPublicKey = {$wgSrvPub}\nEndpoint = {$wgHost}:{$wgPort}\nAllowedIPs = 100.64.0.0/10\nPersistentKeepalive = 25\n";
+                                        $mtCmd = "/interface wireguard add name=wg-lanrelay mtu=1380 private-key=\"{$vcWgPriv}\"\n"
+                                            . "/interface wireguard peers add interface=wg-lanrelay public-key=\"{$wgSrvPub}\" endpoint-address={$wgHost} endpoint-port={$wgPort} allowed-address=100.64.0.0/10 persistent-keepalive=25s\n"
+                                            . "/ip address add address={$vcVip}/32 interface=wg-lanrelay network=100.64.0.2\n"
+                                            . "/ip route add dst-address=100.64.0.0/10 gateway=wg-lanrelay";
                                     ?>
                                         <tr>
                                             <td>
@@ -1676,18 +1701,29 @@ $captcha = ld_captcha_create($cfg);
                                                     <span class="pill pill-offline">○ <?= $uk ? 'Офлайн' : 'Offline' ?></span>
                                                 <?php endif; ?>
                                             </td>
-                                            <td style="font-weight:600;"><?= ld_h((string)($vc['name'] ?? '')) ?></td>
-                                            <td><span class="pill pill-shared"><?= ld_h($vcProto === 'BOTH' ? 'L2TP+PPTP' : $vcProto) ?></span></td>
-                                            <td class="mono" style="font-weight:700;color:var(--accent);"><?= ld_h((string)($vc['virtual_ip'] ?? '')) ?></td>
-                                            <td class="mono">
-                                                <?= ld_h($vcUser) ?>
-                                                <button type="button" class="btn btn-secondary btn-xs" data-copy="<?= ld_h($vcUser) ?>" onclick="ldCopyBtn(this)">📋</button>
-                                            </td>
-                                            <td class="mono" style="white-space:nowrap;">
-                                                <span id="<?= ld_h($vcPwId) ?>" data-val="<?= ld_h($vcPass) ?>" data-shown="0">••••••••</span>
-                                                <button type="button" class="btn btn-secondary btn-xs" onclick="ldToggleSecret('<?= ld_h($vcPwId) ?>', this)">👁</button>
-                                                <button type="button" class="btn btn-secondary btn-xs" data-copy="<?= ld_h($vcPass) ?>" onclick="ldCopyBtn(this)">📋</button>
-                                            </td>
+                                            <td style="font-weight:600;"><?= ld_h($vcName) ?></td>
+                                            <td><span class="pill pill-shared"><?= ld_h($vcProto === 'BOTH' ? 'L2TP+PPTP' : ($vcProto === 'WIREGUARD' ? 'WireGuard' : $vcProto)) ?></span></td>
+                                            <td class="mono" style="font-weight:700;color:var(--accent);"><?= ld_h($vcVip) ?></td>
+                                            <?php if ($vcProto === 'WIREGUARD'): ?>
+                                                <td class="mono" style="white-space:nowrap;">
+                                                    WG: <?= ld_h(substr($vcWgPub, 0, 10) . '…') ?>
+                                                    <button type="button" class="btn btn-secondary btn-xs" data-copy="<?= ld_h($vcWgPub) ?>" onclick="ldCopyBtn(this)">📋</button>
+                                                </td>
+                                                <td style="white-space:nowrap;">
+                                                    <button type="button" class="btn btn-secondary btn-xs" data-fname="<?= ld_h($safeFile) ?>" data-conf="<?= ld_h($wgConfText) ?>" onclick="ldDownloadConf(this)">⬇ .conf</button>
+                                                    <button type="button" class="btn btn-secondary btn-xs" data-copy="<?= ld_h($mtCmd) ?>" onclick="ldCopyBtn(this)" title="<?= ld_h($uk ? 'Скопіювати команди RouterOS v7' : 'Copy RouterOS v7 commands') ?>">MikroTik</button>
+                                                </td>
+                                            <?php else: ?>
+                                                <td class="mono">
+                                                    <?= ld_h($vcUser) ?>
+                                                    <button type="button" class="btn btn-secondary btn-xs" data-copy="<?= ld_h($vcUser) ?>" onclick="ldCopyBtn(this)">📋</button>
+                                                </td>
+                                                <td class="mono" style="white-space:nowrap;">
+                                                    <span id="<?= ld_h($vcPwId) ?>" data-val="<?= ld_h($vcPass) ?>" data-shown="0">••••••••</span>
+                                                    <button type="button" class="btn btn-secondary btn-xs" onclick="ldToggleSecret('<?= ld_h($vcPwId) ?>', this)">👁</button>
+                                                    <button type="button" class="btn btn-secondary btn-xs" data-copy="<?= ld_h($vcPass) ?>" onclick="ldCopyBtn(this)">📋</button>
+                                                </td>
+                                            <?php endif; ?>
                                             <td>
                                                 <div class="sheet-actions">
                                                     <form method="post" style="display:inline;margin:0;">
@@ -1719,21 +1755,25 @@ $captcha = ld_captcha_create($cfg);
                                 <label><?= $uk ? 'Назва клієнта' : 'Client name' ?></label>
                                 <input type="text" name="vpn_name" placeholder="<?= $uk ? 'Напр. MikroTik / Телефон' : 'e.g. MikroTik / Phone' ?>" required style="padding:5px 8px;font-size:12.5px;">
                             </div>
-                            <div class="form-group" style="margin:0;min-width:130px;">
+                            <div class="form-group" style="margin:0;min-width:165px;">
                                 <label><?= $uk ? 'Протокол' : 'Protocol' ?></label>
-                                <select name="vpn_protocol" style="padding:5px 8px;font-size:12.5px;">
+                                <select name="vpn_protocol" onchange="ldVpnProtoChanged(this)" style="padding:5px 8px;font-size:12.5px;">
+                                    <option value="wireguard">WireGuard (MikroTik / PC / Phone)</option>
                                     <option value="both">L2TP/IPsec + PPTP</option>
                                     <option value="l2tp">L2TP/IPsec</option>
                                     <option value="pptp">PPTP</option>
                                 </select>
                             </div>
-                            <div class="form-group" style="margin:0;min-width:135px;">
+                            <div class="form-group ld-chap-field" style="margin:0;min-width:135px;display:none;">
                                 <label><?= $uk ? 'Логін (3–32)' : 'Username (3–32)' ?></label>
-                                <input type="text" name="vpn_username" class="mono" placeholder="vpn_user1" required minlength="3" maxlength="32" style="padding:5px 8px;font-size:12.5px;">
+                                <input type="text" name="vpn_username" class="mono" placeholder="vpn_user1" minlength="3" maxlength="32" style="padding:5px 8px;font-size:12.5px;">
                             </div>
-                            <div class="form-group" style="margin:0;min-width:145px;">
+                            <div class="form-group ld-chap-field" style="margin:0;min-width:145px;display:none;">
                                 <label><?= $uk ? 'Пароль (або авто)' : 'Password (or auto)' ?></label>
                                 <input type="text" name="vpn_password" class="mono" placeholder="<?= $uk ? 'автогенерація' : 'auto-generate' ?>" style="padding:5px 8px;font-size:12.5px;">
+                            </div>
+                            <div class="ld-wg-hint" style="font-size:11.5px;color:var(--text-sec);padding-bottom:6px;">
+                                <?= $uk ? 'Ключі WireGuard створяться автоматично.' : 'WireGuard keys will be generated automatically.' ?>
                             </div>
                             <button type="submit" class="btn btn-primary btn-sm" style="height:34px;">+ <?= $uk ? 'Додати VPN' : 'Add VPN' ?></button>
                         </form>
@@ -1746,6 +1786,32 @@ $captcha = ld_captcha_create($cfg);
                     var old = btn.textContent;
                     btn.textContent = '✓';
                     setTimeout(function(){ btn.textContent = old; }, 1000);
+                }
+                function ldDownloadConf(btn) {
+                    var conf = btn.getAttribute('data-conf') || '';
+                    var fname = btn.getAttribute('data-fname') || 'lanrelay.conf';
+                    var blob = new Blob([conf], {type: 'text/plain;charset=utf-8'});
+                    var url = URL.createObjectURL(blob);
+                    var a = document.createElement('a');
+                    a.href = url;
+                    a.download = fname;
+                    document.body.appendChild(a);
+                    a.click();
+                    document.body.removeChild(a);
+                    setTimeout(function(){ URL.revokeObjectURL(url); }, 1000);
+                }
+                function ldVpnProtoChanged(sel) {
+                    var form = sel.closest('form');
+                    if (!form) return;
+                    var isWg = sel.value === 'wireguard';
+                    form.querySelectorAll('.ld-chap-field').forEach(function(el) {
+                        el.style.display = isWg ? 'none' : '';
+                        var inp = el.querySelector('input[name="vpn_username"]');
+                        if (inp) inp.required = !isWg;
+                    });
+                    form.querySelectorAll('.ld-wg-hint').forEach(function(el) {
+                        el.style.display = isWg ? '' : 'none';
+                    });
                 }
                 function ldToggleSecret(id, btn) {
                     var el = document.getElementById(id);
