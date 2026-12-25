@@ -128,6 +128,7 @@ func (b *VPNBridge) openTUN() error {
 	cmds := [][]string{
 		{"ip", "addr", "replace", tunIfaceCIDR, "dev", tunIfaceName},
 		{"ip", "link", "set", "dev", tunIfaceName, "mtu", strconv.Itoa(tunIfaceMTU), "up"},
+		{"ip", "route", "replace", "100.64.0.0/10", "dev", tunIfaceName, "table", "200"},
 	}
 	for _, args := range cmds {
 		if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
@@ -136,7 +137,12 @@ func (b *VPNBridge) openTUN() error {
 			return fmt.Errorf("%s failed: %v (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 		}
 	}
-	log.Printf("vpn-bridge: TUN %s UP (%s mtu %d)", tunIfaceName, tunIfaceCIDR, tunIfaceMTU)
+	// Idempotent policy routing rule: route fwmark 0x64 (PPP -> 100.64.0.0/10) through lanrelay0 so Go enforces group ACL
+	_ = exec.Command("ip", "rule", "del", "fwmark", "0x64", "table", "200").Run()
+	if out, err := exec.Command("ip", "rule", "add", "fwmark", "0x64", "table", "200", "priority", "100").CombinedOutput(); err != nil {
+		log.Printf("vpn-bridge: warning: ip rule add fwmark 0x64 table 200 failed: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	log.Printf("vpn-bridge: TUN %s UP (%s mtu %d, fwmark 0x64 -> table 200)", tunIfaceName, tunIfaceCIDR, tunIfaceMTU)
 	return nil
 }
 
@@ -230,26 +236,14 @@ func (b *VPNBridge) WriteToTUN(ipPacket []byte) error {
 	return err
 }
 
-// WriteToVPNClient delivers packets addressed directly to vc.VirtualIP via TUN,
-// and injects gateway transit packets (Exit Node / LAN subnets) directly into the client's PPP interface.
-func (b *VPNBridge) WriteToVPNClient(vc *VPNClient, ipPacket []byte) error {
-	if vc == nil || len(ipPacket) < 20 || (ipPacket[0]>>4) != 4 {
-		return fmt.Errorf("invalid ipv4 packet")
-	}
-	innerSrc := ipv4BytesToString(ipPacket[12:16])
-	innerDst := ipv4BytesToString(ipPacket[16:20])
-	if innerDst == vc.VirtualIP {
-		return b.WriteToTUN(ipPacket)
-	}
-
-	b.recordTransit(innerSrc, innerDst, vc.VirtualIP)
-	ifaceName := b.getPPPIface(vc.VirtualIP)
+func (b *VPNBridge) sendDirectToPPP(virtualIP string, ipPacket []byte) error {
+	ifaceName := b.getPPPIface(virtualIP)
 	if ifaceName == "" {
 		b.refreshPPPRoutes()
-		ifaceName = b.getPPPIface(vc.VirtualIP)
+		ifaceName = b.getPPPIface(virtualIP)
 	}
 	if ifaceName == "" {
-		return fmt.Errorf("ppp interface for %s not found", vc.VirtualIP)
+		return fmt.Errorf("ppp interface for %s not found", virtualIP)
 	}
 	iface, err := net.InterfaceByName(ifaceName)
 	if err != nil {
@@ -264,6 +258,52 @@ func (b *VPNBridge) WriteToVPNClient(vc *VPNClient, ipPacket []byte) error {
 		Ifindex:  iface.Index,
 	}
 	return syscall.Sendto(rawFD, ipPacket, 0, sa)
+}
+
+// DisconnectVPNClient immediately tears down the active pppX session for virtualIP.
+func (b *VPNBridge) DisconnectVPNClient(virtualIP string) {
+	vip := strings.TrimSpace(virtualIP)
+	if vip == "" {
+		return
+	}
+	iface := b.getPPPIface(vip)
+	if iface == "" {
+		b.refreshPPPRoutes()
+		iface = b.getPPPIface(vip)
+	}
+	if iface != "" {
+		pidPath := filepath.Join("/var/run", iface+".pid")
+		if raw, err := os.ReadFile(pidPath); err == nil {
+			lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+			if len(lines) > 0 {
+				if pid, perr := strconv.Atoi(strings.TrimSpace(lines[0])); perr == nil && pid > 1 {
+					_ = syscall.Kill(pid, syscall.SIGTERM)
+				}
+			}
+		}
+		_ = exec.Command("ip", "link", "set", "dev", iface, "down").Run()
+		log.Printf("vpn-bridge: disconnected %s (%s)", vip, iface)
+	}
+	b.mu.Lock()
+	delete(b.activePPPIP, vip)
+	delete(b.activePPPIface, vip)
+	b.mu.Unlock()
+}
+
+// WriteToVPNClient delivers packets addressed directly to vc.VirtualIP via TUN,
+// and injects gateway transit packets (Exit Node / LAN subnets) directly into the client's PPP interface.
+func (b *VPNBridge) WriteToVPNClient(vc *VPNClient, ipPacket []byte) error {
+	if vc == nil || len(ipPacket) < 20 || (ipPacket[0]>>4) != 4 {
+		return fmt.Errorf("invalid ipv4 packet")
+	}
+	innerSrc := ipv4BytesToString(ipPacket[12:16])
+	innerDst := ipv4BytesToString(ipPacket[16:20])
+	if innerDst == vc.VirtualIP {
+		return b.WriteToTUN(ipPacket)
+	}
+
+	b.recordTransit(innerSrc, innerDst, vc.VirtualIP)
+	return b.sendDirectToPPP(vc.VirtualIP, ipPacket)
 }
 
 func (b *VPNBridge) Serve(ctx context.Context) {
@@ -321,7 +361,7 @@ func (b *VPNBridge) Serve(ctx context.Context) {
 		srcIP := ipv4BytesToString(pkt[12:16])
 		dstIP := ipv4BytesToString(pkt[16:20])
 		dstDev, ok := b.store.GetDeviceByVirtualIP(dstIP)
-		if !ok || dstDev.Blocked || dstDev.PubKey == "" || dstDev.UDPEndpoint == "" || dstDev.IsVPNBridge {
+		if !ok || dstDev.Blocked {
 			continue
 		}
 
@@ -339,6 +379,20 @@ func (b *VPNBridge) Serve(ctx context.Context) {
 			continue
 		}
 		if !b.store.CanCommunicate(vc.VirtualIP, dstIP) {
+			continue
+		}
+		if dstDev.IsVPNBridge {
+			dstVC, dok := b.store.GetVPNClientByDeviceID(dstDev.DeviceID)
+			if !dok || !dstVC.Enabled || dstVC.VirtualIP == "" {
+				continue
+			}
+			if srcIP != vc.VirtualIP {
+				b.recordTransit(dstIP, srcIP, vc.VirtualIP)
+			}
+			_ = b.sendDirectToPPP(dstVC.VirtualIP, pkt)
+			continue
+		}
+		if dstDev.PubKey == "" || dstDev.UDPEndpoint == "" {
 			continue
 		}
 		blob, err := BridgeEncrypt(vc.PrivKeyB64, dstDev.PubKey, pkt)

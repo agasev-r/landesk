@@ -19,7 +19,7 @@ import (
 
 const (
 	maxPushBytes    = 8 * 1024 * 1024
-	maxOnlineRooms  = 500
+	maxOnlineRooms  = 5000
 	relayVersionStr = "3.2"
 	relayServiceStr = "HostNet LanDesk Go Relay"
 )

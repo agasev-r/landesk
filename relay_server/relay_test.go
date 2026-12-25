@@ -1271,3 +1271,30 @@ func TestVPNClientDefaultGatewayAndTransitLookup(t *testing.T) {
 		t.Fatalf("expected online fallback vcHigh (%s), got %+v (ok=%v)", vcHigh.ID, chosen, ok)
 	}
 }
+
+func TestReservedPoolIPsExcluded(t *testing.T) {
+	for _, bad := range []string{
+		"100.64.0.0",
+		"100.64.0.1",
+		"100.127.250.1",
+		"100.127.250.5",
+		"100.127.251.1",
+		"100.127.251.10",
+		"100.127.255.42",
+		"100.70.1.0",
+		"100.70.1.255",
+	} {
+		if isValidPoolIP(bad) {
+			t.Fatalf("expected reserved IP %s to be rejected", bad)
+		}
+	}
+	for _, good := range []string{
+		"100.64.0.2",
+		"100.70.1.5",
+		"100.127.249.5",
+	} {
+		if !isValidPoolIP(good) {
+			t.Fatalf("expected valid pool IP %s to be accepted", good)
+		}
+	}
+}

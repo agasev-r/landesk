@@ -256,6 +256,21 @@ func (s *LanRelayStore) RunSaver(ctx context.Context, interval time.Duration) {
 	}
 }
 
+func isReservedPoolOffset(offset uint32) bool {
+	b1 := (offset >> 16) & 0xFF
+	b2 := (offset >> 8) & 0xFF
+	b3 := offset & 0xFF
+	// Skip network (.0.0), local FQDN DNS / gateway (.0.1), and host .0/.255 edges
+	if offset == 0 || offset == 1 || b3 == 0 || b3 == 255 {
+		return true
+	}
+	// Reserve PPTP fallback (100.127.250.0/24), L2TP fallback (100.127.251.0/24), and top /24 (100.127.255.0/24)
+	if b1 == 63 && (b2 == 250 || b2 == 251 || b2 == 255) {
+		return true
+	}
+	return false
+}
+
 func (s *LanRelayStore) allocateUniqueIPLocked() string {
 	for i := 0; i < 4096; i++ {
 		nBig, err := rand.Int(rand.Reader, big.NewInt(int64(cgnatPoolSize)))
@@ -263,10 +278,7 @@ func (s *LanRelayStore) allocateUniqueIPLocked() string {
 			break
 		}
 		offset := uint32(nBig.Int64())
-		b2 := (offset >> 8) & 0xFF
-		b3 := offset & 0xFF
-		// Skip network (.0.0), local FQDN DNS (.0.1), and host .0/.255 edges on /16 boundary
-		if offset == 0 || offset == 1 || (b2 == 255 && b3 == 255) || b3 == 0 || b3 == 255 {
+		if isReservedPoolOffset(offset) {
 			continue
 		}
 		val := cgnatBaseUint32 + offset
@@ -277,7 +289,7 @@ func (s *LanRelayStore) allocateUniqueIPLocked() string {
 	}
 	// Deterministic fallback scan
 	for offset := uint32(2); offset < cgnatPoolSize; offset++ {
-		if offset&0xFF == 0 || offset&0xFF == 255 {
+		if isReservedPoolOffset(offset) {
 			continue
 		}
 		val := cgnatBaseUint32 + offset
@@ -380,9 +392,7 @@ func isValidPoolIP(ipStr string) bool {
 		return false
 	}
 	offset := val - cgnatBaseUint32
-	b3 := offset & 0xFF
-	// Disallow network (.0.0), local FQDN DNS (.0.1), and host .0/.255 edges
-	if offset == 0 || offset == 1 || b3 == 0 || b3 == 255 {
+	if isReservedPoolOffset(offset) {
 		return false
 	}
 	return true
@@ -990,6 +1000,16 @@ func (s *LanRelayStore) GetVPNClientGroupID(vid string) (string, bool) {
 		return "", false
 	}
 	return vc.GroupID, true
+}
+
+func (s *LanRelayStore) GetVPNClientByID(vid string) (VPNClient, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	vc, ok := s.vpnClients[vid]
+	if !ok {
+		return VPNClient{}, false
+	}
+	return *vc, true
 }
 
 func (s *LanRelayStore) ToggleVPNClient(vid string, enabled bool) (VPNClientView, error) {
@@ -1767,6 +1787,9 @@ func (h *RelayHub) handleLanRelay(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": err.Error()})
 			return
 		}
+		if !req.Enabled && h.bridge != nil && vc.VirtualIP != "" {
+			h.bridge.DisconnectVPNClient(vc.VirtualIP)
+		}
 		h.notifyVPNChanged()
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "vpn_client": vc})
 
@@ -1775,12 +1798,12 @@ func (h *RelayHub) handleLanRelay(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		vid := strings.TrimPrefix(sub, "vpn-clients/")
-		gid, exists := h.store.GetVPNClientGroupID(vid)
+		vcBefore, exists := h.store.GetVPNClientByID(vid)
 		if !exists {
 			writeJSON(w, http.StatusNotFound, map[string]interface{}{"ok": false, "error": "vpn client not found"})
 			return
 		}
-		if err := h.store.CheckGroupOwner(gid, r.URL.Query().Get("owner")); err != nil {
+		if err := h.store.CheckGroupOwner(vcBefore.GroupID, r.URL.Query().Get("owner")); err != nil {
 			code := http.StatusNotFound
 			if err.Error() == "forbidden" {
 				code = http.StatusForbidden
@@ -1791,6 +1814,9 @@ func (h *RelayHub) handleLanRelay(w http.ResponseWriter, r *http.Request) {
 		if err := h.store.DeleteVPNClient(vid); err != nil {
 			writeJSON(w, http.StatusNotFound, map[string]interface{}{"ok": false, "error": err.Error()})
 			return
+		}
+		if h.bridge != nil && vcBefore.VirtualIP != "" {
+			h.bridge.DisconnectVPNClient(vcBefore.VirtualIP)
 		}
 		h.notifyVPNChanged()
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
