@@ -468,7 +468,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 } elseif (strpos($act, 'lr_') === 0) {
                     $tab = 'lanrelay';
                     $extBase = ld_external_relay_base($cfg);
-                    $extTok = (string)($cfg['relay_secret'] ?? '');
+                    $extTok = ld_external_relay_admin_token($cfg);
                     if ($extBase === '' || $extTok === '') {
                         throw new RuntimeException($uk ? 'Сервіс віртуальних мереж тимчасово недоступний.' : 'Virtual network service is temporarily unavailable.');
                     }
@@ -601,7 +601,7 @@ $csrfToken = (string)($_SESSION['ld_user_csrf'] ?? '');
 
 if ($curUser !== null && $tab === 'lanrelay') {
     $extBase = ld_external_relay_base($cfg);
-    $extTok = (string)($cfg['relay_secret'] ?? '');
+    $extTok = ld_external_relay_admin_token($cfg);
     if ($extBase !== '' && $extTok !== '') {
         $resp = ld_external_relay_http(
             $extBase,

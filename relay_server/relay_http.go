@@ -128,22 +128,63 @@ func (h *RelayHub) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/health", h.handleHealth)
 	mux.HandleFunc("/relay.php", h.withToken(h.handleRelay))
 	mux.HandleFunc("/api/relay", h.withToken(h.handleRelay))
-	mux.HandleFunc("/admin/block", h.withToken(h.handleAdminBlock))
-	mux.HandleFunc("/admin/delete", h.withToken(h.handleAdminDelete))
-	mux.HandleFunc("/admin/stats", h.withToken(h.handleAdminStats))
-	mux.HandleFunc("/admin/devices", h.withToken(h.handleAdminDevices))
+	mux.HandleFunc("/admin/block", h.withAdminToken(h.handleAdminBlock))
+	mux.HandleFunc("/admin/delete", h.withAdminToken(h.handleAdminDelete))
+	mux.HandleFunc("/admin/stats", h.withAdminToken(h.handleAdminStats))
+	mux.HandleFunc("/admin/devices", h.withAdminToken(h.handleAdminDevices))
 	mux.HandleFunc("/lanrelay/", h.withToken(h.handleLanRelay))
+}
+
+func (h *RelayHub) effectiveAdminToken() string {
+	if adm := strings.TrimSpace(h.cfg.AdminToken); adm != "" {
+		return adm
+	}
+	return h.cfg.RelayToken
+}
+
+func (h *RelayHub) hasAdminAuth(r *http.Request) bool {
+	expected := h.effectiveAdminToken()
+	if expected == "" {
+		return false
+	}
+	tok := strings.TrimSpace(r.Header.Get("X-Admin-Token"))
+	if tok == "" {
+		tok = strings.TrimSpace(r.Header.Get("X-Relay-Token"))
+	}
+	return tok != "" && subtle.ConstantTimeCompare([]byte(expected), []byte(tok)) == 1
+}
+
+func (h *RelayHub) hasClientAuth(r *http.Request) bool {
+	if h.hasAdminAuth(r) {
+		return true
+	}
+	tok := strings.TrimSpace(r.Header.Get("X-Relay-Token"))
+	return h.cfg.RelayToken != "" && tok != "" && subtle.ConstantTimeCompare([]byte(h.cfg.RelayToken), []byte(tok)) == 1
 }
 
 func (h *RelayHub) withToken(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 		w.Header().Set("X-Accel-Buffering", "no")
-		tok := strings.TrimSpace(r.Header.Get("X-Relay-Token"))
-		if h.cfg.RelayToken == "" || tok == "" || subtle.ConstantTimeCompare([]byte(h.cfg.RelayToken), []byte(tok)) != 1 {
+		if !h.hasClientAuth(r) {
 			writeJSON(w, http.StatusForbidden, map[string]interface{}{
 				"ok":    false,
 				"error": "Неверный X-Relay-Token.",
+			})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (h *RelayHub) withAdminToken(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+		w.Header().Set("X-Accel-Buffering", "no")
+		if !h.hasAdminAuth(r) {
+			writeJSON(w, http.StatusForbidden, map[string]interface{}{
+				"ok":    false,
+				"error": "Неверный X-Admin-Token.",
 			})
 			return
 		}

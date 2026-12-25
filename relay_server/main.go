@@ -15,6 +15,7 @@ type Config struct {
 	ListenHTTP    string
 	ListenUDP     string
 	RelayToken    string
+	AdminToken    string
 	DataDir       string
 	RoomTTLSec    int
 	SessionTTLSec int
@@ -44,6 +45,7 @@ func loadConfig() Config {
 		ListenHTTP:    envOr("LANDESK_LISTEN_HTTP", "127.0.0.1:8080"),
 		ListenUDP:     envOr("LANDESK_LISTEN_UDP", ":5981"),
 		RelayToken:    os.Getenv("LANDESK_RELAY_TOKEN"),
+		AdminToken:    os.Getenv("LANDESK_ADMIN_TOKEN"),
 		DataDir:       envOr("LANDESK_DATA_DIR", "/var/lib/landesk-relay"),
 		RoomTTLSec:    envIntOr("LANDESK_ROOM_TTL_SEC", 45),
 		SessionTTLSec: envIntOr("LANDESK_SESSION_TTL_SEC", 120),

@@ -72,6 +72,7 @@ if (!$alreadyInstalled && $_SERVER['REQUEST_METHOD'] === 'POST') {
             'admin_user' => $defaults['admin_user'],
             'admin_pass_hash' => password_hash($adminPass, PASSWORD_DEFAULT),
             'relay_secret' => $defaults['relay_secret'],
+            'relay_admin_secret' => '',
             'external_relay_url' => 'https://relay.hostnet.space',
             'relay_storage' => LANDESK_STORAGE . '/relay_queue',
             'room_ttl_sec' => 45,

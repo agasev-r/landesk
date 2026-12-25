@@ -1049,8 +1049,18 @@ func (s *LanRelayStore) BuildDeviceConfig(deviceID string, isOnline func(string)
 
 func (h *RelayHub) handleLanRelay(w http.ResponseWriter, r *http.Request) {
 	sub := strings.TrimPrefix(r.URL.Path, "/lanrelay/")
+	requireAdmin := func() bool {
+		if !h.hasAdminAuth(r) {
+			writeJSON(w, http.StatusForbidden, map[string]interface{}{"ok": false, "error": "Неверный X-Admin-Token."})
+			return false
+		}
+		return true
+	}
 	switch {
 	case sub == "groups" && r.Method == http.MethodPost:
+		if !requireAdmin() {
+			return
+		}
 		var req struct {
 			Name  string `json:"name"`
 			Owner string `json:"owner"`
@@ -1068,6 +1078,9 @@ func (h *RelayHub) handleLanRelay(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "group": g})
 
 	case sub == "groups" && r.Method == http.MethodGet:
+		if !requireAdmin() {
+			return
+		}
 		owner := r.URL.Query().Get("owner")
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"ok":     true,
@@ -1075,6 +1088,9 @@ func (h *RelayHub) handleLanRelay(w http.ResponseWriter, r *http.Request) {
 		})
 
 	case strings.HasPrefix(sub, "groups/") && !strings.Contains(strings.TrimPrefix(sub, "groups/"), "/") && r.Method == http.MethodPut:
+		if !requireAdmin() {
+			return
+		}
 		gid := strings.TrimPrefix(sub, "groups/")
 		if err := h.store.CheckGroupOwner(gid, r.URL.Query().Get("owner")); err != nil {
 			code := http.StatusNotFound
@@ -1100,6 +1116,9 @@ func (h *RelayHub) handleLanRelay(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "group": g})
 
 	case strings.HasPrefix(sub, "groups/") && !strings.Contains(strings.TrimPrefix(sub, "groups/"), "/") && r.Method == http.MethodDelete:
+		if !requireAdmin() {
+			return
+		}
 		gid := strings.TrimPrefix(sub, "groups/")
 		if err := h.store.CheckGroupOwner(gid, r.URL.Query().Get("owner")); err != nil {
 			code := http.StatusNotFound
@@ -1116,6 +1135,9 @@ func (h *RelayHub) handleLanRelay(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
 
 	case strings.HasPrefix(sub, "groups/") && strings.HasSuffix(sub, "/regenerate-code") && r.Method == http.MethodPost:
+		if !requireAdmin() {
+			return
+		}
 		gid := strings.TrimSuffix(strings.TrimPrefix(sub, "groups/"), "/regenerate-code")
 		if gid == "" || strings.Contains(gid, "/") {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid group_id"})
@@ -1137,6 +1159,9 @@ func (h *RelayHub) handleLanRelay(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "group": g})
 
 	case strings.HasPrefix(sub, "groups/") && strings.HasSuffix(sub, "/member-role") && r.Method == http.MethodPost:
+		if !requireAdmin() {
+			return
+		}
 		gid := strings.TrimSuffix(strings.TrimPrefix(sub, "groups/"), "/member-role")
 		if gid == "" || strings.Contains(gid, "/") {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid group_id"})
@@ -1175,7 +1200,11 @@ func (h *RelayHub) handleLanRelay(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid JSON"})
 			return
 		}
-		g, d, err := h.store.JoinGroup(req.DeviceID, req.JoinCode, req.Role)
+		role := req.Role
+		if !h.hasAdminAuth(r) {
+			role = "member"
+		}
+		g, d, err := h.store.JoinGroup(req.DeviceID, req.JoinCode, role)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": err.Error()})
 			return
@@ -1206,6 +1235,9 @@ func (h *RelayHub) handleLanRelay(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
 
 	case strings.HasPrefix(sub, "groups/") && strings.HasSuffix(sub, "/routes") && r.Method == http.MethodPut:
+		if !requireAdmin() {
+			return
+		}
 		gid := strings.TrimSuffix(strings.TrimPrefix(sub, "groups/"), "/routes")
 		if gid == "" || strings.Contains(gid, "/") {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid group_id"})
@@ -1234,6 +1266,9 @@ func (h *RelayHub) handleLanRelay(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "group": g})
 
 	case strings.HasPrefix(sub, "device/") && strings.HasSuffix(sub, "/ip") && r.Method == http.MethodPost:
+		if !requireAdmin() {
+			return
+		}
 		devID := strings.TrimSuffix(strings.TrimPrefix(sub, "device/"), "/ip")
 		var req struct {
 			VirtualIP string `json:"virtual_ip"`
@@ -1284,6 +1319,9 @@ func (h *RelayHub) handleLanRelay(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "config": cfgView})
 
 	case sub == "acl/check" && r.Method == http.MethodGet:
+		if !requireAdmin() {
+			return
+		}
 		srcIP := strings.TrimSpace(r.URL.Query().Get("src_ip"))
 		dstIP := strings.TrimSpace(r.URL.Query().Get("dst_ip"))
 		writeJSON(w, http.StatusOK, map[string]interface{}{

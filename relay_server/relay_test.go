@@ -627,3 +627,149 @@ func TestAdminStatsTelemetryAndTraffic(t *testing.T) {
 		t.Fatalf("unexpected top_devices: %+v", resp.TopDevices)
 	}
 }
+
+func TestAdminTokenSeparation(t *testing.T) {
+	store, err := NewLanRelayStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientTok := "client-tok-123"
+	adminTok := "admin-tok-999"
+	hub := NewRelayHub(Config{
+		RelayToken:    clientTok,
+		AdminToken:    adminTok,
+		RoomTTLSec:    45,
+		SessionTTLSec: 120,
+	}, store)
+	mux := http.NewServeMux()
+	hub.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Helper sending X-Admin-Token explicitly
+	doAdminReq := func(method, url, hdrName, hdrVal string, body []byte) (int, []byte) {
+		t.Helper()
+		var rd *bytes.Reader
+		if body != nil {
+			rd = bytes.NewReader(body)
+		} else {
+			rd = bytes.NewReader(nil)
+		}
+		req, err := http.NewRequest(method, url, rd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hdrName != "" {
+			req.Header.Set(hdrName, hdrVal)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return res.StatusCode, b
+	}
+
+	// Client token works on client endpoints
+	if st, body := doReq(t, http.MethodGet, srv.URL+"/relay.php?action=ping", clientTok, nil); st != http.StatusOK {
+		t.Fatalf("client ping failed: %d %s", st, body)
+	}
+	if st, body := doReq(t, http.MethodGet, srv.URL+"/relay.php?action=host_poll&room=700000001&wait=0", clientTok, nil); st != http.StatusOK {
+		t.Fatalf("client host_poll failed: %d %s", st, body)
+	}
+	if st, body := doReq(t, http.MethodPost, srv.URL+"/lanrelay/device/700000001/key", clientTok, []byte(`{"pub_key":"abc","hostname":"PC1"}`)); st != http.StatusOK {
+		t.Fatalf("client device key failed: %d %s", st, body)
+	}
+	if st, body := doReq(t, http.MethodGet, srv.URL+"/lanrelay/device/700000001/config", clientTok, nil); st != http.StatusOK {
+		t.Fatalf("client device config failed: %d %s", st, body)
+	}
+
+	// Admin creates a group (both via X-Admin-Token and X-Relay-Token)
+	st, gBody := doAdminReq(http.MethodPost, srv.URL+"/lanrelay/groups", "X-Admin-Token", adminTok, []byte(`{"name":"SecTest","owner":"alice","mode":"admin_only"}`))
+	if st != http.StatusOK {
+		t.Fatalf("admin create group (X-Admin-Token) failed: %d %s", st, gBody)
+	}
+	var gResp struct {
+		Group Group `json:"group"`
+	}
+	_ = json.Unmarshal(gBody, &gResp)
+	gid := gResp.Group.ID
+	joinCode := gResp.Group.JoinCode
+
+	// Client token must be FORBIDDEN on all admin & group-management endpoints
+	forbidden := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/admin/stats", ""},
+		{http.MethodGet, "/admin/devices", ""},
+		{http.MethodPost, "/admin/block", `{"device_id":"700000001","blocked":true}`},
+		{http.MethodPost, "/admin/delete", `{"device_id":"700000001"}`},
+		{http.MethodGet, "/lanrelay/groups", ""},
+		{http.MethodPost, "/lanrelay/groups", `{"name":"Hack","owner":"bob","mode":"mesh"}`},
+		{http.MethodPut, "/lanrelay/groups/" + gid, `{"name":"Hack"}`},
+		{http.MethodDelete, "/lanrelay/groups/" + gid, ""},
+		{http.MethodPost, "/lanrelay/groups/" + gid + "/regenerate-code", ""},
+		{http.MethodPost, "/lanrelay/groups/" + gid + "/member-role", `{"device_id":"700000001","role":"admin"}`},
+		{http.MethodPut, "/lanrelay/groups/" + gid + "/routes", `{"routes":[]}`},
+		{http.MethodPost, "/lanrelay/device/700000001/ip", `{"virtual_ip":"auto"}`},
+		{http.MethodGet, "/lanrelay/acl/check?src_ip=100.64.0.2&dst_ip=100.64.0.3", ""},
+	}
+	for _, tc := range forbidden {
+		var payload []byte
+		if tc.body != "" {
+			payload = []byte(tc.body)
+		}
+		if code, resp := doReq(t, tc.method, srv.URL+tc.path, clientTok, payload); code != http.StatusForbidden {
+			t.Fatalf("expected 403 for client token on %s %s, got %d: %s", tc.method, tc.path, code, resp)
+		}
+		// Sending client token in X-Admin-Token must also be 403
+		if code, resp := doAdminReq(tc.method, srv.URL+tc.path, "X-Admin-Token", clientTok, payload); code != http.StatusForbidden {
+			t.Fatalf("expected 403 for client token in X-Admin-Token on %s %s, got %d: %s", tc.method, tc.path, code, resp)
+		}
+	}
+
+	// Client join trying to escalate to role=admin MUST be forced to member
+	jPayload := []byte(`{"device_id":"700000001","join_code":"` + joinCode + `","role":"admin"}`)
+	if code, resp := doReq(t, http.MethodPost, srv.URL+"/lanrelay/join", clientTok, jPayload); code != http.StatusOK {
+		t.Fatalf("client join failed: %d %s", code, resp)
+	} else {
+		var jr struct {
+			Group Group `json:"group"`
+		}
+		_ = json.Unmarshal(resp, &jr)
+		if jr.Group.Members["700000001"].Role != "member" {
+			t.Fatalf("privilege escalation! expected member role, got %q", jr.Group.Members["700000001"].Role)
+		}
+	}
+
+	// Client leave works
+	if code, resp := doReq(t, http.MethodPost, srv.URL+"/lanrelay/leave", clientTok, []byte(`{"device_id":"700000001","group_id":"`+gid+`"}`)); code != http.StatusOK {
+		t.Fatalf("client leave failed: %d %s", code, resp)
+	}
+
+	// Admin token via X-Relay-Token ALSO works and can grant admin role on join
+	jAdminPayload := []byte(`{"device_id":"700000001","join_code":"` + joinCode + `","role":"admin"}`)
+	if code, resp := doAdminReq(http.MethodPost, srv.URL+"/lanrelay/join", "X-Relay-Token", adminTok, jAdminPayload); code != http.StatusOK {
+		t.Fatalf("admin join failed: %d %s", code, resp)
+	} else {
+		var jr struct {
+			Group Group `json:"group"`
+		}
+		_ = json.Unmarshal(resp, &jr)
+		if jr.Group.Members["700000001"].Role != "admin" {
+			t.Fatalf("expected admin role for admin token, got %q", jr.Group.Members["700000001"].Role)
+		}
+	}
+	if code, resp := doAdminReq(http.MethodGet, srv.URL+"/admin/stats", "X-Relay-Token", adminTok, nil); code != http.StatusOK {
+		t.Fatalf("admin stats via X-Relay-Token failed: %d %s", code, resp)
+	}
+	if code, resp := doAdminReq(http.MethodGet, srv.URL+"/admin/devices", "X-Admin-Token", adminTok, nil); code != http.StatusOK {
+		t.Fatalf("admin devices via X-Admin-Token failed: %d %s", code, resp)
+	}
+}

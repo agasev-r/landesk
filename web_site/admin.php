@@ -21,6 +21,7 @@ $siteTitle = (string)($cfg['site_title'] ?? 'desk.hostnet.space');
 $storageDir = (string)($cfg['relay_storage'] ?? (LANDESK_STORAGE . '/relay_queue'));
 $roomTtl = (int)($cfg['room_ttl_sec'] ?? 45);
 $relaySecret = (string)($cfg['relay_secret'] ?? '');
+$relayAdminSecret = ld_external_relay_admin_token($cfg);
 
 if (empty($_SESSION['ld_csrf'])) {
     $_SESSION['ld_csrf'] = bin2hex(random_bytes(16));
@@ -111,12 +112,12 @@ if (!in_array($tab, ['devices', 'lanrelay', 'history', 'users', 'admins', 'setti
 }
 
 $extBase = ld_external_relay_base($cfg);
-$adminRelayCall = static function (string $method, string $path, ?array $payload = null) use ($extBase, $relaySecret): array {
-    if ($extBase === '' || $relaySecret === '') {
+$adminRelayCall = static function (string $method, string $path, ?array $payload = null) use ($extBase, &$relayAdminSecret): array {
+    if ($extBase === '' || $relayAdminSecret === '') {
         throw new RuntimeException('Зовнішній сервер Relay / LanRelay не налаштовано.');
     }
     $body = $payload !== null ? (string)json_encode($payload) : null;
-    $resp = ld_external_relay_http($extBase, $relaySecret, $method, $path, $body, 4.5, 'application/json');
+    $resp = ld_external_relay_http($extBase, $relayAdminSecret, $method, $path, $body, 4.5, 'application/json');
     $data = json_decode((string)$resp['body'], true);
     if ($resp['status'] === 0 || !is_array($data)) {
         throw new RuntimeException('Немає зв\'язку з сервером Relay / LanRelay (' . $extBase . ').');
@@ -392,13 +393,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $rawUrl = rtrim($rawUrl, '/');
                 }
                 $cfg['external_relay_url'] = $rawUrl;
+                $newAdminTok = trim((string)($_POST['relay_admin_secret'] ?? ''));
+                if (!empty($_POST['clear_relay_admin_secret'])) {
+                    $cfg['relay_admin_secret'] = '';
+                } elseif ($newAdminTok !== '') {
+                    $cfg['relay_admin_secret'] = $newAdminTok;
+                }
                 if (!ld_save_config($cfg)) {
                     throw new RuntimeException('Не вдалося зберегти storage/config.php.');
                 }
                 $extBase = ld_external_relay_base($cfg);
-                $flash = $rawUrl !== ''
+                $relayAdminSecret = ld_external_relay_admin_token($cfg);
+                $tokMsg = trim((string)($cfg['relay_admin_secret'] ?? '')) !== ''
+                    ? ' • окремий Admin-токен активний.'
+                    : ' • використовується базовий X-Relay-Token.';
+                $flash = ($rawUrl !== ''
                     ? "Адресу Relay / LanRelay оновлено: {$rawUrl}"
-                    : 'Зовнішній Relay URL очищено (використовується автовизначення / локальний режим).';
+                    : 'Зовнішній Relay URL очищено (використовується автовизначення / локальний режим).') . $tokMsg;
             } elseif ($act === 'test_relay_conn') {
                 $retTab = (string)($_POST['return_tab'] ?? 'lanrelay');
                 $tab = in_array($retTab, ['lanrelay', 'settings'], true) ? $retTab : 'lanrelay';
@@ -539,8 +550,8 @@ $virtualIpMap = [];
 $relayStats = null;
 $allLrGroups = [];
 $lrAdminError = '';
-if ($extBase !== '' && $relaySecret !== '') {
-    $dResp = ld_external_relay_http($extBase, $relaySecret, 'GET', '/admin/devices', null, 3.0);
+if ($extBase !== '' && $relayAdminSecret !== '') {
+    $dResp = ld_external_relay_http($extBase, $relayAdminSecret, 'GET', '/admin/devices', null, 3.0);
     if ($dResp['status'] === 200 && $dResp['body'] !== '') {
         $dJson = json_decode($dResp['body'], true);
         if (is_array($dJson) && !empty($dJson['ok']) && isset($dJson['devices']) && is_array($dJson['devices'])) {
@@ -554,7 +565,7 @@ if ($extBase !== '' && $relaySecret !== '') {
             }
         }
     }
-    $gResp = ld_external_relay_http($extBase, $relaySecret, 'GET', '/lanrelay/groups', null, 2.5);
+    $gResp = ld_external_relay_http($extBase, $relayAdminSecret, 'GET', '/lanrelay/groups', null, 2.5);
     if ($gResp['status'] === 200 && $gResp['body'] !== '') {
         $gJson = json_decode($gResp['body'], true);
         if (is_array($gJson) && !empty($gJson['ok']) && isset($gJson['groups']) && is_array($gJson['groups'])) {
@@ -562,7 +573,7 @@ if ($extBase !== '' && $relaySecret !== '') {
         }
     }
     if ($tab === 'lanrelay') {
-        $sResp = ld_external_relay_http($extBase, $relaySecret, 'GET', '/admin/stats', null, 3.0);
+        $sResp = ld_external_relay_http($extBase, $relayAdminSecret, 'GET', '/admin/stats', null, 3.0);
         if ($sResp['status'] === 200 && $sResp['body'] !== '') {
             $sJson = json_decode($sResp['body'], true);
             if (is_array($sJson) && !empty($sJson['ok'])) {
@@ -852,9 +863,16 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                 <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
                 <input type="hidden" name="act" value="save_relay_settings">
                 <input type="hidden" name="return_tab" value="lanrelay">
-                <span style="font-size:12px;font-weight:600;color:var(--text-sec);">URL сервера Relay / LanRelay:</span>
-                <input type="text" name="external_relay_url" class="mono" value="<?= ld_h((string)($cfg['external_relay_url'] ?? $extBase)) ?>" placeholder="https://relay.hostnet.space" style="flex:1;min-width:220px;padding:5px 9px;font-size:12.5px;">
-                <button type="submit" class="btn btn-secondary btn-xs" style="height:30px;">Зберегти URL</button>
+                <span style="font-size:12px;font-weight:600;color:var(--text-sec);">URL Relay:</span>
+                <input type="text" name="external_relay_url" class="mono" value="<?= ld_h((string)($cfg['external_relay_url'] ?? $extBase)) ?>" placeholder="https://relay.hostnet.space" style="flex:1;min-width:190px;padding:5px 9px;font-size:12.5px;">
+                <span style="font-size:12px;font-weight:600;color:var(--text-sec);">Admin-токен:</span>
+                <input type="password" name="relay_admin_secret" class="mono" value="" autocomplete="new-password" placeholder="<?= trim((string)($cfg['relay_admin_secret'] ?? '')) !== '' ? '•••••••• (налаштовано)' : 'не задано (вставте LANDESK_ADMIN_TOKEN)' ?>" style="flex:1;min-width:190px;padding:5px 9px;font-size:12.5px;">
+                <?php if (trim((string)($cfg['relay_admin_secret'] ?? '')) !== ''): ?>
+                    <span class="pill pill-online" style="font-size:11px;">🔒 Окремий</span>
+                <?php else: ?>
+                    <span class="pill pill-offline" style="font-size:11px;color:#b45309;background:#fef3c7;">⚠ Спільний</span>
+                <?php endif; ?>
+                <button type="submit" class="btn btn-secondary btn-xs" style="height:30px;">Зберегти</button>
             </form>
             <?php if ($relayStats !== null):
                 $ldFmtBytes = static function (int $bytes): string {
@@ -1706,14 +1724,33 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
             <p style="font-size:12.5px;color:var(--text-sec);margin-top:0;">
                 Адреса виділеного Go-сервера (наприклад <code>https://relay.hostnet.space</code>), який обслуговує релей-з'єднання, пул <code>100.64.0.0/10</code> та VRF-мережі LanRelay.
             </p>
-            <form method="post" style="display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;">
+            <form method="post" style="display:grid;gap:10px;">
                 <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
                 <input type="hidden" name="act" value="save_relay_settings">
-                <div class="form-group" style="margin:0;flex:1;min-width:260px;">
-                    <label>URL сервера Relay / LanRelay</label>
-                    <input type="text" name="external_relay_url" class="mono" value="<?= ld_h((string)($cfg['external_relay_url'] ?? $extBase)) ?>" placeholder="https://relay.hostnet.space">
+                <div class="form-row-2">
+                    <div class="form-group" style="margin:0;">
+                        <label>URL сервера Relay / LanRelay</label>
+                        <input type="text" name="external_relay_url" class="mono" value="<?= ld_h((string)($cfg['external_relay_url'] ?? $extBase)) ?>" placeholder="https://relay.hostnet.space">
+                    </div>
+                    <div class="form-group" style="margin:0;">
+                        <label>
+                            Admin-токен Relay (<code>LANDESK_ADMIN_TOKEN</code> / <code>X-Admin-Token</code>)
+                            <?php if (trim((string)($cfg['relay_admin_secret'] ?? '')) !== ''): ?>
+                                <span class="pill pill-online" style="font-size:10px;margin-left:6px;">🔒 Налаштовано</span>
+                            <?php else: ?>
+                                <span class="pill pill-offline" style="font-size:10px;margin-left:6px;color:#b45309;background:#fef3c7;">⚠ Не задано</span>
+                            <?php endif; ?>
+                        </label>
+                        <input type="password" name="relay_admin_secret" class="mono" value="" autocomplete="new-password" placeholder="<?= trim((string)($cfg['relay_admin_secret'] ?? '')) !== '' ? 'Залиште порожнім, щоб не змінювати' : 'Вставте окремий секретний LANDESK_ADMIN_TOKEN' ?>">
+                    </div>
                 </div>
-                <button type="submit" class="btn btn-primary btn-sm" style="height:38px;">Зберегти Relay URL</button>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                    <label style="font-size:12px;color:var(--text-sec);display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;">
+                        <input type="checkbox" name="clear_relay_admin_secret" value="1">
+                        Очистити окремий Admin-токен (повернутися до базового <code>X-Relay-Token</code>)
+                    </label>
+                    <button type="submit" class="btn btn-primary btn-sm" style="height:36px;">Зберегти налаштування Relay</button>
+                </div>
             </form>
         </div>
 

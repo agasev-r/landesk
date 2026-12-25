@@ -421,6 +421,15 @@ function ld_external_relay_base(array $cfg): string
     return '';
 }
 
+function ld_external_relay_admin_token(array $cfg): string
+{
+    $adm = trim((string)($cfg['relay_admin_secret'] ?? ''));
+    if ($adm !== '') {
+        return $adm;
+    }
+    return (string)($cfg['relay_secret'] ?? '');
+}
+
 function ld_external_relay_http(
     string $baseUrl,
     string $token,
@@ -432,7 +441,10 @@ function ld_external_relay_http(
 ): array {
     $url = rtrim($baseUrl, '/') . '/' . ltrim($pathAndQuery, '/');
     $method = strtoupper($method);
-    $headers = ['X-Relay-Token: ' . $token];
+    $headers = [
+        'X-Relay-Token: ' . $token,
+        'X-Admin-Token: ' . $token,
+    ];
     if ($contentType !== '') {
         $headers[] = 'Content-Type: ' . $contentType;
     }
@@ -535,7 +547,7 @@ function ld_check_rooms_online_map(array $cfg, array $roomIds): array
 function ld_sync_external_devices(PDO $pdo, array $cfg): void
 {
     $extBase = ld_external_relay_base($cfg);
-    $token = (string)($cfg['relay_secret'] ?? '');
+    $token = ld_external_relay_admin_token($cfg);
     if ($extBase === '' || $token === '') {
         return;
     }
@@ -685,7 +697,7 @@ function ld_set_device_blocked(PDO $pdo, string $storageDir, string $id9, bool $
     }
     if (is_array($effCfg)) {
         $extBase = ld_external_relay_base($effCfg);
-        $token = (string)($effCfg['relay_secret'] ?? '');
+        $token = ld_external_relay_admin_token($effCfg);
         if ($extBase !== '' && $token !== '') {
             ld_external_relay_http(
                 $extBase,
@@ -794,7 +806,7 @@ function ld_delete_devices_everywhere(PDO $pdo, string $storageDir, array $ids, 
     }
     if (is_array($effCfg)) {
         $extBase = ld_external_relay_base($effCfg);
-        $token = (string)($effCfg['relay_secret'] ?? '');
+        $token = ld_external_relay_admin_token($effCfg);
         if ($extBase !== '' && $token !== '') {
             $resp = ld_external_relay_http(
                 $extBase,
