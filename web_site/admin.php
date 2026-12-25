@@ -157,10 +157,104 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     : 'Пристрій ' . ld_format_id($id9) . ' розблоковано.';
             } elseif ($act === 'delete') {
                 $id9 = (string)($_POST['id_9'] ?? '');
-                ld_set_device_blocked($pdo, $storageDir, $id9, false);
-                $stmt = $pdo->prepare('DELETE FROM devices WHERE id_9 = ?');
-                $stmt->execute([$id9]);
-                $flash = 'Пристрій ' . ld_format_id($id9) . ' видалено з бази.';
+                ld_delete_devices_everywhere($pdo, $storageDir, [$id9], $cfg);
+                $flash = 'Пристрій ' . ld_format_id($id9) . ' видалено (локально та на Relay).';
+            } elseif ($act === 'bulk_devices' || $act === 'bulk_lr_devices') {
+                $tab = ($act === 'bulk_lr_devices') ? 'lanrelay' : 'devices';
+                $rawIds = isset($_POST['ids']) && is_array($_POST['ids']) ? $_POST['ids'] : [];
+                $ids = [];
+                foreach ($rawIds as $rid) {
+                    $c = preg_replace('/\D+/', '', (string)$rid) ?? '';
+                    if (strlen($c) === 9) {
+                        $ids[$c] = $c;
+                    }
+                }
+                $idList = array_values($ids);
+                if (empty($idList)) {
+                    throw new RuntimeException('Спочатку виберіть хоча б один пристрій галочкою.');
+                }
+                $op = (string)($_POST['bulk_op'] ?? '');
+                if ($op === 'block') {
+                    foreach ($idList as $id9) {
+                        ld_set_device_blocked($pdo, $storageDir, $id9, true, $cfg);
+                    }
+                    $flash = 'Заблоковано пристроїв: ' . count($idList) . ' (активні сесії розірвано).';
+                } elseif ($op === 'unblock') {
+                    foreach ($idList as $id9) {
+                        ld_set_device_blocked($pdo, $storageDir, $id9, false, $cfg);
+                    }
+                    $flash = 'Розблоковано пристроїв: ' . count($idList) . '.';
+                } elseif ($op === 'delete') {
+                    $delCnt = ld_delete_devices_everywhere($pdo, $storageDir, $idList, $cfg);
+                    $flash = 'Видалено пристроїв (локально та на Relay): ' . $delCnt . '.';
+                } elseif ($op === 'regen_ip') {
+                    $okCnt = 0;
+                    foreach ($idList as $id9) {
+                        $adminRelayCall('POST', "/lanrelay/device/{$id9}/ip", ['virtual_ip' => 'auto']);
+                        $okCnt++;
+                    }
+                    $flash = 'Призначено нові випадкові IP для пристроїв: ' . $okCnt . '.';
+                } elseif ($op === 'join_lr') {
+                    $joinCode = strtoupper(trim((string)($_POST['join_code'] ?? '')));
+                    $role = ((string)($_POST['role'] ?? 'member')) === 'admin' ? 'admin' : 'member';
+                    if ($joinCode === '') {
+                        throw new RuntimeException('Виберіть мережу LanRelay для додавання.');
+                    }
+                    $okCnt = 0;
+                    foreach ($idList as $id9) {
+                        $adminRelayCall('POST', '/lanrelay/join', ['device_id' => $id9, 'join_code' => $joinCode, 'role' => $role]);
+                        $okCnt++;
+                    }
+                    $flash = 'Додано пристроїв у мережу LanRelay: ' . $okCnt . '.';
+                } else {
+                    throw new RuntimeException('Невідома масова операція.');
+                }
+            } elseif ($act === 'bulk_lr_kick') {
+                $tab = 'lanrelay';
+                $gid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['group_id'] ?? '')) ?? '';
+                $rawIds = isset($_POST['ids']) && is_array($_POST['ids']) ? $_POST['ids'] : [];
+                $okCnt = 0;
+                foreach ($rawIds as $rid) {
+                    $c = preg_replace('/\D+/', '', (string)$rid) ?? '';
+                    if (strlen($c) !== 9) continue;
+                    $adminRelayCall('POST', '/lanrelay/leave', ['group_id' => $gid, 'device_id' => $c]);
+                    $okCnt++;
+                }
+                if ($okCnt === 0) {
+                    throw new RuntimeException('Виберіть хоча б одного учасника галочкою.');
+                }
+                $flash = 'Прибрано учасників з мережі: ' . $okCnt . '.';
+            } elseif ($act === 'bulk_users') {
+                $tab = 'users';
+                $rawIds = isset($_POST['ids']) && is_array($_POST['ids']) ? $_POST['ids'] : [];
+                $uids = [];
+                foreach ($rawIds as $rid) {
+                    $uid = (int)$rid;
+                    if ($uid > 0) $uids[$uid] = $uid;
+                }
+                if (empty($uids)) {
+                    throw new RuntimeException('Виберіть хоча б одного користувача галочкою.');
+                }
+                $op = (string)($_POST['bulk_op'] ?? '');
+                foreach ($uids as $uid) {
+                    if ($op === 'verify') {
+                        $pdo->prepare("UPDATE users SET is_verified = 1, verify_code = '', verify_token = '' WHERE id = ?")->execute([$uid]);
+                    } elseif ($op === 'block') {
+                        $pdo->prepare('UPDATE users SET is_blocked = 1 WHERE id = ?')->execute([$uid]);
+                        ld_revoke_user_sessions($pdo, $uid);
+                    } elseif ($op === 'unblock') {
+                        $pdo->prepare('UPDATE users SET is_blocked = 0 WHERE id = ?')->execute([$uid]);
+                    } elseif ($op === 'delete') {
+                        ld_revoke_user_sessions($pdo, $uid);
+                        $pdo->prepare('DELETE FROM user_group_shares WHERE owner_user_id = ? OR target_user_id = ?')->execute([$uid, $uid]);
+                        $pdo->prepare('DELETE FROM user_contacts WHERE user_id = ?')->execute([$uid]);
+                        $pdo->prepare('DELETE FROM user_groups WHERE user_id = ?')->execute([$uid]);
+                        $pdo->prepare('DELETE FROM users WHERE id = ?')->execute([$uid]);
+                    } else {
+                        throw new RuntimeException('Невідома масова операція.');
+                    }
+                }
+                $flash = 'Масова дія для користувачів виконана (' . count($uids) . ').';
             } elseif ($act === 'cleanup') {
                 $days = max(1, (int)($_POST['days'] ?? 30));
                 $deleted = ld_delete_inactive_devices($pdo, $days);
@@ -287,7 +381,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $flash = "Тестовий лист успішно надіслано на {$to}.";
             // --- Налаштування зовнішнього Relay / LanRelay ---
             } elseif ($act === 'save_relay_settings') {
-                $tab = 'settings';
+                $retTab = (string)($_POST['return_tab'] ?? 'settings');
+                $tab = in_array($retTab, ['lanrelay', 'settings'], true) ? $retTab : 'settings';
                 $rawUrl = trim((string)($_POST['external_relay_url'] ?? ''));
                 if ($rawUrl !== '') {
                     if (!preg_match('#^https?://#i', $rawUrl)) {
@@ -304,6 +399,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $flash = $rawUrl !== ''
                     ? "Адресу Relay / LanRelay оновлено: {$rawUrl}"
                     : 'Зовнішній Relay URL очищено (використовується автовизначення / локальний режим).';
+            } elseif ($act === 'test_relay_conn') {
+                $retTab = (string)($_POST['return_tab'] ?? 'lanrelay');
+                $tab = in_array($retTab, ['lanrelay', 'settings'], true) ? $retTab : 'lanrelay';
+                $t0 = microtime(true);
+                $st = $adminRelayCall('GET', '/admin/stats');
+                $ms = (int)round((microtime(true) - $t0) * 1000);
+                $flash = sprintf(
+                    'Зв\'язок з Relay ОК (%d мс) • v%s • онлайн: %d • мереж: %d • сесій: %d.',
+                    $ms,
+                    (string)($st['version'] ?? '?'),
+                    (int)($st['online_devices'] ?? 0),
+                    (int)($st['groups'] ?? 0),
+                    (int)($st['active_sessions'] ?? 0)
+                );
             // --- Керування LanRelay, IP-пулом та VRF ---
             } elseif ($act === 'admin_lr_set_ip') {
                 $tab = 'lanrelay';
@@ -445,19 +554,19 @@ if ($extBase !== '' && $relaySecret !== '') {
             }
         }
     }
+    $gResp = ld_external_relay_http($extBase, $relaySecret, 'GET', '/lanrelay/groups', null, 2.5);
+    if ($gResp['status'] === 200 && $gResp['body'] !== '') {
+        $gJson = json_decode($gResp['body'], true);
+        if (is_array($gJson) && !empty($gJson['ok']) && isset($gJson['groups']) && is_array($gJson['groups'])) {
+            $allLrGroups = $gJson['groups'];
+        }
+    }
     if ($tab === 'lanrelay') {
         $sResp = ld_external_relay_http($extBase, $relaySecret, 'GET', '/admin/stats', null, 3.0);
         if ($sResp['status'] === 200 && $sResp['body'] !== '') {
             $sJson = json_decode($sResp['body'], true);
             if (is_array($sJson) && !empty($sJson['ok'])) {
                 $relayStats = $sJson;
-            }
-        }
-        $gResp = ld_external_relay_http($extBase, $relaySecret, 'GET', '/lanrelay/groups', null, 3.5);
-        if ($gResp['status'] === 200 && $gResp['body'] !== '') {
-            $gJson = json_decode($gResp['body'], true);
-            if (is_array($gJson) && !empty($gJson['ok']) && isset($gJson['groups']) && is_array($gJson['groups'])) {
-                $allLrGroups = $gJson['groups'];
             }
         }
         if ($relayStats === null && empty($extDevicesList)) {
@@ -569,7 +678,7 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
     <!-- Вкладки адмін-панелі -->
     <nav class="admin-tabs">
         <a class="admin-tab <?= $tab === 'devices' ? 'active' : '' ?>" href="admin.php?tab=devices">💻 Пристрої <span class="tab-badge"><?= $countTotal ?></span></a>
-        <a class="admin-tab <?= $tab === 'lanrelay' ? 'active' : '' ?>" href="admin.php?tab=lanrelay">🌐 LanRelay / Мережі <?php if ($tab === 'lanrelay'): ?><span class="tab-badge"><?= count($allLrGroups) ?></span><?php endif; ?></a>
+        <a class="admin-tab <?= $tab === 'lanrelay' ? 'active' : '' ?>" href="admin.php?tab=lanrelay">🌐 LanRelay / Мережі <span class="tab-badge"><?= count($allLrGroups) ?></span></a>
         <a class="admin-tab <?= $tab === 'history' ? 'active' : '' ?>" href="admin.php?tab=history">🕒 Історія (30 дн.) <span class="tab-badge"><?= $countLogs ?></span></a>
         <a class="admin-tab <?= $tab === 'users' ? 'active' : '' ?>" href="admin.php?tab=users">👤 Користувачі <span class="tab-badge"><?= $countUsers ?></span></a>
         <a class="admin-tab <?= $tab === 'admins' ? 'active' : '' ?>" href="admin.php?tab=admins">🛡 Адміністратори <span class="tab-badge"><?= $countAdmins ?></span></a>
@@ -600,10 +709,34 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                 </form>
             </div>
 
+            <form method="post" id="bulkDevicesForm" class="inline-panel" style="padding:8px 12px;margin:0 0 10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
+                <input type="hidden" name="act" value="bulk_devices">
+                <input type="hidden" name="bulk_op" value="">
+                <span style="font-size:12px;font-weight:600;color:var(--text-sec);">Вибрано: <strong id="dev-chk-count">0</strong></span>
+                <button type="button" class="btn btn-secondary btn-xs" onclick="ldSubmitBulk('bulkDevicesForm','dev-chk','block','Заблокувати вибрані пристрої?')">⛔ Блок.</button>
+                <button type="button" class="btn btn-success btn-xs" onclick="ldSubmitBulk('bulkDevicesForm','dev-chk','unblock')">✓ Розбл.</button>
+                <button type="button" class="btn btn-danger btn-xs" onclick="ldSubmitBulk('bulkDevicesForm','dev-chk','delete','Видалити вибрані пристрої з бази та Relay?')">🗑 Видалити</button>
+                <?php if (!empty($allLrGroups)): ?>
+                    <span style="color:var(--border);">|</span>
+                    <select name="join_code" style="width:auto;padding:3px 7px;font-size:12px;">
+                        <?php foreach ($allLrGroups as $gOpt): ?>
+                            <option value="<?= ld_h((string)($gOpt['join_code'] ?? '')) ?>"><?= ld_h((string)($gOpt['name'] ?? '')) ?> (<?= ld_h((string)($gOpt['join_code'] ?? '')) ?>)</option>
+                        <?php endforeach; ?>
+                    </select>
+                    <select name="role" style="width:auto;padding:3px 7px;font-size:12px;">
+                        <option value="member">Member</option>
+                        <option value="admin">★ Admin</option>
+                    </select>
+                    <button type="button" class="btn btn-primary btn-xs" onclick="ldSubmitBulk('bulkDevicesForm','dev-chk','join_lr')">🌐 У мережу</button>
+                <?php endif; ?>
+            </form>
+
             <div class="sheet-wrap">
                 <table class="sheet-table">
                     <thead>
                     <tr>
+                        <th style="width:30px;text-align:center;"><input type="checkbox" title="Вибрати всі" onclick="ldToggleAll('dev-chk', this.checked)"></th>
                         <th>Статус</th>
                         <th>ID</th>
                         <th>ПК</th>
@@ -618,7 +751,7 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                     </thead>
                     <tbody>
                     <?php if (empty($devices)): ?>
-                        <tr><td colspan="10" style="text-align:center;color:var(--text-muted);padding:26px;">Пристроїв за вибраним фільтром немає.</td></tr>
+                        <tr><td colspan="11" style="text-align:center;color:var(--text-muted);padding:26px;">Пристроїв за вибраним фільтром немає.</td></tr>
                     <?php else: ?>
                         <?php foreach ($devices as $d):
                             $id9 = (string)$d['id_9'];
@@ -630,6 +763,7 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                             $seenTitle = 'Рег: ' . (string)$d['first_seen'] . ' | Був: ' . (string)$d['last_seen'];
                         ?>
                             <tr>
+                                <td style="text-align:center;"><input type="checkbox" class="dev-chk" value="<?= ld_h($id9) ?>" onchange="ldUpdateCount('dev-chk')"></td>
                                 <td>
                                     <?php if ($blocked): ?>
                                         <span class="pill pill-blocked">⛔ Блок</span>
@@ -705,9 +839,23 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                     <?php else: ?>
                         <span class="pill pill-blocked">○ Недоступний</span>
                     <?php endif; ?>
+                    <form method="post" style="display:inline;margin:0;">
+                        <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
+                        <input type="hidden" name="act" value="test_relay_conn">
+                        <input type="hidden" name="return_tab" value="lanrelay">
+                        <button type="submit" class="btn btn-primary btn-sm">🔍 Перевірити зв'язок</button>
+                    </form>
                     <a class="btn btn-secondary btn-sm" href="admin.php?tab=lanrelay">↻ Оновити</a>
                 </div>
             </div>
+            <form method="post" class="inline-panel" style="padding:8px 12px;margin:10px 0 8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
+                <input type="hidden" name="act" value="save_relay_settings">
+                <input type="hidden" name="return_tab" value="lanrelay">
+                <span style="font-size:12px;font-weight:600;color:var(--text-sec);">URL сервера Relay / LanRelay:</span>
+                <input type="text" name="external_relay_url" class="mono" value="<?= ld_h((string)($cfg['external_relay_url'] ?? $extBase)) ?>" placeholder="https://relay.hostnet.space" style="flex:1;min-width:220px;padding:5px 9px;font-size:12.5px;">
+                <button type="submit" class="btn btn-secondary btn-xs" style="height:30px;">Зберегти URL</button>
+            </form>
             <?php if ($relayStats !== null): ?>
                 <div class="grid-4" style="margin-top:8px;">
                     <div class="stat-card">
@@ -736,10 +884,34 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
             <p style="margin:0 0 12px;font-size:12.5px;color:var(--text-sec);">
                 Кожному 9-значному ID автоматично присвоюється унікальний постійний IP. Можна змінити вручну (крім <code>100.64.0.0</code>, <code>100.64.0.1</code>, <code>.0</code> та <code>.255</code>) або згенерувати новий кнопкою «↻ Авто».
             </p>
+            <form method="post" id="bulkLrDevicesForm" class="inline-panel" style="padding:8px 12px;margin:0 0 10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
+                <input type="hidden" name="act" value="bulk_lr_devices">
+                <input type="hidden" name="bulk_op" value="">
+                <span style="font-size:12px;font-weight:600;color:var(--text-sec);">Вибрано: <strong id="lrdev-chk-count">0</strong></span>
+                <button type="button" class="btn btn-secondary btn-xs" onclick="ldSubmitBulk('bulkLrDevicesForm','lrdev-chk','regen_ip','Згенерувати нові випадкові IP для вибраних пристроїв?')">↻ Новий IP</button>
+                <button type="button" class="btn btn-secondary btn-xs" onclick="ldSubmitBulk('bulkLrDevicesForm','lrdev-chk','block','Заблокувати вибрані пристрої?')">⛔ Блок.</button>
+                <button type="button" class="btn btn-success btn-xs" onclick="ldSubmitBulk('bulkLrDevicesForm','lrdev-chk','unblock')">✓ Розбл.</button>
+                <button type="button" class="btn btn-danger btn-xs" onclick="ldSubmitBulk('bulkLrDevicesForm','lrdev-chk','delete','Видалити вибрані пристрої з бази та Relay?')">🗑 Видалити</button>
+                <?php if (!empty($allLrGroups)): ?>
+                    <span style="color:var(--border);">|</span>
+                    <select name="join_code" style="width:auto;padding:3px 7px;font-size:12px;">
+                        <?php foreach ($allLrGroups as $gOpt): ?>
+                            <option value="<?= ld_h((string)($gOpt['join_code'] ?? '')) ?>"><?= ld_h((string)($gOpt['name'] ?? '')) ?> (<?= ld_h((string)($gOpt['join_code'] ?? '')) ?>)</option>
+                        <?php endforeach; ?>
+                    </select>
+                    <select name="role" style="width:auto;padding:3px 7px;font-size:12px;">
+                        <option value="member">Member</option>
+                        <option value="admin">★ Admin</option>
+                    </select>
+                    <button type="button" class="btn btn-primary btn-xs" onclick="ldSubmitBulk('bulkLrDevicesForm','lrdev-chk','join_lr')">🌐 У мережу</button>
+                <?php endif; ?>
+            </form>
             <div class="sheet-wrap">
                 <table class="sheet-table">
                     <thead>
                     <tr>
+                        <th style="width:30px;text-align:center;"><input type="checkbox" title="Вибрати всі" onclick="ldToggleAll('lrdev-chk', this.checked)"></th>
                         <th>Статус</th>
                         <th>ID</th>
                         <th>ПК / Шлюз</th>
@@ -750,7 +922,7 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                     </thead>
                     <tbody>
                     <?php if (empty($extDevicesList)): ?>
-                        <tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:20px;">Немає зареєстрованих пристроїв на Relay-сервері.</td></tr>
+                        <tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:20px;">Немає зареєстрованих пристроїв на Relay-сервері.</td></tr>
                     <?php else: ?>
                         <?php foreach ($extDevicesList as $ed):
                             $edId = (string)($ed['device_id'] ?? '');
@@ -764,6 +936,7 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                             $edUdp = (string)($ed['udp_endpoint'] ?? '—');
                         ?>
                             <tr>
+                                <td style="text-align:center;"><input type="checkbox" class="lrdev-chk" value="<?= ld_h($edId) ?>" onchange="ldUpdateCount('lrdev-chk')"></td>
                                 <td>
                                     <?php if ($edBlocked): ?>
                                         <span class="pill pill-blocked">⛔ Блок</span>
@@ -902,10 +1075,21 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                     </form>
 
                     <!-- Учасники -->
+                    <?php if (!empty($lgMembers)): ?>
+                        <form method="post" id="bulkLrKick_<?= ld_h($lgId) ?>" style="display:flex;gap:8px;align-items:center;margin:0 0 6px;">
+                            <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
+                            <input type="hidden" name="act" value="bulk_lr_kick">
+                            <input type="hidden" name="group_id" value="<?= ld_h($lgId) ?>">
+                            <input type="hidden" name="bulk_op" value="kick">
+                            <span style="font-size:12px;color:var(--text-sec);">Учасників вибрано: <strong id="lrmem-<?= ld_h($lgId) ?>-count">0</strong></span>
+                            <button type="button" class="btn btn-danger btn-xs" onclick="ldSubmitBulk('bulkLrKick_<?= ld_h($lgId) ?>','lrmem-<?= ld_h($lgId) ?>','kick','Прибрати вибраних учасників з мережі?')">🗑 Прибрати вибраних</button>
+                        </form>
+                    <?php endif; ?>
                     <div class="sheet-wrap" style="margin-bottom:12px;">
                         <table class="sheet-table">
                             <thead>
                             <tr>
+                                <th style="width:30px;text-align:center;"><input type="checkbox" title="Вибрати всі" onclick="ldToggleAll('lrmem-<?= ld_h($lgId) ?>', this.checked)"></th>
                                 <th>Статус</th>
                                 <th>Пристрій</th>
                                 <th>ID</th>
@@ -916,7 +1100,7 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                             </thead>
                             <tbody>
                             <?php if (empty($lgMembers)): ?>
-                                <tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:12px;">Учасників ще немає.</td></tr>
+                                <tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:12px;">Учасників ще немає.</td></tr>
                             <?php else: ?>
                                 <?php foreach ($lgMembers as $mv):
                                     $mId = (string)($mv['device_id'] ?? '');
@@ -925,6 +1109,7 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                                     $mGw = !empty($mv['is_gateway']);
                                 ?>
                                     <tr>
+                                        <td style="text-align:center;"><input type="checkbox" class="lrmem-<?= ld_h($lgId) ?>" value="<?= ld_h($mId) ?>" onchange="ldUpdateCount('lrmem-<?= ld_h($lgId) ?>')"></td>
                                         <td><span class="pill <?= $mOnline ? 'pill-online' : 'pill-offline' ?>"><?= $mOnline ? '● Онлайн' : '○ Офлайн' ?></span></td>
                                         <td style="font-weight:600;">
                                             <?= ld_h((string)($mv['hostname'] ?: $mId)) ?>
@@ -1176,10 +1361,21 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
     ?>
         <div class="card">
             <h3 style="margin-top:0;">Зареєстровані користувачі (хмарні довідники)</h3>
+            <form method="post" id="bulkUsersForm" class="inline-panel" style="padding:8px 12px;margin:0 0 10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
+                <input type="hidden" name="act" value="bulk_users">
+                <input type="hidden" name="bulk_op" value="">
+                <span style="font-size:12px;font-weight:600;color:var(--text-sec);">Вибрано: <strong id="usr-chk-count">0</strong></span>
+                <button type="button" class="btn btn-secondary btn-xs" onclick="ldSubmitBulk('bulkUsersForm','usr-chk','verify')">✓ Підтвердити Email</button>
+                <button type="button" class="btn btn-secondary btn-xs" onclick="ldSubmitBulk('bulkUsersForm','usr-chk','block','Заблокувати вибраних користувачів?')">⛔ Блок.</button>
+                <button type="button" class="btn btn-success btn-xs" onclick="ldSubmitBulk('bulkUsersForm','usr-chk','unblock')">✓ Розбл.</button>
+                <button type="button" class="btn btn-danger btn-xs" onclick="ldSubmitBulk('bulkUsersForm','usr-chk','delete','Видалити вибраних користувачів та всі їх записи?')">🗑 Видалити</button>
+            </form>
             <div class="sheet-wrap">
                 <table class="sheet-table">
                     <thead>
                     <tr>
+                        <th style="width:30px;text-align:center;"><input type="checkbox" title="Вибрати всі" onclick="ldToggleAll('usr-chk', this.checked)"></th>
                         <th>Статус</th>
                         <th>Логін</th>
                         <th>Email</th>
@@ -1191,7 +1387,7 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                     </thead>
                     <tbody>
                     <?php if (empty($usersList)): ?>
-                        <tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:24px;">Поки немає зареєстрованих користувачів.</td></tr>
+                        <tr><td colspan="8" style="text-align:center;color:var(--text-muted);padding:24px;">Поки немає зареєстрованих користувачів.</td></tr>
                     <?php else: ?>
                         <?php foreach ($usersList as $u):
                             $uid = (int)$u['id'];
@@ -1199,6 +1395,7 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                             $uVer = (int)$u['is_verified'] === 1;
                         ?>
                             <tr>
+                                <td style="text-align:center;"><input type="checkbox" class="usr-chk" value="<?= $uid ?>" onchange="ldUpdateCount('usr-chk')"></td>
                                 <td>
                                     <?php if ($uBlocked): ?>
                                         <span class="pill pill-blocked">⛔ Блок</span>
@@ -1459,6 +1656,38 @@ function toggleTok() {
     tokShown = !tokShown;
     var el = document.getElementById('tok_box');
     if (el) el.textContent = tokShown ? el.getAttribute('data-val') : '••••••••••••••••••••••••••••••••';
+}
+function ldUpdateCount(cls) {
+    var boxes = document.querySelectorAll('.' + cls + ':checked');
+    var lbl = document.getElementById(cls + '-count');
+    if (lbl) lbl.textContent = String(boxes.length);
+}
+function ldToggleAll(cls, checked) {
+    document.querySelectorAll('.' + cls).forEach(function (cb) { cb.checked = checked; });
+    ldUpdateCount(cls);
+}
+function ldSubmitBulk(formId, cls, op, confirmMsg) {
+    var checked = document.querySelectorAll('.' + cls + ':checked');
+    if (!checked.length) {
+        alert('Спочатку виберіть елементи галочками.');
+        return;
+    }
+    if (confirmMsg && !confirm(confirmMsg + ' (' + checked.length + ')')) {
+        return;
+    }
+    var form = document.getElementById(formId);
+    if (!form) return;
+    form.querySelectorAll('input[name="ids[]"]').forEach(function (n) { n.remove(); });
+    checked.forEach(function (cb) {
+        var inp = document.createElement('input');
+        inp.type = 'hidden';
+        inp.name = 'ids[]';
+        inp.value = cb.value;
+        form.appendChild(inp);
+    });
+    var opEl = form.querySelector('input[name="bulk_op"]');
+    if (opEl) opEl.value = op;
+    form.submit();
 }
 </script>
 </body>

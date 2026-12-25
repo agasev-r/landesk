@@ -532,3 +532,39 @@ func TestLanRelaySetDeviceVirtualIP(t *testing.T) {
 		t.Fatalf("auto IP lookup failed: ok=%v rec=%+v", ok, rec)
 	}
 }
+
+func TestAdminDeleteDevices(t *testing.T) {
+	srv, _, store, token := newTestServer(t)
+
+	d1, _ := store.UpsertDevice("500000001", "DEL-1", "10.0.0.1", "1.1.1.1", "3.0")
+	d2, _ := store.UpsertDevice("500000002", "DEL-2", "10.0.0.2", "1.1.1.2", "3.0")
+	store.UpsertDevice("500000003", "KEEP-3", "10.0.0.3", "1.1.1.3", "3.0")
+
+	g, _ := store.CreateGroup("Cleanup", "admin", "mesh")
+	_, _, _ = store.JoinGroup("500000001", g.JoinCode, "member")
+	_, _, _ = store.JoinGroup("500000002", g.JoinCode, "member")
+	_, _, _ = store.JoinGroup("500000003", g.JoinCode, "member")
+
+	body, _ := json.Marshal(map[string]interface{}{"device_ids": []string{"500000001", "500000002"}})
+	st, respBody := doReq(t, http.MethodPost, srv.URL+"/admin/delete", token, body)
+	if st != http.StatusOK || !strings.Contains(string(respBody), `"deleted":2`) {
+		t.Fatalf("admin delete failed: %d %s", st, respBody)
+	}
+
+	if _, ok := store.GetDevice("500000001"); ok {
+		t.Fatal("500000001 should be deleted")
+	}
+	if _, ok := store.GetDeviceByVirtualIP(d1.VirtualIP); ok {
+		t.Fatal("d1 virtual IP should be freed")
+	}
+	if _, ok := store.GetDeviceByVirtualIP(d2.VirtualIP); ok {
+		t.Fatal("d2 virtual IP should be freed")
+	}
+	groups := store.ListGroups("")
+	if len(groups) != 1 || len(groups[0].Members) != 1 {
+		t.Fatalf("expected only KEEP-3 remaining in group, got %+v", groups)
+	}
+	if _, ok := store.GetDevice("500000003"); !ok {
+		t.Fatal("500000003 should still exist")
+	}
+}

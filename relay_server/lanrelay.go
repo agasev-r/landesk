@@ -412,6 +412,34 @@ func (s *LanRelayStore) IsBlocked(deviceID string) bool {
 	return ok && d.Blocked
 }
 
+func (s *LanRelayStore) DeleteDevice(deviceID string) bool {
+	normID := normalizeRoomID(deviceID)
+	if normID == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.devices[normID]
+	changed := false
+	if ok {
+		if d.VirtualIP != "" {
+			delete(s.ipToID, d.VirtualIP)
+		}
+		delete(s.devices, normID)
+		changed = true
+	}
+	for _, g := range s.groups {
+		if _, exists := g.Members[normID]; exists {
+			delete(g.Members, normID)
+			changed = true
+		}
+	}
+	if changed {
+		_ = s.saveLocked()
+	}
+	return ok
+}
+
 func (s *LanRelayStore) SetBlocked(deviceID string, blocked bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

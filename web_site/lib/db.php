@@ -761,6 +761,61 @@ function ld_prune_old_connection_logs(PDO $pdo, int $days = 30): int
     return $stmt->rowCount();
 }
 
+function ld_delete_devices_everywhere(PDO $pdo, string $storageDir, array $ids, ?array $cfg = null): int
+{
+    $cleanIds = [];
+    foreach ($ids as $raw) {
+        $id = preg_replace('/[^A-Za-z0-9._-]/', '', trim((string)$raw)) ?? '';
+        if ($id !== '') {
+            $cleanIds[$id] = true;
+        }
+    }
+    $idList = array_map('strval', array_keys($cleanIds));
+    if (empty($idList)) {
+        return 0;
+    }
+
+    $delStmt = $pdo->prepare('DELETE FROM devices WHERE id_9 = ?');
+    $deleted = 0;
+    foreach ($idList as $id) {
+        $mp = ld_block_marker_path($storageDir, $id);
+        if (is_file($mp)) {
+            @unlink($mp);
+        }
+        $delStmt->execute([$id]);
+        if ($delStmt->rowCount() > 0) {
+            $deleted++;
+        }
+    }
+
+    $effCfg = $cfg;
+    if ($effCfg === null && function_exists('ld_is_installed') && ld_is_installed()) {
+        $effCfg = ld_config();
+    }
+    if (is_array($effCfg)) {
+        $extBase = ld_external_relay_base($effCfg);
+        $token = (string)($effCfg['relay_secret'] ?? '');
+        if ($extBase !== '' && $token !== '') {
+            $resp = ld_external_relay_http(
+                $extBase,
+                $token,
+                'POST',
+                '/admin/delete',
+                (string)json_encode(['device_ids' => $idList]),
+                3.0,
+                'application/json'
+            );
+            if ($resp['status'] === 200 && $resp['body'] !== '') {
+                $data = json_decode($resp['body'], true);
+                if (is_array($data) && isset($data['deleted'])) {
+                    $deleted = max($deleted, (int)$data['deleted']);
+                }
+            }
+        }
+    }
+    return $deleted;
+}
+
 function ld_delete_inactive_devices(PDO $pdo, int $days): int
 {
     $days = max(1, $days);

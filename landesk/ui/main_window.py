@@ -742,28 +742,30 @@ class MainWindow(ctk.CTk):
     def _build_user_body(self) -> None:
         """Спрощений та чистий режим користувача (як у Supremo: ID, IP, пароль і мінімум кнопок)."""
         wrap = ctk.CTkFrame(self, fg_color="transparent")
-        wrap.pack(fill="both", expand=True, padx=14, pady=12)
+        wrap.pack(fill="both", expand=True, padx=12, pady=10)
 
         card = ctk.CTkFrame(wrap, fg_color=theme.BG_CARD, corner_radius=12, border_width=1, border_color=theme.BORDER_SUBTLE)
-        card.pack(fill="x", pady=(0, 10))
+        card.pack(fill="x", pady=(0, 8))
 
-        ctk.CTkLabel(card, text=t("user_mode_sub"), font=theme.font_body(11), text_color=theme.TEXT_SECONDARY).pack(anchor="w", padx=16, pady=(12, 6))
+        ctk.CTkLabel(card, text=t("user_mode_sub"), font=theme.font_body(10), text_color=theme.TEXT_SECONDARY).pack(anchor="w", padx=14, pady=(9, 4))
 
-        # 9-значний ID (великий акцентний блок)
-        ctk.CTkLabel(card, text=t("your_id"), font=theme.font_body(10, bold=True), text_color=theme.RELAY_TEXT).pack(anchor="w", padx=16, pady=(0, 3))
-        id_row = ctk.CTkFrame(card, fg_color=theme.ID_CARD_BG, corner_radius=10, border_width=1, border_color=theme.ID_CARD_BORDER)
-        id_row.pack(fill="x", padx=16, pady=(0, 3))
-        self.relay_id_label = ctk.CTkLabel(id_row, text=format_device_id(self.config.relay_room_id), font=theme.font_mono(24), text_color=theme.ACCENT)
-        self.relay_id_label.pack(side="left", padx=14, pady=10)
-        ctk.CTkButton(id_row, text=f"📋 {t('copy')}", width=76, height=30, fg_color=theme.BG_CARD, hover_color=theme.BTN_SECONDARY_HOVER, text_color=theme.TEXT_PRIMARY, border_width=1, border_color=theme.ID_CARD_BORDER, corner_radius=7, font=theme.font_body(11, bold=True), command=self._copy_relay_id).pack(side="right", padx=10)
+        # 9-значний ID + статус в одну компактну шапку
+        id_hdr = ctk.CTkFrame(card, fg_color="transparent")
+        id_hdr.pack(fill="x", padx=14, pady=(0, 2))
+        ctk.CTkLabel(id_hdr, text=t("your_id"), font=theme.font_body(9, bold=True), text_color=theme.RELAY_TEXT).pack(side="left")
+        self.relay_status_lbl = ctk.CTkLabel(id_hdr, text=t("online_status_connecting"), font=theme.font_body(9, bold=True), text_color=theme.WARNING, anchor="e")
+        self.relay_status_lbl.pack(side="right")
 
-        self.relay_status_lbl = ctk.CTkLabel(card, text=t("online_status_connecting"), font=theme.font_body(10, bold=True), text_color=theme.WARNING, anchor="w", justify="left", wraplength=330)
-        self.relay_status_lbl.pack(fill="x", padx=16, pady=(0, 8))
+        id_row = ctk.CTkFrame(card, fg_color=theme.ID_CARD_BG, corner_radius=9, border_width=1, border_color=theme.ID_CARD_BORDER)
+        id_row.pack(fill="x", padx=14, pady=(0, 7))
+        self.relay_id_label = ctk.CTkLabel(id_row, text=format_device_id(self.config.relay_room_id), font=theme.font_mono(22), text_color=theme.ACCENT)
+        self.relay_id_label.pack(side="left", padx=12, pady=6)
+        ctk.CTkButton(id_row, text=f"📋 {t('copy')}", width=70, height=26, fg_color=theme.BG_CARD, hover_color=theme.BTN_SECONDARY_HOVER, text_color=theme.TEXT_PRIMARY, border_width=1, border_color=theme.ID_CARD_BORDER, corner_radius=7, font=theme.font_body(10, bold=True), command=self._copy_relay_id).pack(side="right", padx=8)
 
         # Локальний IP та присвоєний LanRelay IP (2 компактні колонки)
-        ctk.CTkFrame(card, fg_color=theme.BORDER_SUBTLE, height=1).pack(fill="x", padx=16, pady=(0, 8))
+        ctk.CTkFrame(card, fg_color=theme.BORDER_SUBTLE, height=1).pack(fill="x", padx=14, pady=(0, 6))
         ips_grid = ctk.CTkFrame(card, fg_color="transparent")
-        ips_grid.pack(fill="x", padx=16, pady=(0, 10))
+        ips_grid.pack(fill="x", padx=14, pady=(0, 7))
         ips_grid.grid_columnconfigure(0, weight=1, uniform="ipcols")
         ips_grid.grid_columnconfigure(1, weight=1, uniform="ipcols")
 
@@ -774,17 +776,17 @@ class MainWindow(ctk.CTk):
         lan_hdr.pack(fill="x", pady=(0, 2))
         ctk.CTkLabel(lan_hdr, text=t("local_ip_lan"), font=theme.font_body(9, bold=True), text_color=theme.TEXT_SECONDARY).pack(side="left")
         if len(self._local_ips) > 1:
-            self.ip_menu = ctk.CTkOptionMenu(lan_hdr, values=self._local_ips, width=96, height=18, font=theme.font_body(9), **theme.option_menu_style(), command=self._on_select_ip)
+            self.ip_menu = ctk.CTkOptionMenu(lan_hdr, values=self._local_ips, width=92, height=17, font=theme.font_body(9), **theme.option_menu_style(), command=self._on_select_ip)
             self.ip_menu.set(self._selected_ip)
             self.ip_menu.pack(side="right")
         else:
             self.port_hint_label = ctk.CTkLabel(lan_hdr, text=f":{self.config.port}", font=theme.font_body(9), text_color=theme.TEXT_MUTED)
             self.port_hint_label.pack(side="right")
-        ip_row = ctk.CTkFrame(lan_col, fg_color=theme.BG_CARD_ALT, corner_radius=8, border_width=1, border_color=theme.BORDER_SUBTLE)
+        ip_row = ctk.CTkFrame(lan_col, fg_color=theme.BG_CARD_ALT, corner_radius=7, border_width=1, border_color=theme.BORDER_SUBTLE)
         ip_row.pack(fill="x")
-        self.ip_label = ctk.CTkLabel(ip_row, text=self._selected_ip, font=theme.font_mono(13), text_color=theme.TEXT_PRIMARY)
-        self.ip_label.pack(side="left", padx=(8, 4), pady=7)
-        ctk.CTkButton(ip_row, text="📋", width=28, height=24, **theme.secondary_btn_style(), font=theme.font_body(10), command=self._copy_ip).pack(side="right", padx=5)
+        self.ip_label = ctk.CTkLabel(ip_row, text=self._selected_ip, font=theme.font_mono(12), text_color=theme.TEXT_PRIMARY)
+        self.ip_label.pack(side="left", padx=(7, 3), pady=5)
+        ctk.CTkButton(ip_row, text="📋", width=26, height=22, **theme.secondary_btn_style(), font=theme.font_body(10), command=self._copy_ip).pack(side="right", padx=4)
 
         # Колонка 2: LanRelay IP (100.64.x.y)
         lr_col = ctk.CTkFrame(ips_grid, fg_color="transparent")
@@ -792,55 +794,55 @@ class MainWindow(ctk.CTk):
         lr_hdr = ctk.CTkFrame(lr_col, fg_color="transparent")
         lr_hdr.pack(fill="x", pady=(0, 2))
         ctk.CTkLabel(lr_hdr, text=t("lanrelay_ip_lbl"), font=theme.font_body(9, bold=True), text_color=theme.RELAY_TEXT).pack(side="left")
-        lr_row = ctk.CTkFrame(lr_col, fg_color=theme.RELAY_BG, corner_radius=8, border_width=1, border_color=theme.ID_CARD_BORDER)
+        lr_row = ctk.CTkFrame(lr_col, fg_color=theme.RELAY_BG, corner_radius=7, border_width=1, border_color=theme.ID_CARD_BORDER)
         lr_row.pack(fill="x")
-        self.lanrelay_ip_label = ctk.CTkLabel(lr_row, text=self._lanrelay_ip or t("lanrelay_ip_pending"), font=theme.font_mono(12), text_color=theme.RELAY_TEXT)
-        self.lanrelay_ip_label.pack(side="left", padx=(8, 4), pady=7)
-        ctk.CTkButton(lr_row, text="📋", width=28, height=24, fg_color=theme.BG_CARD, hover_color=theme.BTN_SECONDARY_HOVER, text_color=theme.TEXT_PRIMARY, border_width=1, border_color=theme.ID_CARD_BORDER, corner_radius=6, font=theme.font_body(10), command=self._copy_lanrelay_ip).pack(side="right", padx=5)
+        self.lanrelay_ip_label = ctk.CTkLabel(lr_row, text=self._lanrelay_ip or t("lanrelay_ip_pending"), font=theme.font_mono(11), text_color=theme.RELAY_TEXT)
+        self.lanrelay_ip_label.pack(side="left", padx=(7, 3), pady=5)
+        ctk.CTkButton(lr_row, text="📋", width=26, height=22, fg_color=theme.BG_CARD, hover_color=theme.BTN_SECONDARY_HOVER, text_color=theme.TEXT_PRIMARY, border_width=1, border_color=theme.ID_CARD_BORDER, corner_radius=6, font=theme.font_body(10), command=self._copy_lanrelay_ip).pack(side="right", padx=4)
 
         # Пароль доступу
-        ctk.CTkFrame(card, fg_color=theme.BORDER_SUBTLE, height=1).pack(fill="x", padx=16, pady=(0, 8))
-        ctk.CTkLabel(card, text=t("access_password"), font=theme.font_body(9, bold=True), text_color=theme.TEXT_SECONDARY).pack(anchor="w", padx=16, pady=(0, 4))
+        ctk.CTkFrame(card, fg_color=theme.BORDER_SUBTLE, height=1).pack(fill="x", padx=14, pady=(0, 6))
+        ctk.CTkLabel(card, text=t("access_password"), font=theme.font_body(9, bold=True), text_color=theme.TEXT_SECONDARY).pack(anchor="w", padx=14, pady=(0, 3))
 
-        self.pw_mode_seg = ctk.CTkSegmentedButton(card, values=[t("pw_dynamic"), t("pw_custom")], height=28, font=theme.font_body(11, bold=True), **theme.segmented_style(), command=self._on_password_mode_change)
+        self.pw_mode_seg = ctk.CTkSegmentedButton(card, values=[t("pw_dynamic"), t("pw_custom")], height=25, font=theme.font_body(10, bold=True), **theme.segmented_style(), command=self._on_password_mode_change)
         self.pw_mode_seg.set(t("pw_dynamic") if self.config.password_mode == "dynamic" else t("pw_custom"))
-        self.pw_mode_seg.pack(fill="x", padx=16, pady=(0, 7))
+        self.pw_mode_seg.pack(fill="x", padx=14, pady=(0, 5))
 
         self.dynamic_frame = ctk.CTkFrame(card, fg_color="transparent")
-        pin_box = ctk.CTkFrame(self.dynamic_frame, fg_color=theme.BG_CARD_ALT, corner_radius=8, border_width=1, border_color=theme.BORDER_SUBTLE)
-        pin_box.pack(fill="x", pady=(0, 4))
-        self.pin_label = ctk.CTkLabel(pin_box, text=self._format_pin(self.server.get_dynamic_pin()), font=theme.font_mono(22), text_color=theme.TEXT_PRIMARY)
-        self.pin_label.pack(side="left", padx=12, pady=7)
+        pin_box = ctk.CTkFrame(self.dynamic_frame, fg_color=theme.BG_CARD_ALT, corner_radius=7, border_width=1, border_color=theme.BORDER_SUBTLE)
+        pin_box.pack(fill="x", pady=(0, 3))
+        self.pin_label = ctk.CTkLabel(pin_box, text=self._format_pin(self.server.get_dynamic_pin()), font=theme.font_mono(20), text_color=theme.TEXT_PRIMARY)
+        self.pin_label.pack(side="left", padx=10, pady=4)
         pin_btns = ctk.CTkFrame(pin_box, fg_color="transparent")
-        pin_btns.pack(side="right", padx=8)
-        ctk.CTkButton(pin_btns, text="📋", width=30, height=28, **theme.secondary_btn_style(), font=theme.font_body(11), command=self._copy_pin).pack(side="left", padx=(0, 4))
-        ctk.CTkButton(pin_btns, text=t("btn_new_pin"), width=68, height=28, fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER, text_color="white", corner_radius=6, font=theme.font_body(10, bold=True), command=self._regenerate_pin).pack(side="left")
+        pin_btns.pack(side="right", padx=6)
+        ctk.CTkButton(pin_btns, text="📋", width=28, height=24, **theme.secondary_btn_style(), font=theme.font_body(10), command=self._copy_pin).pack(side="left", padx=(0, 4))
+        ctk.CTkButton(pin_btns, text=t("btn_new_pin"), width=64, height=24, fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER, text_color="white", corner_radius=6, font=theme.font_body(10, bold=True), command=self._regenerate_pin).pack(side="left")
 
         self.custom_frame = ctk.CTkFrame(card, fg_color="transparent")
         cpw_row = ctk.CTkFrame(self.custom_frame, fg_color="transparent")
-        cpw_row.pack(fill="x", pady=(0, 4))
-        self.custom_pw_entry = ctk.CTkEntry(cpw_row, placeholder_text=t("custom_pw_ph"), show="•", height=32, font=theme.font_body(12), **theme.entry_style())
+        cpw_row.pack(fill="x", pady=(0, 3))
+        self.custom_pw_entry = ctk.CTkEntry(cpw_row, placeholder_text=t("custom_pw_ph"), show="•", height=28, font=theme.font_body(11), **theme.entry_style())
         saved_custom = self.config.get_custom_password(self.secret_box)
         if saved_custom:
             self.custom_pw_entry.insert(0, saved_custom)
         self.custom_pw_entry.pack(side="left", fill="x", expand=True)
-        ctk.CTkButton(cpw_row, text="👁", width=32, height=32, **theme.secondary_btn_style(), command=self._toggle_custom_pw).pack(side="left", padx=(4, 4))
-        ctk.CTkButton(cpw_row, text=t("save_short"), width=56, height=32, fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER, text_color="white", corner_radius=6, font=theme.font_body(11, bold=True), command=self._save_custom_password).pack(side="left")
+        ctk.CTkButton(cpw_row, text="👁", width=28, height=28, **theme.secondary_btn_style(), command=self._toggle_custom_pw).pack(side="left", padx=(4, 4))
+        ctk.CTkButton(cpw_row, text=t("save_short"), width=52, height=28, fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER, text_color="white", corner_radius=6, font=theme.font_body(10, bold=True), command=self._save_custom_password).pack(side="left")
 
         self.custom_pw_hint = ctk.CTkLabel(self.custom_frame, text=t("custom_pw_hint"), font=theme.font_body(9), text_color=theme.TEXT_MUTED)
-        self.custom_pw_hint.pack(anchor="w", pady=(0, 2))
+        self.custom_pw_hint.pack(anchor="w", pady=(0, 1))
 
         self.rotate_var = ctk.BooleanVar(value=self.config.rotate_on_disconnect)
-        self._rotate_checkbox = ctk.CTkCheckBox(card, text=t("rotate_pin"), variable=self.rotate_var, checkbox_width=15, checkbox_height=15, font=theme.font_body(11), text_color=theme.TEXT_SECONDARY, command=self._on_security_toggle)
-        self._rotate_checkbox.pack(anchor="w", padx=16, pady=(4, 2))
+        self._rotate_checkbox = ctk.CTkCheckBox(card, text=t("rotate_pin"), variable=self.rotate_var, checkbox_width=14, checkbox_height=14, font=theme.font_body(10), text_color=theme.TEXT_SECONDARY, command=self._on_security_toggle)
+        self._rotate_checkbox.pack(anchor="w", padx=14, pady=(2, 1))
 
         self.both_pw_var = ctk.BooleanVar(value=self.config.allow_both_passwords)
-        self._both_pw_checkbox = ctk.CTkCheckBox(card, text=t("allow_both_pw"), variable=self.both_pw_var, checkbox_width=15, checkbox_height=15, font=theme.font_body(11), text_color=theme.TEXT_PRIMARY, command=self._on_security_toggle)
-        self._both_pw_checkbox.pack(anchor="w", padx=16, pady=2)
+        self._both_pw_checkbox = ctk.CTkCheckBox(card, text=t("allow_both_pw"), variable=self.both_pw_var, checkbox_width=14, checkbox_height=14, font=theme.font_body(10), text_color=theme.TEXT_PRIMARY, command=self._on_security_toggle)
+        self._both_pw_checkbox.pack(anchor="w", padx=14, pady=1)
 
         self.confirm_var = ctk.BooleanVar(value=self.config.require_confirmation)
-        self._confirm_checkbox = ctk.CTkCheckBox(card, text=t("confirm_incoming"), variable=self.confirm_var, checkbox_width=15, checkbox_height=15, font=theme.font_body(11), text_color=theme.TEXT_PRIMARY, command=self._on_security_toggle)
-        self._confirm_checkbox.pack(anchor="w", padx=16, pady=(2, 10))
+        self._confirm_checkbox = ctk.CTkCheckBox(card, text=t("confirm_incoming"), variable=self.confirm_var, checkbox_width=14, checkbox_height=14, font=theme.font_body(10), text_color=theme.TEXT_PRIMARY, command=self._on_security_toggle)
+        self._confirm_checkbox.pack(anchor="w", padx=14, pady=(1, 8))
 
         # Банер активних сеансів (з'являється автоматично лише коли хтось підключений)
         self.sessions_card = ctk.CTkFrame(wrap, fg_color=theme.BG_CARD, corner_radius=10, border_width=1, border_color=theme.SUCCESS)
@@ -928,111 +930,104 @@ class MainWindow(ctk.CTk):
         self.left_panel = ctk.CTkScrollableFrame(parent, fg_color="transparent")
 
         id_card = ctk.CTkFrame(self.left_panel, fg_color=theme.BG_CARD, corner_radius=10, border_width=1, border_color=theme.BORDER_SUBTLE)
-        id_card.pack(fill="x", pady=(0, 5))
+        id_card.pack(fill="x", pady=(0, 4))
 
-        ctk.CTkLabel(id_card, text=t("this_desk"), font=theme.font_body(10, bold=True), text_color=theme.TEXT_SECONDARY).pack(anchor="w", padx=10, pady=(6, 2))
+        # Компактна шапка: назва + онлайн-статус праворуч в один рядок
+        top_hdr = ctk.CTkFrame(id_card, fg_color="transparent")
+        top_hdr.pack(fill="x", padx=9, pady=(5, 2))
+        ctk.CTkLabel(top_hdr, text=t("this_desk"), font=theme.font_body(9, bold=True), text_color=theme.TEXT_SECONDARY).pack(side="left")
+        self.relay_status_lbl = ctk.CTkLabel(top_hdr, text=f"● {t('tray_st_connecting')}", font=theme.font_body(9, bold=True), text_color=theme.WARNING, anchor="e")
+        self.relay_status_lbl.pack(side="right")
 
-        # 9-значный ID (завжди автоматично онлайн)
-        id_hdr = ctk.CTkFrame(id_card, fg_color="transparent")
-        id_hdr.pack(fill="x", padx=10, pady=(0, 2))
-        ctk.CTkLabel(id_hdr, text=t("your_id"), font=theme.font_body(9, bold=True), text_color=theme.RELAY_TEXT).pack(side="left")
+        # 9-значний ID (компактний рядок)
+        id_row = ctk.CTkFrame(id_card, fg_color=theme.RELAY_BG, corner_radius=7, border_width=1, border_color=theme.ID_CARD_BORDER)
+        id_row.pack(fill="x", padx=9, pady=(0, 3))
+        ctk.CTkLabel(id_row, text="ID", font=theme.font_body(9, bold=True), text_color=theme.RELAY_TEXT, width=28, anchor="w").pack(side="left", padx=(8, 0))
+        self.relay_id_label = ctk.CTkLabel(id_row, text=format_device_id(self.config.relay_room_id), font=theme.font_mono(16), text_color=theme.ACCENT)
+        self.relay_id_label.pack(side="left", padx=(2, 4), pady=3)
+        ctk.CTkButton(id_row, text=t("copy"), width=46, height=22, fg_color=theme.BG_CARD, hover_color=theme.BTN_SECONDARY_HOVER, text_color=theme.TEXT_PRIMARY, border_width=1, border_color=theme.BORDER_SUBTLE, corner_radius=6, font=theme.font_body(9, bold=True), command=self._copy_relay_id).pack(side="right", padx=5)
 
-        id_row = ctk.CTkFrame(id_card, fg_color=theme.RELAY_BG, corner_radius=8)
-        id_row.pack(fill="x", padx=10, pady=(0, 2))
-        self.relay_id_label = ctk.CTkLabel(id_row, text=format_device_id(self.config.relay_room_id), font=theme.font_mono(18), text_color=theme.ACCENT)
-        self.relay_id_label.pack(side="left", padx=10, pady=5)
-        ctk.CTkButton(id_row, text=t("copy"), width=52, height=24, fg_color=theme.BG_CARD, hover_color=theme.BTN_SECONDARY_HOVER, text_color=theme.TEXT_PRIMARY, border_width=1, border_color=theme.BORDER_SUBTLE, corner_radius=6, font=theme.font_body(10), command=self._copy_relay_id).pack(side="right", padx=6)
-
-        self.relay_status_lbl = ctk.CTkLabel(id_card, text=t("online_status_connecting"), font=theme.font_body(9), text_color=theme.WARNING, anchor="w", justify="left", wraplength=240)
-        self.relay_status_lbl.pack(fill="x", padx=10, pady=(0, 5))
-
-        # Локальный IP
-        ctk.CTkFrame(id_card, fg_color=theme.BORDER_SUBTLE, height=1).pack(fill="x", padx=10, pady=(0, 5))
-        ctk.CTkLabel(id_card, text=t("local_ip_lan"), font=theme.font_body(9, bold=True), text_color=theme.TEXT_SECONDARY).pack(anchor="w", padx=10, pady=(0, 2))
-
-        ip_row = ctk.CTkFrame(id_card, fg_color=theme.BG_CARD_ALT, corner_radius=8, border_width=1, border_color=theme.BORDER_SUBTLE)
-        ip_row.pack(fill="x", padx=10, pady=(0, 4))
-        self.ip_label = ctk.CTkLabel(ip_row, text=self._selected_ip, font=theme.font_mono(15), text_color=theme.TEXT_PRIMARY)
-        self.ip_label.pack(side="left", padx=10, pady=5)
-        ctk.CTkButton(ip_row, text=t("copy"), width=52, height=22, **theme.secondary_btn_style(), font=theme.font_body(10), command=self._copy_ip).pack(side="right", padx=6)
-
+        # Компактний рядок LAN IP
+        ip_row = ctk.CTkFrame(id_card, fg_color=theme.BG_CARD_ALT, corner_radius=7, border_width=1, border_color=theme.BORDER_SUBTLE)
+        ip_row.pack(fill="x", padx=9, pady=(0, 3))
+        ctk.CTkLabel(ip_row, text="LAN", font=theme.font_body(9, bold=True), text_color=theme.TEXT_SECONDARY, width=28, anchor="w").pack(side="left", padx=(8, 0))
+        self.ip_label = ctk.CTkLabel(ip_row, text=self._selected_ip, font=theme.font_mono(13), text_color=theme.TEXT_PRIMARY)
+        self.ip_label.pack(side="left", padx=(2, 4), pady=3)
+        ctk.CTkButton(ip_row, text="📋", width=26, height=22, **theme.secondary_btn_style(), font=theme.font_body(9), command=self._copy_ip).pack(side="right", padx=5)
         if len(self._local_ips) > 1:
-            iface_row = ctk.CTkFrame(id_card, fg_color="transparent")
-            iface_row.pack(fill="x", padx=10, pady=(0, 4))
-            ctk.CTkLabel(iface_row, text=t("network_ip"), font=theme.font_body(10), text_color=theme.TEXT_SECONDARY).pack(side="left")
-            self.ip_menu = ctk.CTkOptionMenu(iface_row, values=self._local_ips, width=132, height=22, font=theme.font_body(10), **theme.option_menu_style(), command=self._on_select_ip)
+            self.ip_menu = ctk.CTkOptionMenu(ip_row, values=self._local_ips, width=92, height=20, font=theme.font_body(9), **theme.option_menu_style(), command=self._on_select_ip)
             self.ip_menu.set(self._selected_ip)
-            self.ip_menu.pack(side="right")
+            self.ip_menu.pack(side="right", padx=(0, 3))
         else:
-            self.port_hint_label = ctk.CTkLabel(id_card, text=t("local_port", port=self.config.port), font=theme.font_body(9), text_color=theme.TEXT_MUTED)
-            self.port_hint_label.pack(anchor="w", padx=10, pady=(0, 4))
+            self.port_hint_label = ctk.CTkLabel(ip_row, text=f":{self.config.port}", font=theme.font_body(9), text_color=theme.TEXT_MUTED)
+            self.port_hint_label.pack(side="right", padx=(0, 4))
 
-        # Постійний IP LanRelay (100.64.x.y)
-        ctk.CTkLabel(id_card, text=t("lanrelay_ip_lbl"), font=theme.font_body(9, bold=True), text_color=theme.RELAY_TEXT).pack(anchor="w", padx=10, pady=(0, 2))
-        lr_row = ctk.CTkFrame(id_card, fg_color=theme.RELAY_BG, corner_radius=8, border_width=1, border_color=theme.ID_CARD_BORDER)
-        lr_row.pack(fill="x", padx=10, pady=(0, 4))
+        # Компактний рядок LanRelay IP (VPN 100.64.x.y)
+        lr_row = ctk.CTkFrame(id_card, fg_color=theme.RELAY_BG, corner_radius=7, border_width=1, border_color=theme.ID_CARD_BORDER)
+        lr_row.pack(fill="x", padx=9, pady=(0, 4))
+        ctk.CTkLabel(lr_row, text="VPN", font=theme.font_body(9, bold=True), text_color=theme.RELAY_TEXT, width=28, anchor="w").pack(side="left", padx=(8, 0))
         self.lanrelay_ip_label = ctk.CTkLabel(lr_row, text=self._lanrelay_ip or t("lanrelay_ip_pending"), font=theme.font_mono(13), text_color=theme.RELAY_TEXT)
-        self.lanrelay_ip_label.pack(side="left", padx=(10, 4), pady=4)
-        ctk.CTkButton(lr_row, text="🌐", width=28, height=22, fg_color=theme.BG_CARD, hover_color=theme.BTN_SECONDARY_HOVER, text_color=theme.TEXT_PRIMARY, border_width=1, border_color=theme.ID_CARD_BORDER, corner_radius=6, font=theme.font_body(10), command=lambda: LanRelayDialog(self)).pack(side="right", padx=(0, 6))
-        ctk.CTkButton(lr_row, text=t("copy"), width=52, height=22, fg_color=theme.BG_CARD, hover_color=theme.BTN_SECONDARY_HOVER, text_color=theme.TEXT_PRIMARY, border_width=1, border_color=theme.ID_CARD_BORDER, corner_radius=6, font=theme.font_body(10), command=self._copy_lanrelay_ip).pack(side="right", padx=(0, 4))
+        self.lanrelay_ip_label.pack(side="left", padx=(2, 4), pady=3)
+        ctk.CTkButton(lr_row, text="🌐", width=26, height=22, fg_color=theme.BG_CARD, hover_color=theme.BTN_SECONDARY_HOVER, text_color=theme.TEXT_PRIMARY, border_width=1, border_color=theme.ID_CARD_BORDER, corner_radius=6, font=theme.font_body(9), command=lambda: LanRelayDialog(self)).pack(side="right", padx=(0, 5))
+        ctk.CTkButton(lr_row, text="📋", width=26, height=22, fg_color=theme.BG_CARD, hover_color=theme.BTN_SECONDARY_HOVER, text_color=theme.TEXT_PRIMARY, border_width=1, border_color=theme.ID_CARD_BORDER, corner_radius=6, font=theme.font_body(9), command=self._copy_lanrelay_ip).pack(side="right", padx=(0, 3))
 
         # Кнопка автозапуска прямо на главном экране
         self.autostart_btn = ctk.CTkButton(
             id_card,
             text=t("autostart_off"),
-            height=26,
-            corner_radius=7,
-            font=theme.font_body(11, bold=True),
+            height=24,
+            corner_radius=6,
+            font=theme.font_body(10, bold=True),
             command=self._toggle_autostart_quick,
         )
-        self.autostart_btn.pack(fill="x", padx=10, pady=(1, 6))
+        self.autostart_btn.pack(fill="x", padx=9, pady=(0, 5))
 
-        # Карточка пароля
+        # Карточка пароля (компактна)
         pw_card = ctk.CTkFrame(self.left_panel, fg_color=theme.BG_CARD, corner_radius=10, border_width=1, border_color=theme.BORDER_SUBTLE)
-        pw_card.pack(fill="x", pady=(0, 5))
+        pw_card.pack(fill="x", pady=(0, 4))
 
-        ctk.CTkLabel(pw_card, text=t("access_password"), font=theme.font_body(10, bold=True), text_color=theme.TEXT_SECONDARY).pack(anchor="w", padx=10, pady=(6, 3))
+        ctk.CTkLabel(pw_card, text=t("access_password"), font=theme.font_body(9, bold=True), text_color=theme.TEXT_SECONDARY).pack(anchor="w", padx=9, pady=(5, 2))
 
-        self.pw_mode_seg = ctk.CTkSegmentedButton(pw_card, values=[t("pw_dynamic"), t("pw_custom")], height=26, font=theme.font_body(11, bold=True), **theme.segmented_style(), command=self._on_password_mode_change)
+        self.pw_mode_seg = ctk.CTkSegmentedButton(pw_card, values=[t("pw_dynamic"), t("pw_custom")], height=24, font=theme.font_body(10, bold=True), **theme.segmented_style(), command=self._on_password_mode_change)
         self.pw_mode_seg.set(t("pw_dynamic") if self.config.password_mode == "dynamic" else t("pw_custom"))
-        self.pw_mode_seg.pack(fill="x", padx=10, pady=(0, 5))
+        self.pw_mode_seg.pack(fill="x", padx=9, pady=(0, 4))
 
         self.dynamic_frame = ctk.CTkFrame(pw_card, fg_color="transparent")
-        pin_box = ctk.CTkFrame(self.dynamic_frame, fg_color=theme.BG_CARD_ALT, corner_radius=8, border_width=1, border_color=theme.BORDER_SUBTLE)
-        pin_box.pack(fill="x", pady=(0, 3))
-        self.pin_label = ctk.CTkLabel(pin_box, text=self._format_pin(self.server.get_dynamic_pin()), font=theme.font_mono(19), text_color=theme.TEXT_PRIMARY)
-        self.pin_label.pack(side="left", padx=10, pady=4)
+        pin_box = ctk.CTkFrame(self.dynamic_frame, fg_color=theme.BG_CARD_ALT, corner_radius=7, border_width=1, border_color=theme.BORDER_SUBTLE)
+        pin_box.pack(fill="x", pady=(0, 2))
+        self.pin_label = ctk.CTkLabel(pin_box, text=self._format_pin(self.server.get_dynamic_pin()), font=theme.font_mono(17), text_color=theme.TEXT_PRIMARY)
+        self.pin_label.pack(side="left", padx=10, pady=2)
 
         pin_btns = ctk.CTkFrame(pin_box, fg_color="transparent")
-        pin_btns.pack(side="right", padx=6)
-        ctk.CTkButton(pin_btns, text=t("copy"), width=48, height=24, **theme.secondary_btn_style(), font=theme.font_body(10), command=self._copy_pin).pack(side="left", padx=(0, 3))
-        ctk.CTkButton(pin_btns, text=t("btn_new_pin"), width=62, height=24, fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER, text_color="white", corner_radius=6, font=theme.font_body(10, bold=True), command=self._regenerate_pin).pack(side="left")
+        pin_btns.pack(side="right", padx=5)
+        ctk.CTkButton(pin_btns, text="📋", width=28, height=22, **theme.secondary_btn_style(), font=theme.font_body(9), command=self._copy_pin).pack(side="left", padx=(0, 3))
+        ctk.CTkButton(pin_btns, text=t("btn_new_pin"), width=58, height=22, fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER, text_color="white", corner_radius=6, font=theme.font_body(9, bold=True), command=self._regenerate_pin).pack(side="left")
 
         self.custom_frame = ctk.CTkFrame(pw_card, fg_color="transparent")
         cpw_row = ctk.CTkFrame(self.custom_frame, fg_color="transparent")
         cpw_row.pack(fill="x", pady=(0, 2))
-        self.custom_pw_entry = ctk.CTkEntry(cpw_row, placeholder_text=t("custom_pw_ph"), show="•", height=28, font=theme.font_body(12), **theme.entry_style())
+        self.custom_pw_entry = ctk.CTkEntry(cpw_row, placeholder_text=t("custom_pw_ph"), show="•", height=26, font=theme.font_body(11), **theme.entry_style())
         saved_custom = self.config.get_custom_password(self.secret_box)
         if saved_custom:
             self.custom_pw_entry.insert(0, saved_custom)
         self.custom_pw_entry.pack(side="left", fill="x", expand=True)
-        ctk.CTkButton(cpw_row, text="👁", width=28, height=28, **theme.secondary_btn_style(), command=self._toggle_custom_pw).pack(side="left", padx=(4, 4))
-        ctk.CTkButton(cpw_row, text=t("save_short"), width=54, height=28, fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER, text_color="white", corner_radius=6, font=theme.font_body(11, bold=True), command=self._save_custom_password).pack(side="left")
+        ctk.CTkButton(cpw_row, text="👁", width=26, height=26, **theme.secondary_btn_style(), command=self._toggle_custom_pw).pack(side="left", padx=(4, 3))
+        ctk.CTkButton(cpw_row, text=t("save_short"), width=50, height=26, fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER, text_color="white", corner_radius=6, font=theme.font_body(10, bold=True), command=self._save_custom_password).pack(side="left")
 
         self.custom_pw_hint = ctk.CTkLabel(self.custom_frame, text=t("custom_pw_hint"), font=theme.font_body(9), text_color=theme.TEXT_MUTED)
-        self.custom_pw_hint.pack(anchor="w", pady=(0, 2))
+        self.custom_pw_hint.pack(anchor="w", pady=(0, 1))
 
         self.rotate_var = ctk.BooleanVar(value=self.config.rotate_on_disconnect)
-        self._rotate_checkbox = ctk.CTkCheckBox(pw_card, text=t("rotate_pin"), variable=self.rotate_var, checkbox_width=15, checkbox_height=15, font=theme.font_body(11), text_color=theme.TEXT_PRIMARY, command=self._on_security_toggle)
-        self._rotate_checkbox.pack(anchor="w", padx=10, pady=(2, 2))
+        self._rotate_checkbox = ctk.CTkCheckBox(pw_card, text=t("rotate_pin"), variable=self.rotate_var, checkbox_width=14, checkbox_height=14, font=theme.font_body(10), text_color=theme.TEXT_PRIMARY, command=self._on_security_toggle)
+        self._rotate_checkbox.pack(anchor="w", padx=9, pady=(1, 1))
 
         self.both_pw_var = ctk.BooleanVar(value=self.config.allow_both_passwords)
-        self._both_pw_checkbox = ctk.CTkCheckBox(pw_card, text=t("allow_both_pw"), variable=self.both_pw_var, checkbox_width=15, checkbox_height=15, font=theme.font_body(11), text_color=theme.TEXT_PRIMARY, command=self._on_security_toggle)
-        self._both_pw_checkbox.pack(anchor="w", padx=10, pady=2)
+        self._both_pw_checkbox = ctk.CTkCheckBox(pw_card, text=t("allow_both_pw"), variable=self.both_pw_var, checkbox_width=14, checkbox_height=14, font=theme.font_body(10), text_color=theme.TEXT_PRIMARY, command=self._on_security_toggle)
+        self._both_pw_checkbox.pack(anchor="w", padx=9, pady=1)
 
         self.confirm_var = ctk.BooleanVar(value=self.config.require_confirmation)
-        self._confirm_checkbox = ctk.CTkCheckBox(pw_card, text=t("confirm_incoming"), variable=self.confirm_var, checkbox_width=15, checkbox_height=15, font=theme.font_body(11), text_color=theme.TEXT_PRIMARY, command=self._on_security_toggle)
-        self._confirm_checkbox.pack(anchor="w", padx=10, pady=(2, 6))
+        self._confirm_checkbox = ctk.CTkCheckBox(pw_card, text=t("confirm_incoming"), variable=self.confirm_var, checkbox_width=14, checkbox_height=14, font=theme.font_body(10), text_color=theme.TEXT_PRIMARY, command=self._on_security_toggle)
+        self._confirm_checkbox.pack(anchor="w", padx=9, pady=(1, 5))
 
         # Активные входящие сеансы
         self.sessions_card = ctk.CTkFrame(self.left_panel, fg_color=theme.BG_CARD, corner_radius=10, border_width=1, border_color=theme.BORDER_SUBTLE)
@@ -1357,10 +1352,10 @@ class MainWindow(ctk.CTk):
             self.relay_id_label.configure(text=format_device_id(self.config.relay_room_id))
         if hasattr(self, "relay_status_lbl") and self.relay_status_lbl.winfo_exists():
             if self.relay_agent.is_online:
-                lbl = t("online_ready") if self._ui_mode == "user" else t("online_status_online", id=format_device_id(self.config.relay_room_id))
+                lbl = f"● {t('tray_st_online')}"
                 self.relay_status_lbl.configure(text=lbl, text_color=theme.SUCCESS)
             elif not self.relay_agent.is_active:
-                self.relay_status_lbl.configure(text=t("online_status_connecting"), text_color=theme.WARNING)
+                self.relay_status_lbl.configure(text=f"● {t('tray_st_connecting')}", text_color=theme.WARNING)
         self._update_server_status_text()
         self._notify_mini()
 
@@ -1393,14 +1388,14 @@ class MainWindow(ctk.CTk):
             return
         if hasattr(self, "relay_status_lbl") and self.relay_status_lbl.winfo_exists():
             if st.state == "connecting":
-                self.relay_status_lbl.configure(text=t("online_status_connecting"), text_color=theme.WARNING)
+                self.relay_status_lbl.configure(text=f"● {t('tray_st_connecting')}", text_color=theme.WARNING)
             elif st.state == "online":
-                lbl = t("online_ready") if self._ui_mode == "user" else t("online_status_online", id=format_device_id(st.room_id))
-                self.relay_status_lbl.configure(text=lbl, text_color=theme.SUCCESS)
+                self.relay_status_lbl.configure(text=f"● {t('tray_st_online')}", text_color=theme.SUCCESS)
             elif st.state == "error":
-                self.relay_status_lbl.configure(text=f"✕ {st.message}", text_color=theme.DANGER)
+                short_err = (st.message or "error")[:28]
+                self.relay_status_lbl.configure(text=f"✕ {short_err}", text_color=theme.DANGER)
             else:
-                self.relay_status_lbl.configure(text=t("online_status_connecting"), text_color=theme.TEXT_MUTED)
+                self.relay_status_lbl.configure(text=f"● {t('tray_st_connecting')}", text_color=theme.TEXT_MUTED)
         self._update_server_status_text()
         self._notify_mini()
 
@@ -1425,8 +1420,7 @@ class MainWindow(ctk.CTk):
             else:
                 self.server_status_label.configure(text=t("server_service_active"), text_color=theme.SUCCESS, fg_color=theme.SUCCESS_BG)
             if hasattr(self, "relay_status_lbl") and self.relay_status_lbl.winfo_exists():
-                rid = str(svc.get("device_id") or self.config.relay_room_id)
-                lbl = t("online_ready") if self._ui_mode == "user" else t("online_status_online", id=format_device_id(rid))
+                lbl = f"● {t('tray_st_online')}"
                 self.relay_status_lbl.configure(text=lbl if svc.get("online") else t("server_service_active"), text_color=theme.SUCCESS if svc.get("online") else theme.WARNING)
             return
         if self._ui_mode == "user":

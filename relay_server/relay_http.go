@@ -124,6 +124,7 @@ func (h *RelayHub) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/relay.php", h.withToken(h.handleRelay))
 	mux.HandleFunc("/api/relay", h.withToken(h.handleRelay))
 	mux.HandleFunc("/admin/block", h.withToken(h.handleAdminBlock))
+	mux.HandleFunc("/admin/delete", h.withToken(h.handleAdminDelete))
 	mux.HandleFunc("/admin/stats", h.withToken(h.handleAdminStats))
 	mux.HandleFunc("/admin/devices", h.withToken(h.handleAdminDevices))
 	mux.HandleFunc("/lanrelay/", h.withToken(h.handleLanRelay))
@@ -713,6 +714,66 @@ func (h *RelayHub) handleAdminBlock(w http.ResponseWriter, r *http.Request) {
 		"ok":        true,
 		"device_id": id,
 		"blocked":   req.Blocked,
+	})
+}
+
+func (h *RelayHub) DeleteDevice(deviceID string) bool {
+	norm := normalizeRoomID(deviceID)
+	if norm == "" {
+		return false
+	}
+	h.mu.Lock()
+	if rs, ok := h.rooms[norm]; ok {
+		rs.Pending = nil
+		rs.signalLocked()
+		delete(h.rooms, norm)
+	}
+	var toClose []*RelaySession
+	for sid, sess := range h.sessions {
+		if sess.RoomID == norm || sess.CallerID == norm {
+			toClose = append(toClose, sess)
+			delete(h.sessions, sid)
+		}
+	}
+	h.mu.Unlock()
+	for _, sess := range toClose {
+		sess.mu.Lock()
+		sess.closeLocked()
+		sess.mu.Unlock()
+	}
+	return h.store.DeleteDevice(norm)
+}
+
+func (h *RelayHub) handleAdminDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{"ok": false, "error": "Method not allowed"})
+		return
+	}
+	var req struct {
+		DeviceID  string   `json:"device_id"`
+		DeviceIDs []string `json:"device_ids"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid JSON"})
+		return
+	}
+	ids := append([]string(nil), req.DeviceIDs...)
+	if strings.TrimSpace(req.DeviceID) != "" {
+		ids = append(ids, req.DeviceID)
+	}
+	deleted := 0
+	for _, raw := range ids {
+		id := normalizeRoomID(raw)
+		if !validateRoom(id) {
+			continue
+		}
+		if h.DeleteDevice(id) {
+			deleted++
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":      true,
+		"deleted": deleted,
 	})
 }
 

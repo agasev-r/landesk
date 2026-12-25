@@ -2314,6 +2314,27 @@ def test_admin_panel_lanrelay_ip_networks_and_vrf_e2e(tmp_path: Path):
                     }
                 )
                 return self._send(200, {"ok": True, "group": g, "device": d})
+            if parsed.path == "/lanrelay/leave":
+                gid = data["group_id"]
+                dev_id = data["device_id"]
+                if gid in groups_state:
+                    groups_state[gid]["members_info"] = [
+                        m for m in groups_state[gid]["members_info"] if m["device_id"] != dev_id
+                    ]
+                return self._send(200, {"ok": True})
+            if parsed.path == "/admin/block":
+                dev_id = data["device_id"]
+                if dev_id in devices_state:
+                    devices_state[dev_id]["blocked"] = bool(data.get("blocked"))
+                return self._send(200, {"ok": True})
+            if parsed.path == "/admin/delete":
+                del_cnt = 0
+                for dev_id in data.get("device_ids") or []:
+                    if devices_state.pop(dev_id, None) is not None:
+                        del_cnt += 1
+                    for g in groups_state.values():
+                        g["members_info"] = [m for m in g["members_info"] if m["device_id"] != dev_id]
+                return self._send(200, {"ok": True, "deleted": del_cnt})
             return self._send(404, {"ok": False})
 
         def do_PUT(self):
@@ -2428,6 +2449,67 @@ def test_admin_panel_lanrelay_ip_networks_and_vrf_e2e(tmp_path: Path):
             },
         )
         assert "192.168.50.0/24" in lr_html
+
+        # Inline Relay connection test & URL save from tab=lanrelay
+        test_html = _post(op, {"csrf": csrf, "act": "test_relay_conn", "return_tab": "lanrelay"})
+        assert "Зв&#039;язок з Relay ОК" in test_html or "Зв'язок з Relay ОК" in test_html
+
+        # Bulk device actions: block, unblock, regen_ip, kick, delete (syncs to Go /admin/delete)
+        devices_state["222333444"] = {
+            "device_id": "222333444",
+            "virtual_ip": "100.64.10.9",
+            "hostname": "PC-BULK",
+            "local_ip": "192.168.1.9",
+            "client_ip": "1.2.3.9",
+            "version": "3.0",
+            "udp_endpoint": "",
+            "is_gateway": False,
+            "blocked": False,
+            "online": False,
+        }
+        blk_html = _post(op, {"csrf": csrf, "act": "bulk_devices", "bulk_op": "block", "ids[]": "222333444"})
+        assert "Заблоковано пристроїв: 1" in blk_html
+        assert devices_state["222333444"]["blocked"] is True
+        unblk_html = _post(op, {"csrf": csrf, "act": "bulk_devices", "bulk_op": "unblock", "ids[]": "222333444"})
+        assert "Розблоковано пристроїв: 1" in unblk_html
+        assert devices_state["222333444"]["blocked"] is False
+
+        regen_html = _post(op, {"csrf": csrf, "act": "bulk_lr_devices", "bulk_op": "regen_ip", "ids[]": "222333444"})
+        assert "100.64.99.77" in regen_html or "Призначено нові випадкові IP" in regen_html
+        assert devices_state["222333444"]["virtual_ip"] == "100.64.99.77"
+
+        kick_html = _post(op, {"csrf": csrf, "act": "bulk_lr_kick", "group_id": "admingrp1", "ids[]": "111222333"})
+        assert "Прибрано учасників з мережі: 1" in kick_html
+        assert len(groups_state["admingrp1"]["members_info"]) == 0
+
+        del_html = _post(op, {"csrf": csrf, "act": "bulk_devices", "bulk_op": "delete", "ids[]": "222333444"})
+        assert "Видалено пристроїв" in del_html
+        assert "222333444" not in devices_state
+
+        # Bulk user actions: verify, block, delete
+        conn = sqlite3.connect(str(db_file))
+        try:
+            conn.execute(
+                "INSERT INTO users (username, email, password_hash, is_verified, is_blocked, created_at) VALUES ('bulk_u', 'b@example.com', 'x', 0, 0, '2026-01-01 00:00:00')"
+            )
+            conn.commit()
+            buid = conn.execute("SELECT id FROM users WHERE username = 'bulk_u'").fetchone()[0]
+        finally:
+            conn.close()
+        _post(op, {"csrf": csrf, "act": "bulk_users", "bulk_op": "verify", "ids[]": str(buid)})
+        _post(op, {"csrf": csrf, "act": "bulk_users", "bulk_op": "block", "ids[]": str(buid)})
+        conn = sqlite3.connect(str(db_file))
+        try:
+            v, b = conn.execute("SELECT is_verified, is_blocked FROM users WHERE id = ?", (buid,)).fetchone()
+            assert v == 1 and b == 1
+        finally:
+            conn.close()
+        _post(op, {"csrf": csrf, "act": "bulk_users", "bulk_op": "delete", "ids[]": str(buid)})
+        conn = sqlite3.connect(str(db_file))
+        try:
+            assert conn.execute("SELECT COUNT(*) FROM users WHERE id = ?", (buid,)).fetchone()[0] == 0
+        finally:
+            conn.close()
 
         # Update external_relay_url via settings tab
         set_html = _post(op, {"csrf": csrf, "act": "save_relay_settings", "external_relay_url": f"http://127.0.0.1:{mock_port}/relay.php"})
