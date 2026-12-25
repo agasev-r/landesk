@@ -33,6 +33,8 @@ from .wintun_drv import (
     bind_socket_to_interface,
     configure_adapter_ip,
     configure_gateway_nat,
+    get_adapter_interface_index,
+    get_physical_default_gateway,
     get_physical_interface_index,
     remove_route,
     set_adapter_dns,
@@ -285,7 +287,10 @@ class LanRelayAgent:
         self._dns_proxy: Optional[FqdnDnsProxy] = None
         self._gateway_nat: Optional[UserspaceGatewayNat] = None
         self._phys_if: Optional[int] = None
+        self._phys_gw: Optional[str] = None
+        self._tun_if: Optional[int] = None
         self._applied_routes: List[Tuple[str, str]] = []
+        self._exit_routes_applied: List[Tuple[str, str, Optional[int]]] = []
         self._peer_pub_by_ip: Dict[str, str] = {}
         self._tunnel_stop = threading.Event()
         self._tun_threads: List[threading.Thread] = []
@@ -539,9 +544,24 @@ class LanRelayAgent:
                 self._reconcile_subnet_routes()
             self._stop.wait(10.0)
 
+    def _clear_exit_routes(self) -> None:
+        if not self._exit_routes_applied:
+            return
+        # Сначала удаляем 0.0.0.0/1 и 128.0.0.0/1, затем /32 bypass-маршруты
+        for cidr, gw, if_idx in reversed(list(self._exit_routes_applied)):
+            try:
+                remove_route(cidr, gw, if_index=if_idx)
+            except Exception:
+                pass
+        self._exit_routes_applied.clear()
+
     def _reconcile_subnet_routes(self) -> None:
         with self._lock:
             routes = list(self._snap.vrf_routes)
+            my_vip = self._snap.virtual_ip
+            udp_addr = self._udp_addr
+
+        # 1. Subnet routes (VRF)
         for rt in routes:
             kind = str(rt.get("kind") or "").lower()
             target = str(rt.get("target") or "").strip()
@@ -549,16 +569,62 @@ class LanRelayAgent:
                 continue
             dec = self.router.resolve_ip_route(target.split("/")[0])
             nh = str(dec.get("next_hop") or "")
-            if nh and (target, nh) not in self._applied_routes:
-                if apply_route(target, nh):
-                    self._applied_routes.append((target, nh))
+            if not nh or nh == my_vip:
+                continue
+            gw = "0.0.0.0" if self._tun_if else nh
+            if (target, gw) not in self._applied_routes:
+                if apply_route(target, gw, if_index=self._tun_if):
+                    self._applied_routes.append((target, gw))
+
+        # 2. Exit Node (0.0.0.0/1 + 128.0.0.0/1) with mandatory anti-loop /32 bypass routes
+        exit_dec = self.router.resolve_ip_route("1.1.1.1")
+        want_exit = (
+            exit_dec.get("action") == "tunnel"
+            and exit_dec.get("kind") == "exit"
+            and bool(exit_dec.get("next_hop"))
+            and str(exit_dec.get("next_hop")) != my_vip
+            and bool(self._tun_if)
+        )
+        if want_exit:
+            if not self._exit_routes_applied and self._phys_gw and self._phys_if:
+                relay_ip = str(udp_addr[0]) if udp_addr and udp_addr[0] else ""
+                bypass_ips: List[str] = []
+                if relay_ip and not _is_lanrelay_ip(relay_ip):
+                    bypass_ips.append(relay_ip)
+                for host in (self.udp_host, "desk.hostnet.space"):
+                    if not host:
+                        continue
+                    try:
+                        resolved = socket.gethostbyname(host)
+                        if resolved and not _is_lanrelay_ip(resolved) and resolved not in bypass_ips:
+                            bypass_ips.append(resolved)
+                    except OSError:
+                        pass
+
+                relay_bypass_ok = False
+                for bip in bypass_ips:
+                    cidr = f"{bip}/32"
+                    if apply_route(cidr, self._phys_gw, metric=5, if_index=self._phys_if):
+                        self._exit_routes_applied.append((cidr, self._phys_gw, self._phys_if))
+                        if not relay_ip or bip == relay_ip:
+                            relay_bypass_ok = True
+
+                if relay_bypass_ok:
+                    for split_cidr in ("0.0.0.0/1", "128.0.0.0/1"):
+                        if apply_route(split_cidr, "0.0.0.0", metric=15, if_index=self._tun_if):
+                            self._exit_routes_applied.append((split_cidr, "0.0.0.0", self._tun_if))
+                    if self._dns_proxy is None and self._adapter is not None:
+                        set_adapter_dns(self._adapter.name, "1.1.1.1")
+        elif self._exit_routes_applied:
+            self._clear_exit_routes()
 
     def _on_dns_route(self, ip_str: str, next_hop: str, _domain: str) -> None:
         cidr = f"{ip_str}/32"
-        if (cidr, next_hop) in self._applied_routes:
+        gw = "0.0.0.0" if self._tun_if else next_hop
+        if (cidr, gw) in self._applied_routes:
             return
-        if apply_route(cidr, next_hop, metric=15):
-            self._applied_routes.append((cidr, next_hop))
+        if apply_route(cidr, gw, metric=15, if_index=self._tun_if):
+            self._applied_routes.append((cidr, gw))
 
     def start_tunnel(self) -> Tuple[bool, str]:
         snap = self.refresh_now()
@@ -579,12 +645,18 @@ class LanRelayAgent:
 
         try:
             self._ensure_udp_stun()
+            if self._udp_addr and self._udp_addr[0]:
+                gw_ip, gw_if = get_physical_default_gateway(self._udp_addr[0])
+                if gw_ip and gw_if:
+                    self._phys_gw = gw_ip
+                    self._phys_if = gw_if
             adapter = WintunAdapter()
             adapter.open()
             ok, err = configure_adapter_ip(adapter.name, snap.virtual_ip, prefix=10, dns_ip=None, mtu=1380)
             if not ok:
                 adapter.close()
                 raise WintunError(err)
+            self._tun_if = get_adapter_interface_index(adapter.name)
 
             dns_proxy = None
             has_domain_routes = any(str(rt.get("kind") or "").lower() == "domain" for rt in snap.vrf_routes)
@@ -640,9 +712,11 @@ class LanRelayAgent:
         if self._dns_proxy:
             self._dns_proxy.stop()
             self._dns_proxy = None
+        self._clear_exit_routes()
         for cidr, nh in list(self._applied_routes):
-            remove_route(cidr, nh)
+            remove_route(cidr, nh, if_index=self._tun_if)
         self._applied_routes.clear()
+        self._tun_if = None
         threads = list(self._tun_threads)
         self._tun_threads.clear()
         for th in threads:

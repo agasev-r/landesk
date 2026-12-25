@@ -203,8 +203,8 @@ def ensure_vpn_network_protocols() -> None:
     if sys.platform != "win32" or not is_user_admin():
         return
     rules = (
-        ("LanRelay UDP 5981", ["netsh", "advfirewall", "firewall", "add", "rule", "name=LanRelay UDP 5981", "dir=in", "action=allow", "protocol=UDP", "localport=5981"]),
-        ("LanRelay Gateway Transit", ["netsh", "advfirewall", "firewall", "add", "rule", "name=LanRelay Gateway Transit", "dir=in", "action=allow", "remoteip=100.64.0.0/10"]),
+        ("LanRelay UDP 5981", ["netsh", "advfirewall", "firewall", "add", "rule", "name=LanRelay UDP 5981", "dir=in", "action=allow", "protocol=UDP", "localport=5981", "profile=any"]),
+        ("LanRelay Gateway Transit", ["netsh", "advfirewall", "firewall", "add", "rule", "name=LanRelay Gateway Transit", "dir=in", "action=allow", "remoteip=100.64.0.0/10", "profile=any", "protocol=any"]),
     )
     for name, add_cmd in rules:
         try:

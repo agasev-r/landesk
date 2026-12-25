@@ -3104,6 +3104,89 @@ def test_lanrelay_runtime_prefs_and_service_delegation(tmp_path, monkeypatch):
     assert snap.groups == [{"id": "g1", "name": "HostNet"}]
 
 
+def test_lanrelay_windows_exit_route_reconciliation(tmp_path, monkeypatch):
+    from landesk import lanrelay as lr_mod
+    from landesk.lanrelay import LanRelayAgent
+
+    applied = []
+    removed = []
+    dns_calls = []
+
+    monkeypatch.setattr(lr_mod, "apply_route", lambda cidr, gw, metric=20, if_index=None: (applied.append((cidr, gw, metric, if_index)) or True))
+    monkeypatch.setattr(lr_mod, "remove_route", lambda cidr, gw=None, if_index=None: (removed.append((cidr, gw, if_index)) or True))
+    monkeypatch.setattr(lr_mod, "set_adapter_dns", lambda name, dns: (dns_calls.append((name, dns)) or True))
+    monkeypatch.setattr(
+        lr_mod.socket,
+        "gethostbyname",
+        lambda host: "91.238.105.181" if "relay" in host else "91.238.104.183",
+    )
+
+    class _DummyAdapter:
+        name = "LanDesk LanRelay"
+
+    box = SecretBox(tmp_path / "secret.key")
+
+    # 1. Client PC (414866528): exit route points to gateway 679587108 (100.121.175.133)
+    client = LanRelayAgent(
+        device_id="414866528",
+        relay_url="https://127.0.0.1:1/relay.php",
+        token="tok",
+        secret_box=box,
+        key_file=tmp_path / "client_k.enc",
+        is_service_owner=True,
+    )
+    client._tun_if = 25
+    client._phys_gw = "10.61.43.250"
+    client._phys_if = 7
+    client._udp_addr = ("91.238.105.181", 5981)
+    client._adapter = _DummyAdapter()
+    client._snap.virtual_ip = "100.115.41.211"
+    exit_routes = [{"id": "r1", "kind": "exit", "target": "0.0.0.0/0", "primary_device_id": "679587108", "primary_ip": "100.121.175.133"}]
+    client._snap.vrf_routes = exit_routes
+    client.router.update(exit_routes, peers=[{"virtual_ip": "100.121.175.133", "online": True}])
+
+    client._reconcile_subnet_routes()
+    # Anti-loop /32 bypass routes MUST come BEFORE 0.0.0.0/1 and 128.0.0.0/1
+    assert applied == [
+        ("91.238.105.181/32", "10.61.43.250", 5, 7),
+        ("91.238.104.183/32", "10.61.43.250", 5, 7),
+        ("0.0.0.0/1", "0.0.0.0", 15, 25),
+        ("128.0.0.0/1", "0.0.0.0", 15, 25),
+    ]
+    assert dns_calls == [("LanDesk LanRelay", "1.1.1.1")]
+
+    # Clearing exit route removes split-default BEFORE /32 bypass routes
+    client._snap.vrf_routes = []
+    client.router.update([], peers=[])
+    client._reconcile_subnet_routes()
+    assert removed == [
+        ("128.0.0.0/1", "0.0.0.0", 25),
+        ("0.0.0.0/1", "0.0.0.0", 25),
+        ("91.238.104.183/32", "10.61.43.250", 7),
+        ("91.238.105.181/32", "10.61.43.250", 7),
+    ]
+
+    # 2. Gateway PC (679587108): self-loop guard MUST prevent adding any exit routes
+    applied.clear()
+    gw = LanRelayAgent(
+        device_id="679587108",
+        relay_url="https://127.0.0.1:1/relay.php",
+        token="tok",
+        secret_box=box,
+        key_file=tmp_path / "gw_k.enc",
+        is_service_owner=True,
+    )
+    gw._tun_if = 25
+    gw._phys_gw = "10.61.43.250"
+    gw._phys_if = 7
+    gw._udp_addr = ("91.238.105.181", 5981)
+    gw._snap.virtual_ip = "100.121.175.133"
+    gw._snap.vrf_routes = exit_routes
+    gw.router.update(exit_routes, peers=[{"virtual_ip": "100.121.175.133", "online": True}])
+    gw._reconcile_subnet_routes()
+    assert applied == []
+
+
 
 
 

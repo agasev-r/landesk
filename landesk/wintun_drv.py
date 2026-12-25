@@ -37,6 +37,62 @@ def find_wintun_dll() -> Optional[Path]:
     return None
 
 
+def get_adapter_interface_index(adapter_name: str) -> Optional[int]:
+    """Возвращает IfIndex виртуального адаптера Wintun по его имени."""
+    if sys.platform != "win32" or not adapter_name:
+        return None
+    rc, out = _run_net_cmd(["netsh", "interface", "ipv4", "show", "interfaces"])
+    if rc != 0 or not out:
+        return None
+    want = adapter_name.strip().lower()
+    for line in out.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 5 and parts[0].isdigit():
+            name = line.strip().split(None, 4)[4].strip().lower()
+            if name == want:
+                return int(parts[0])
+    return None
+
+
+def get_physical_default_gateway(dst_ip: str = "91.238.105.181") -> Tuple[Optional[str], Optional[int]]:
+    """Возвращает (next_hop_ip, if_index) физического шлюза до релей-сервера (через iphlpapi GetBestRoute)."""
+    if sys.platform != "win32":
+        return None, None
+    try:
+        class MIB_IPFORWARDROW(ctypes.Structure):
+            _fields_ = [
+                ("dwForwardDest", wintypes.DWORD),
+                ("dwForwardMask", wintypes.DWORD),
+                ("dwForwardPolicy", wintypes.DWORD),
+                ("dwForwardNextHop", wintypes.DWORD),
+                ("dwForwardIfIndex", wintypes.DWORD),
+                ("dwForwardType", wintypes.DWORD),
+                ("dwForwardProto", wintypes.DWORD),
+                ("dwForwardAge", wintypes.DWORD),
+                ("dwForwardNextHopAS", wintypes.DWORD),
+                ("dwForwardMetric1", wintypes.DWORD),
+                ("dwForwardMetric2", wintypes.DWORD),
+                ("dwForwardMetric3", wintypes.DWORD),
+                ("dwForwardMetric4", wintypes.DWORD),
+                ("dwForwardMetric5", wintypes.DWORD),
+            ]
+
+        dst_u32 = struct.unpack("<I", socket.inet_aton(dst_ip))[0]
+        row = MIB_IPFORWARDROW()
+        rc = ctypes.windll.iphlpapi.GetBestRoute(wintypes.DWORD(dst_u32), wintypes.DWORD(0), ctypes.byref(row))
+        if rc != 0:
+            return None, None
+        gw_ip = socket.inet_ntoa(struct.pack("<I", int(row.dwForwardNextHop)))
+        if_idx = int(row.dwForwardIfIndex)
+        if gw_ip == "0.0.0.0" or if_idx <= 0:
+            return None, None
+        if ipaddress.IPv4Address(gw_ip) in ipaddress.IPv4Network("100.64.0.0/10"):
+            return None, None
+        return gw_ip, if_idx
+    except Exception:
+        return None, None
+
+
 def get_physical_interface_index(dst_ip: str = "91.238.105.181") -> Optional[int]:
     """Возвращает IfIndex физического сетевого интерфейса до адреса релей-сервера."""
     if sys.platform != "win32":
@@ -111,6 +167,23 @@ def configure_adapter_ip(
         )
     if dns_ip:
         set_adapter_dns(adapter_name, dns_ip)
+    # Разрешаем входящие ICMP/TCP/UDP из виртуальной сети 100.64.0.0/10 даже в Public-профиле Wintun
+    _run_net_cmd(["netsh", "advfirewall", "firewall", "delete", "rule", "name=LanRelay Gateway Transit"])
+    _run_net_cmd(
+        [
+            "netsh",
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            "name=LanRelay Gateway Transit",
+            "dir=in",
+            "action=allow",
+            "remoteip=100.64.0.0/10",
+            "profile=any",
+            "protocol=any",
+        ]
+    )
     return True, ""
 
 
@@ -185,30 +258,32 @@ Write-Output ('OK: ' + ($notes -join ', '))
     return False, out or f"configure_gateway_nat failed ({rc})"
 
 
-def apply_route(prefix_cidr: str, next_hop_ip: str, metric: int = 20) -> bool:
-    """Добавляет маршрут IPv4 через шлюз LanRelay."""
+def apply_route(prefix_cidr: str, next_hop_ip: str, metric: int = 20, if_index: Optional[int] = None) -> bool:
+    """Добавляет (или обновляет) маршрут IPv4 через шлюз/интерфейс LanRelay."""
     if sys.platform != "win32":
         return False
     try:
         net = ipaddress.IPv4Network(prefix_cidr, strict=False)
     except ValueError:
         return False
-    rc, _ = _run_net_cmd(
-        [
-            "route",
-            "add",
-            str(net.network_address),
-            "mask",
-            str(net.netmask),
-            next_hop_ip,
-            "metric",
-            str(max(1, int(metric))),
-        ]
-    )
-    return rc == 0
+    args = [
+        str(net.network_address),
+        "mask",
+        str(net.netmask),
+        next_hop_ip,
+        "metric",
+        str(max(1, int(metric))),
+    ]
+    if if_index and int(if_index) > 0:
+        args.extend(["IF", str(int(if_index))])
+    rc, _ = _run_net_cmd(["route", "add", *args])
+    if rc == 0:
+        return True
+    rc2, _ = _run_net_cmd(["route", "change", *args])
+    return rc2 == 0
 
 
-def remove_route(prefix_cidr: str, next_hop_ip: Optional[str] = None) -> bool:
+def remove_route(prefix_cidr: str, next_hop_ip: Optional[str] = None, if_index: Optional[int] = None) -> bool:
     """Удаляет маршрут IPv4."""
     if sys.platform != "win32":
         return False
@@ -219,6 +294,8 @@ def remove_route(prefix_cidr: str, next_hop_ip: Optional[str] = None) -> bool:
     cmd = ["route", "delete", str(net.network_address), "mask", str(net.netmask)]
     if next_hop_ip:
         cmd.append(next_hop_ip)
+    if if_index and int(if_index) > 0:
+        cmd.extend(["IF", str(int(if_index))])
     rc, _ = _run_net_cmd(cmd)
     return rc == 0
 
