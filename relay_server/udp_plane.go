@@ -185,7 +185,7 @@ func (u *UDPPlane) HandlePacket(pkt []byte, remote *net.UDPAddr) {
 			if err != nil {
 				return
 			}
-			if err := u.bridge.WriteToTUN(plain); err == nil && u.telemetry != nil {
+			if err := u.bridge.WriteToVPNClient(&vc, plain); err == nil && u.telemetry != nil {
 				u.telemetry.RecordUDPOut(len(pkt))
 				u.telemetry.RecordDeviceTraffic(srcDev.DeviceID, 0, uint64(len(pkt)), 1)
 				u.telemetry.RecordDeviceTraffic(dstDev.DeviceID, uint64(len(plain)), 0, 1)

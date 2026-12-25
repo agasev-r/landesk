@@ -187,6 +187,7 @@ func (s *LanRelayStore) load() error {
 	for _, vc := range s.vpnClients {
 		if d, ok := s.devices[vc.DeviceID]; ok {
 			d.IsVPNBridge = true
+			d.IsGateway = true
 			d.VPNClientID = vc.ID
 			d.Blocked = !vc.Enabled
 		}
@@ -943,6 +944,7 @@ func (s *LanRelayStore) CreateVPNClient(groupID, name, protocol, username, passw
 		Hostname:    "VPN:" + name,
 		Version:     "vpn-" + protocol,
 		PubKey:      pubB64,
+		IsGateway:   true,
 		IsVPNBridge: true,
 		VPNClientID: vid,
 		Blocked:     false,
@@ -1057,6 +1059,110 @@ func (s *LanRelayStore) GetVPNClientByDeviceID(devID string) (VPNClient, bool) {
 		return VPNClient{}, false
 	}
 	return *vc, true
+}
+
+// FindGatewayVPNClientForPeer selects the best enabled VPN bridge gateway for return transit packets
+// addressed to peerDevID from remoteSrcIP (matching subnet routes first, then exit routes, then any online gateway VPN client).
+func (s *LanRelayStore) FindGatewayVPNClientForPeer(peerDevID, remoteSrcIP string, isOnline func(string) bool) (VPNClient, bool) {
+	normID := normalizeRoomID(peerDevID)
+	srcIP := net.ParseIP(strings.TrimSpace(remoteSrcIP)).To4()
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var groups []*Group
+	for _, g := range s.groups {
+		m, ok := g.Members[normID]
+		if !ok || !m.Approved {
+			continue
+		}
+		groups = append(groups, g)
+	}
+	if len(groups) == 0 {
+		return VPNClient{}, false
+	}
+	sort.Slice(groups, func(i, j int) bool {
+		di := normalizeDistance(groups[i].Distance)
+		dj := normalizeDistance(groups[j].Distance)
+		if di != dj {
+			return di < dj
+		}
+		return groups[i].ID < groups[j].ID
+	})
+
+	pickIfValid := func(devID string) (VPNClient, bool) {
+		if devID == "" {
+			return VPNClient{}, false
+		}
+		d, ok := s.devices[devID]
+		if !ok || !d.IsVPNBridge || !d.IsGateway || d.Blocked || d.VPNClientID == "" {
+			return VPNClient{}, false
+		}
+		vc, vok := s.vpnClients[d.VPNClientID]
+		if !vok || !vc.Enabled || vc.PrivKeyB64 == "" {
+			return VPNClient{}, false
+		}
+		if !s.canPairCommunicateLocked(devID, normID) {
+			return VPNClient{}, false
+		}
+		if isOnline != nil && !isOnline(vc.VirtualIP) {
+			return VPNClient{}, false
+		}
+		return *vc, true
+	}
+
+	// 1. Subnet VRF routes matching remoteSrcIP
+	if srcIP != nil {
+		for _, g := range groups {
+			for _, rt := range g.Routes {
+				if !rt.Enabled || strings.ToLower(rt.Kind) != "subnet" {
+					continue
+				}
+				_, ipNet, err := net.ParseCIDR(strings.TrimSpace(rt.Target))
+				if err != nil || !ipNet.Contains(srcIP) {
+					continue
+				}
+				if vc, ok := pickIfValid(rt.PrimaryDeviceID); ok {
+					return vc, true
+				}
+				if vc, ok := pickIfValid(rt.BackupDeviceID); ok {
+					return vc, true
+				}
+			}
+		}
+	}
+
+	// 2. Exit Node VRF routes
+	for _, g := range groups {
+		for _, rt := range g.Routes {
+			if !rt.Enabled || strings.ToLower(rt.Kind) != "exit" {
+				continue
+			}
+			if vc, ok := pickIfValid(rt.PrimaryDeviceID); ok {
+				return vc, true
+			}
+			if vc, ok := pickIfValid(rt.BackupDeviceID); ok {
+				return vc, true
+			}
+		}
+	}
+
+	// 3. Fallback: any approved, enabled, online gateway VPN client sharing a group
+	for _, g := range groups {
+		var memberIDs []string
+		for mid, mem := range g.Members {
+			if mem.Approved {
+				memberIDs = append(memberIDs, mid)
+			}
+		}
+		sort.Strings(memberIDs)
+		for _, mid := range memberIDs {
+			if vc, ok := pickIfValid(mid); ok {
+				return vc, true
+			}
+		}
+	}
+	return VPNClient{}, false
 }
 
 func (s *LanRelayStore) VPNClientCount() int {

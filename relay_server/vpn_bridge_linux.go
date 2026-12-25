@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,26 +22,47 @@ import (
 )
 
 const (
-	tunDevicePath  = "/dev/net/tun"
-	tunIfaceName   = "lanrelay0"
-	tunIfaceCIDR   = "100.64.0.1/10"
-	tunIfaceMTU    = 1380
-	sysTunsetIFF   = 0x400454ca
-	iffTUN         = 0x0001
-	iffNoPI        = 0x1000
-	chapBeginMark  = "# BEGIN LANDESK-LANRELAY"
-	chapEndMark    = "# END LANDESK-LANRELAY"
+	tunDevicePath   = "/dev/net/tun"
+	tunIfaceName    = "lanrelay0"
+	tunIfaceCIDR    = "100.64.0.1/10"
+	tunIfaceMTU     = 1380
+	sysTunsetIFF    = 0x400454ca
+	iffTUN          = 0x0001
+	iffNoPI         = 0x1000
+	chapBeginMark   = "# BEGIN LANDESK-LANRELAY"
+	chapEndMark     = "# END LANDESK-LANRELAY"
+	transitMaxSize  = 32768
+	transitTTLSec   = 300
 )
+
+type transitKey struct {
+	peerIP   string
+	remoteIP string
+}
+
+type transitEntry struct {
+	vcIP     string
+	lastSeen int64
+}
+
+func htons16(v uint16) uint16 {
+	return (v << 8) | (v >> 8)
+}
 
 type VPNBridge struct {
 	store       *LanRelayStore
 	udpPlane    *UDPPlane
 	chapSecrets string
 
-	mu          sync.RWMutex
-	tunFile     *os.File
-	activePPPIP map[string]bool
-	chapMu      sync.Mutex
+	mu             sync.RWMutex
+	tunFile        *os.File
+	rawSockFD      int
+	activePPPIP    map[string]bool
+	activePPPIface map[string]string
+	chapMu         sync.Mutex
+
+	transitMu    sync.RWMutex
+	transitOwner map[transitKey]transitEntry
 }
 
 func NewVPNBridge(store *LanRelayStore, udpPlane *UDPPlane, chapSecretsPath string) (*VPNBridge, error) {
@@ -48,15 +70,43 @@ func NewVPNBridge(store *LanRelayStore, udpPlane *UDPPlane, chapSecretsPath stri
 		chapSecretsPath = "/etc/ppp/chap-secrets"
 	}
 	b := &VPNBridge{
-		store:       store,
-		udpPlane:    udpPlane,
-		chapSecrets: chapSecretsPath,
-		activePPPIP: make(map[string]bool),
+		store:          store,
+		udpPlane:       udpPlane,
+		chapSecrets:    chapSecretsPath,
+		rawSockFD:      -1,
+		activePPPIP:    make(map[string]bool),
+		activePPPIface: make(map[string]string),
+		transitOwner:   make(map[transitKey]transitEntry),
 	}
 	if err := b.openTUN(); err != nil {
 		return nil, err
 	}
+	if fd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_DGRAM, int(htons16(syscall.ETH_P_IP))); err == nil {
+		b.rawSockFD = fd
+	} else {
+		log.Printf("vpn-bridge: warning: AF_PACKET socket open failed (transit inject will retry): %v", err)
+	}
 	return b, nil
+}
+
+func (b *VPNBridge) ensureRawSock() (int, error) {
+	b.mu.RLock()
+	fd := b.rawSockFD
+	b.mu.RUnlock()
+	if fd >= 0 {
+		return fd, nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.rawSockFD >= 0 {
+		return b.rawSockFD, nil
+	}
+	newFD, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_DGRAM, int(htons16(syscall.ETH_P_IP)))
+	if err != nil {
+		return -1, err
+	}
+	b.rawSockFD = newFD
+	return newFD, nil
 }
 
 func (b *VPNBridge) openTUN() error {
@@ -100,7 +150,12 @@ func (b *VPNBridge) Close() error {
 	b.mu.Lock()
 	f := b.tunFile
 	b.tunFile = nil
+	fd := b.rawSockFD
+	b.rawSockFD = -1
 	b.mu.Unlock()
+	if fd >= 0 {
+		_ = syscall.Close(fd)
+	}
 	if f != nil {
 		return f.Close()
 	}
@@ -111,6 +166,57 @@ func (b *VPNBridge) IsIPOnlineOnPPP(virtualIP string) bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return b.activePPPIP[virtualIP]
+}
+
+func (b *VPNBridge) getPPPIface(virtualIP string) string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.activePPPIface[virtualIP]
+}
+
+func (b *VPNBridge) recordTransit(peerIP, remoteIP, vcIP string) {
+	now := time.Now().Unix()
+	k := transitKey{peerIP: peerIP, remoteIP: remoteIP}
+	b.transitMu.Lock()
+	if len(b.transitOwner) >= transitMaxSize {
+		if _, exists := b.transitOwner[k]; !exists {
+			cutoff := now - transitTTLSec
+			for ek, ev := range b.transitOwner {
+				if ev.lastSeen < cutoff {
+					delete(b.transitOwner, ek)
+				}
+			}
+			if len(b.transitOwner) >= transitMaxSize {
+				b.transitMu.Unlock()
+				return
+			}
+		}
+	}
+	b.transitOwner[k] = transitEntry{vcIP: vcIP, lastSeen: now}
+	b.transitMu.Unlock()
+}
+
+func (b *VPNBridge) lookupTransit(peerIP, remoteIP string) (string, bool) {
+	k := transitKey{peerIP: peerIP, remoteIP: remoteIP}
+	now := time.Now().Unix()
+	b.transitMu.RLock()
+	ev, ok := b.transitOwner[k]
+	b.transitMu.RUnlock()
+	if !ok || (now-ev.lastSeen) > transitTTLSec {
+		return "", false
+	}
+	return ev.vcIP, true
+}
+
+func (b *VPNBridge) pruneTransit() {
+	cutoff := time.Now().Unix() - transitTTLSec
+	b.transitMu.Lock()
+	for k, ev := range b.transitOwner {
+		if ev.lastSeen < cutoff {
+			delete(b.transitOwner, k)
+		}
+	}
+	b.transitMu.Unlock()
 }
 
 func (b *VPNBridge) WriteToTUN(ipPacket []byte) error {
@@ -124,6 +230,42 @@ func (b *VPNBridge) WriteToTUN(ipPacket []byte) error {
 	return err
 }
 
+// WriteToVPNClient delivers packets addressed directly to vc.VirtualIP via TUN,
+// and injects gateway transit packets (Exit Node / LAN subnets) directly into the client's PPP interface.
+func (b *VPNBridge) WriteToVPNClient(vc *VPNClient, ipPacket []byte) error {
+	if vc == nil || len(ipPacket) < 20 || (ipPacket[0]>>4) != 4 {
+		return fmt.Errorf("invalid ipv4 packet")
+	}
+	innerSrc := ipv4BytesToString(ipPacket[12:16])
+	innerDst := ipv4BytesToString(ipPacket[16:20])
+	if innerDst == vc.VirtualIP {
+		return b.WriteToTUN(ipPacket)
+	}
+
+	b.recordTransit(innerSrc, innerDst, vc.VirtualIP)
+	ifaceName := b.getPPPIface(vc.VirtualIP)
+	if ifaceName == "" {
+		b.refreshPPPRoutes()
+		ifaceName = b.getPPPIface(vc.VirtualIP)
+	}
+	if ifaceName == "" {
+		return fmt.Errorf("ppp interface for %s not found", vc.VirtualIP)
+	}
+	iface, err := net.InterfaceByName(ifaceName)
+	if err != nil {
+		return err
+	}
+	rawFD, err := b.ensureRawSock()
+	if err != nil {
+		return err
+	}
+	sa := &syscall.SockaddrLinklayer{
+		Protocol: htons16(syscall.ETH_P_IP),
+		Ifindex:  iface.Index,
+	}
+	return syscall.Sendto(rawFD, ipPacket, 0, sa)
+}
+
 func (b *VPNBridge) Serve(ctx context.Context) {
 	if err := b.SyncChapSecrets(); err != nil {
 		log.Printf("vpn-bridge: initial chap-secrets sync warning: %v", err)
@@ -131,7 +273,7 @@ func (b *VPNBridge) Serve(ctx context.Context) {
 	b.refreshPPPRoutes()
 
 	go func() {
-		ticker := time.NewTicker(5 * time.Second)
+		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
@@ -139,6 +281,7 @@ func (b *VPNBridge) Serve(ctx context.Context) {
 				return
 			case <-ticker.C:
 				b.refreshPPPRoutes()
+				b.pruneTransit()
 			}
 		}
 	}()
@@ -177,15 +320,25 @@ func (b *VPNBridge) Serve(ctx context.Context) {
 		}
 		srcIP := ipv4BytesToString(pkt[12:16])
 		dstIP := ipv4BytesToString(pkt[16:20])
-		if !b.store.CanCommunicate(srcIP, dstIP) {
+		dstDev, ok := b.store.GetDeviceByVirtualIP(dstIP)
+		if !ok || dstDev.Blocked || dstDev.PubKey == "" || dstDev.UDPEndpoint == "" || dstDev.IsVPNBridge {
 			continue
 		}
+
 		vc, ok := b.store.GetVPNClientByIP(srcIP)
+		if !ok {
+			// Return transit traffic (e.g. Exit Node 8.8.8.8 or LAN subnet 192.168.x.y -> peer 100.x.x.y)
+			if vcIP, tok := b.lookupTransit(dstIP, srcIP); tok {
+				vc, ok = b.store.GetVPNClientByIP(vcIP)
+			}
+			if !ok {
+				vc, ok = b.store.FindGatewayVPNClientForPeer(dstDev.DeviceID, srcIP, b.IsIPOnlineOnPPP)
+			}
+		}
 		if !ok || !vc.Enabled || vc.PrivKeyB64 == "" {
 			continue
 		}
-		dstDev, ok := b.store.GetDeviceByVirtualIP(dstIP)
-		if !ok || dstDev.Blocked || dstDev.PubKey == "" || dstDev.UDPEndpoint == "" || dstDev.IsVPNBridge {
+		if !b.store.CanCommunicate(vc.VirtualIP, dstIP) {
 			continue
 		}
 		blob, err := BridgeEncrypt(vc.PrivKeyB64, dstDev.PubKey, pkt)
@@ -193,7 +346,7 @@ func (b *VPNBridge) Serve(ctx context.Context) {
 			continue
 		}
 		if b.udpPlane != nil {
-			b.udpPlane.SendBridgePacket(vc.DeviceID, dstDev.DeviceID, srcIP, dstIP, blob, dstDev.UDPEndpoint)
+			b.udpPlane.SendBridgePacket(vc.DeviceID, dstDev.DeviceID, vc.VirtualIP, dstIP, blob, dstDev.UDPEndpoint)
 		}
 	}
 }
@@ -205,6 +358,7 @@ func (b *VPNBridge) refreshPPPRoutes() {
 	}
 	defer f.Close()
 	found := make(map[string]bool)
+	ifaces := make(map[string]string)
 	sc := bufio.NewScanner(f)
 	// Skip header
 	if sc.Scan() {
@@ -228,10 +382,12 @@ func (b *VPNBridge) refreshPPPRoutes() {
 			// /proc/net/route is little-endian on x86_64
 			ip := fmt.Sprintf("%d.%d.%d.%d", ipBytes[3], ipBytes[2], ipBytes[1], ipBytes[0])
 			found[ip] = true
+			ifaces[ip] = iface
 		}
 	}
 	b.mu.Lock()
 	b.activePPPIP = found
+	b.activePPPIface = ifaces
 	b.mu.Unlock()
 }
 

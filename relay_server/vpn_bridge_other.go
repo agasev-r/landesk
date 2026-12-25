@@ -30,6 +30,10 @@ func (b *VPNBridge) WriteToTUN(ipPacket []byte) error {
 	return errors.New("vpn bridge unsupported")
 }
 
+func (b *VPNBridge) WriteToVPNClient(vc *VPNClient, ipPacket []byte) error {
+	return errors.New("vpn bridge unsupported")
+}
+
 func (b *VPNBridge) Serve(ctx context.Context) {}
 
 func (b *VPNBridge) SyncChapSecrets() error {

@@ -1168,3 +1168,106 @@ func TestGroupDistanceAndVPNClientCRUDAndChapSecrets(t *testing.T) {
 		t.Fatal("vpn client virtual IP should be freed on group delete")
 	}
 }
+
+func TestVPNClientDefaultGatewayAndTransitLookup(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewLanRelayStore(dir)
+	if err != nil {
+		t.Fatalf("NewLanRelayStore failed: %v", err)
+	}
+
+	// Register peer device
+	peer, _ := store.UpsertDevice("920000001", "PC-1", "10.0.0.5", "1.2.3.4", "2.2.1")
+
+	// Create two groups with different distances
+	gHigh, err := store.CreateGroupWithDistance("HighDist", "roman", "mesh", 50)
+	if err != nil {
+		t.Fatalf("CreateGroupWithDistance gHigh failed: %v", err)
+	}
+	gLow, err := store.CreateGroupWithDistance("LowDist", "roman", "mesh", 5)
+	if err != nil {
+		t.Fatalf("CreateGroupWithDistance gLow failed: %v", err)
+	}
+	if _, _, err := store.JoinGroup(peer.DeviceID, gHigh.JoinCode, "member"); err != nil {
+		t.Fatalf("join gHigh failed: %v", err)
+	}
+	if _, _, err := store.JoinGroup(peer.DeviceID, gLow.JoinCode, "member"); err != nil {
+		t.Fatalf("join gLow failed: %v", err)
+	}
+
+	// Create VPN clients in both groups -> must default to IsGateway=true
+	vcHigh, err := store.CreateVPNClient(gHigh.ID, "MikroTik-Office", "l2tp", "mt_office", "StrongPass1!")
+	if err != nil {
+		t.Fatalf("CreateVPNClient vcHigh failed: %v", err)
+	}
+	vcLow, err := store.CreateVPNClient(gLow.ID, "MikroTik-Branch", "l2tp", "mt_branch", "StrongPass2!")
+	if err != nil {
+		t.Fatalf("CreateVPNClient vcLow failed: %v", err)
+	}
+
+	devHigh, ok := store.GetDevice(vcHigh.DeviceID)
+	if !ok || !devHigh.IsGateway || !devHigh.IsVPNBridge {
+		t.Fatalf("expected vcHigh device to be gateway+bridge, got %+v (ok=%v)", devHigh, ok)
+	}
+
+	// Force is_gateway=false in persisted JSON and verify load() restores IsGateway=true
+	store.mu.Lock()
+	store.devices[vcHigh.DeviceID].IsGateway = false
+	if err := store.saveLocked(); err != nil {
+		store.mu.Unlock()
+		t.Fatalf("saveLocked failed: %v", err)
+	}
+	store.mu.Unlock()
+
+	reloaded, err := NewLanRelayStore(dir)
+	if err != nil {
+		t.Fatalf("reload store failed: %v", err)
+	}
+	reDevHigh, ok := reloaded.GetDevice(vcHigh.DeviceID)
+	if !ok || !reDevHigh.IsGateway {
+		t.Fatalf("expected reloaded VPN device to have IsGateway=true, got %+v", reDevHigh)
+	}
+
+	// BuildDeviceConfig exposes IsGateway=true for VPN clients in Peers
+	cfg, ok := reloaded.BuildDeviceConfig(peer.DeviceID, func(id string) bool { return true })
+	if !ok {
+		t.Fatal("BuildDeviceConfig failed")
+	}
+	foundHighGW := false
+	for _, p := range cfg.Peers {
+		if p.DeviceID == vcHigh.DeviceID {
+			foundHighGW = p.IsGateway
+		}
+	}
+	if !foundHighGW {
+		t.Fatalf("expected vcHigh peer to expose IsGateway=true in BuildDeviceConfig: %+v", cfg.Peers)
+	}
+
+	// Add subnet route on gHigh pointing to vcHigh for 192.168.88.0/24
+	if _, err := reloaded.ReplaceRoutes(gHigh.ID, []VrfRoute{
+		{ID: "rt1", Kind: "subnet", Target: "192.168.88.0/24", PrimaryDeviceID: vcHigh.DeviceID, Enabled: true},
+	}); err != nil {
+		t.Fatalf("ReplaceRoutes failed: %v", err)
+	}
+	onlineAll := func(vip string) bool { return true }
+
+	// Subnet match selects vcHigh over lower-distance fallback vcLow
+	chosen, ok := reloaded.FindGatewayVPNClientForPeer(peer.DeviceID, "192.168.88.10", onlineAll)
+	if !ok || chosen.ID != vcHigh.ID {
+		t.Fatalf("expected subnet match vcHigh (%s), got %+v (ok=%v)", vcHigh.ID, chosen, ok)
+	}
+
+	// Non-matching IP falls back to lowest-distance online gateway VPN client (vcLow)
+	chosen, ok = reloaded.FindGatewayVPNClientForPeer(peer.DeviceID, "8.8.8.8", onlineAll)
+	if !ok || chosen.ID != vcLow.ID {
+		t.Fatalf("expected distance-ordered fallback vcLow (%s), got %+v (ok=%v)", vcLow.ID, chosen, ok)
+	}
+
+	// When vcLow is offline, falls back to vcHigh
+	chosen, ok = reloaded.FindGatewayVPNClientForPeer(peer.DeviceID, "8.8.8.8", func(vip string) bool {
+		return vip == vcHigh.VirtualIP
+	})
+	if !ok || chosen.ID != vcHigh.ID {
+		t.Fatalf("expected online fallback vcHigh (%s), got %+v (ok=%v)", vcHigh.ID, chosen, ok)
+	}
+}
