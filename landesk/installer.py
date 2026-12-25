@@ -1,4 +1,8 @@
-"""Встроенный установщик / деинсталлятор LanDesk для Windows (портативный + полный режим)."""
+"""Встроенный установщик / деинсталлятор LanDesk для Windows:
+- user: %LOCALAPPDATA%\\Programs\\LanDesk (без прав администратора)
+- all_users: C:\\Program Files\\LanDesk (доменные ПК, доступно обычным пользователям)
+- service: C:\\Program Files\\LanDesk + служба Windows LanDeskService (Windows Server / RDS)
+"""
 
 from __future__ import annotations
 
@@ -12,10 +16,13 @@ from typing import Optional
 from . import APP_NAME, __version__
 from .assets_util import get_asset_path
 from .autostart import AUTOSTART_MODES
-from .config import get_data_dir, write_registry_device_id, AppConfig
+from .config import AppConfig, get_data_dir, get_service_data_dir, write_registry_device_id
+from .wts_sessions import SERVICE_NAME, is_service_installed, is_user_admin
 
 _UNINSTALL_KEY = rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{APP_NAME}"
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_SERVICE_DISPLAY_NAME = "LanDesk Remote Desktop Service"
+_SERVICE_DESCRIPTION = "LanDesk unattended remote desktop service with multi-user session selection."
 
 
 def get_install_dir() -> Path:
@@ -23,12 +30,20 @@ def get_install_dir() -> Path:
     return Path(local_appdata) / "Programs" / APP_NAME
 
 
-def get_installed_exe_path() -> Path:
-    return get_install_dir() / f"{APP_NAME}.exe"
+def get_all_users_install_dir() -> Path:
+    if sys.platform == "win32":
+        pf = os.environ.get("ProgramFiles") or r"C:\Program Files"
+        return Path(pf) / APP_NAME
+    return Path("/opt") / APP_NAME.lower()
+
+
+def get_installed_exe_path(scope: str = "user") -> Path:
+    base = get_all_users_install_dir() if scope in ("all_users", "service") else get_install_dir()
+    return base / f"{APP_NAME}.exe"
 
 
 def is_installed() -> bool:
-    return get_installed_exe_path().exists()
+    return get_installed_exe_path("user").exists() or get_installed_exe_path("all_users").exists()
 
 
 def is_running_from_install_dir() -> bool:
@@ -36,16 +51,23 @@ def is_running_from_install_dir() -> bool:
         return False
     try:
         cur = Path(sys.executable).resolve().parent
-        return cur == get_install_dir().resolve()
+        candidates = [get_install_dir().resolve(), get_all_users_install_dir().resolve()]
+        return cur in candidates
     except OSError:
         return False
 
 
-def _desktop_dir() -> Path:
+def _desktop_dir(all_users: bool = False) -> Path:
+    if all_users:
+        pub = os.environ.get("PUBLIC") or r"C:\Users\Public"
+        return Path(pub) / "Desktop"
     return Path(os.environ.get("USERPROFILE") or str(Path.home())) / "Desktop"
 
 
-def _start_menu_dir() -> Path:
+def _start_menu_dir(all_users: bool = False) -> Path:
+    if all_users:
+        pd = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
+        return Path(pd) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
     appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
     return Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
 
@@ -122,22 +144,160 @@ def migrate_portable_data(src_dir: Path, dst_dir: Path) -> int:
     return copied
 
 
+def _grant_service_status_read_acl(service_dir: Path) -> None:
+    """Разрешает обычным пользователям читать статус службы в C:\\ProgramData\\LanDesk."""
+    if sys.platform != "win32":
+        return
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.run(
+            ["icacls", str(service_dir), "/grant", "*S-1-5-32-545:(OI)(CI)R", "/T", "/Q"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+        )
+    except Exception:
+        pass
+
+
+def install_windows_service(exe_path: Path, *, service_name: str = SERVICE_NAME) -> None:
+    """Регистрирует, настраивает автоперезапуск и запускает службу Windows LanDeskService."""
+    if sys.platform != "win32":
+        raise OSError("Windows Service поддерживается только на Windows.")
+
+    svc_dir = get_service_data_dir()
+    svc_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        src_cfg = get_data_dir() / "config.json"
+        dst_cfg = svc_dir / "config.json"
+        if src_cfg.is_file() and not dst_cfg.exists():
+            shutil.copy2(src_cfg, dst_cfg)
+    except OSError:
+        pass
+    _grant_service_status_read_acl(svc_dir)
+
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    bin_path = f'"{exe_path}" --service'
+
+    if is_service_installed(service_name):
+        subprocess.run(["sc.exe", "stop", service_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creationflags)
+        subprocess.run(
+            ["sc.exe", "config", service_name, f"binPath= {bin_path}", "start= auto", f"DisplayName= {_SERVICE_DISPLAY_NAME}"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+        )
+    else:
+        subprocess.run(
+            ["sc.exe", "create", service_name, f"binPath= {bin_path}", "start= auto", f"DisplayName= {_SERVICE_DISPLAY_NAME}"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+        )
+
+    subprocess.run(
+        ["sc.exe", "description", service_name, _SERVICE_DESCRIPTION],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=creationflags,
+    )
+    subprocess.run(
+        ["sc.exe", "failure", service_name, "reset= 86400", "actions= restart/5000/restart/10000/restart/30000"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=creationflags,
+    )
+    subprocess.run(
+        ["sc.exe", "start", service_name],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=creationflags,
+    )
+
+
+def uninstall_windows_service(service_name: str = SERVICE_NAME) -> None:
+    if sys.platform != "win32":
+        return
+    if not is_service_installed(service_name):
+        return
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    subprocess.run(["sc.exe", "stop", service_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creationflags)
+    subprocess.run(["sc.exe", "delete", service_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creationflags)
+
+
+def launch_elevated_install(
+    scope: str,
+    *,
+    create_desktop: bool = True,
+    create_start_menu: bool = True,
+    enable_autostart: bool = True,
+    autostart_mode: str = "tray",
+) -> bool:
+    """Перезапускает текущий EXE с запросом UAC для установки в Program Files / как службу."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    args = ["--install-service" if scope == "service" else "--install-all-users"]
+    if not create_desktop:
+        args.append("--no-desktop")
+    if not create_start_menu:
+        args.append("--no-startmenu")
+    if not enable_autostart:
+        args.append("--no-autostart")
+    if autostart_mode:
+        args.extend(["--autostart-mode", autostart_mode])
+
+    if getattr(sys, "frozen", False):
+        exe = str(Path(sys.executable).resolve())
+        params = subprocess.list2cmdline(args)
+    else:
+        exe = str(Path(sys.executable).resolve())
+        script = str(Path(__file__).resolve().parent.parent / "main.py")
+        params = subprocess.list2cmdline([script, *args])
+
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    shell32.ShellExecuteW.argtypes = [
+        wintypes.HWND,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        ctypes.c_int,
+    ]
+    shell32.ShellExecuteW.restype = ctypes.c_void_p
+    res = shell32.ShellExecuteW(None, "runas", exe, params, None, 1)
+    return bool(res and int(res) > 32)
+
+
 def install_application(
     *,
     create_desktop: bool = True,
     create_start_menu: bool = True,
     enable_autostart: bool = True,
-    autostart_mode: str = "mini",
+    autostart_mode: str = "tray",
+    scope: str = "user",
+    install_service: bool = False,
 ) -> Path:
-    """Устанавливает LanDesk в %LOCALAPPDATA%\\Programs\\LanDesk с ярликами и реестром."""
+    """Устанавливает LanDesk в выбранном режиме: user / all_users (AD Domain) / service (Windows Server RDS)."""
     if sys.platform != "win32":
         raise OSError("Установка поддерживается только на Windows.")
 
-    install_dir = get_install_dir()
-    install_dir.mkdir(parents=True, exist_ok=True)
-    target_exe = get_installed_exe_path()
+    if install_service:
+        scope = "service"
+    if scope not in ("user", "all_users", "service"):
+        scope = "user"
+    all_users = scope in ("all_users", "service")
+    if all_users and not is_user_admin():
+        raise PermissionError("Для установки для всех пользователей или как службу требуются права администратора.")
 
-    # Копируем текущий exe (или dist\LanDesk.exe в режиме разработки)
+    install_dir = get_all_users_install_dir() if all_users else get_install_dir()
+    install_dir.mkdir(parents=True, exist_ok=True)
+    target_exe = get_installed_exe_path(scope)
+
     if getattr(sys, "frozen", False):
         src_exe = Path(sys.executable).resolve()
         if src_exe != target_exe.resolve():
@@ -156,13 +316,13 @@ def install_application(
             run_target = pyw if pyw.exists() else py_exe
             run_args = f'"{Path(__file__).resolve().parent.parent / "main.py"}"'
 
-    # Сохраняем существующий 9-значный ID, настройки и локальную БД при установке
-    try:
-        migrate_portable_data(get_data_dir(), install_dir / "data")
-    except Exception:
-        pass
+    # В режиме user сохраняем данные в папке установки; для all_users данные изолируются в %LOCALAPPDATA%\LanDesk каждого пользователя
+    if not all_users:
+        try:
+            migrate_portable_data(get_data_dir(), install_dir / "data")
+        except Exception:
+            pass
 
-    # Копируем иконку
     ico_src = get_asset_path("landesk.ico")
     ico_dest = install_dir / "landesk.ico"
     if ico_src.exists():
@@ -174,7 +334,7 @@ def install_application(
 
     if create_desktop:
         create_shortcut(
-            _desktop_dir() / f"{APP_NAME}.lnk",
+            _desktop_dir(all_users=all_users) / f"{APP_NAME}.lnk",
             run_target,
             arguments=run_args,
             icon_path=icon_for_lnk,
@@ -183,7 +343,7 @@ def install_application(
 
     if create_start_menu:
         create_shortcut(
-            _start_menu_dir() / f"{APP_NAME}.lnk",
+            _start_menu_dir(all_users=all_users) / f"{APP_NAME}.lnk",
             run_target,
             arguments=run_args,
             icon_path=icon_for_lnk,
@@ -192,19 +352,19 @@ def install_application(
 
     import winreg
 
-    flag = AUTOSTART_MODES.get(autostart_mode, "--mini")
-    if enable_autostart:
+    reg_root = winreg.HKEY_LOCAL_MACHINE if all_users else winreg.HKEY_CURRENT_USER
+    if scope != "service" and enable_autostart:
+        flag = AUTOSTART_MODES.get(autostart_mode, "--minimized")
         cmd_parts = [f'"{run_target}"']
         if run_args:
             cmd_parts.append(run_args)
         if flag:
             cmd_parts.append(flag)
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+        with winreg.OpenKey(reg_root, _RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
             winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, " ".join(cmd_parts))
 
-    # Регистрация в «Приложения и возможности» (текущий пользователь)
     uninstall_cmd = f'"{run_target}" {run_args} --uninstall'.strip() if run_args else f'"{run_target}" --uninstall'
-    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, _UNINSTALL_KEY) as key:
+    with winreg.CreateKey(reg_root, _UNINSTALL_KEY) as key:
         winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, APP_NAME)
         winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, __version__)
         winreg.SetValueEx(key, "Publisher", 0, winreg.REG_SZ, "HostNet (desk.hostnet.space)")
@@ -214,38 +374,58 @@ def install_application(
         winreg.SetValueEx(key, "NoModify", 0, winreg.REG_DWORD, 1)
         winreg.SetValueEx(key, "NoRepair", 0, winreg.REG_DWORD, 1)
 
+    if scope == "service":
+        install_windows_service(run_target)
+
     return install_dir
 
 
 def uninstall_application() -> None:
-    """Удаляет ярлыки, автозапуск, запись в реестре и папку установки."""
+    """Удаляет ярлыки, автозапуск, службу (если есть права), записи в реестре и папку установки."""
     if sys.platform != "win32":
         return
 
     import winreg
 
-    for key_path, val_name in ((_RUN_KEY, APP_NAME),):
+    roots = [winreg.HKEY_CURRENT_USER]
+    if is_user_admin():
+        roots.append(winreg.HKEY_LOCAL_MACHINE)
+        uninstall_windows_service()
+
+    for root in roots:
         try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:
-                winreg.DeleteValue(key, val_name)
+            with winreg.OpenKey(root, _RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.DeleteValue(key, APP_NAME)
+        except OSError:
+            pass
+        try:
+            winreg.DeleteKey(root, _UNINSTALL_KEY)
         except OSError:
             pass
 
-    try:
-        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, _UNINSTALL_KEY)
-    except OSError:
-        pass
+    for all_users in ((False, True) if is_user_admin() else (False,)):
+        for lnk in (
+            _desktop_dir(all_users=all_users) / f"{APP_NAME}.lnk",
+            _start_menu_dir(all_users=all_users) / f"{APP_NAME}.lnk",
+        ):
+            try:
+                lnk.unlink(missing_ok=True)
+            except OSError:
+                pass
 
-    for lnk in (_desktop_dir() / f"{APP_NAME}.lnk", _start_menu_dir() / f"{APP_NAME}.lnk"):
+    dirs_to_remove = [get_install_dir()]
+    if is_user_admin():
+        dirs_to_remove.append(get_all_users_install_dir())
+
+    for install_dir in dirs_to_remove:
+        if not install_dir.exists():
+            continue
+        is_current = False
         try:
-            lnk.unlink(missing_ok=True)
+            is_current = getattr(sys, "frozen", False) and Path(sys.executable).resolve().parent == install_dir.resolve()
         except OSError:
             pass
-
-    install_dir = get_install_dir()
-    if install_dir.exists():
-        if is_running_from_install_dir():
-            # Отложенное удаление папки после завершения процесса
+        if is_current:
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             subprocess.Popen(
                 ["cmd", "/c", f'ping 127.0.0.1 -n 3 >nul & rmdir /s /q "{install_dir}"'],

@@ -1670,5 +1670,144 @@ def test_hardware_device_id_deterministic_across_os_reinstall(tmp_path: Path):
     assert reloaded.id_source == "custom"
 
 
+def test_wts_sessions_and_multi_user_service_broker_e2e(tmp_path: Path):
+    """Перевіряє WTS-сесії, вибір користувача в ServiceSessionBroker (RDS) та SessionSelectDialog."""
+    import threading
+    from PIL import Image
+    from landesk.capture import MonitorInfo
+    from landesk.client import RemoteClient
+    from landesk.ui.confirm_dialog import SessionSelectDialog
+    from landesk.ui.main_window import MainWindow
+    from landesk.win_service import ServiceSessionBroker, run_session_worker
+    from landesk.wts_sessions import WTS_ACTIVE, WTS_DISCONNECTED, WindowsSessionInfo, enumerate_windows_sessions
+
+    # 1. Реальний виклик WTSEnumerateSessionsW на Windows
+    real_sessions = enumerate_windows_sessions()
+    assert len(real_sessions) >= 1
+    assert all(s.session_id != 0 for s in real_sessions)
+
+    # 2. E2E: ServiceSessionBroker із 3 сесіями Windows Server / RDS
+    fake_sessions = [
+        WindowsSessionInfo(session_id=1, username="Administrator", domain="CORP", station_name="Console", state=WTS_ACTIVE, is_console=True),
+        WindowsSessionInfo(session_id=2, username="buhgalter", domain="CORP", station_name="RDP-Tcp#2", state=WTS_ACTIVE, is_console=False),
+        WindowsSessionInfo(session_id=3, username="manager", domain="CORP", station_name="RDP-Tcp#3", state=WTS_DISCONNECTED, is_console=False),
+    ]
+
+    class _FakeCapturer:
+        def capture(self, _mon, scale=1.0, draw_cursor=True):
+            return Image.new("RGB", (64, 64), (10, 120, 220))
+
+        def close(self):
+            pass
+
+    svc_dir = tmp_path / "svc"
+    worker_threads = []
+    spawned_sids = []
+
+    def _spawner(sid: int, ipc_port: int, ipc_token: str, cname: str, ip_lbl: str):
+        spawned_sids.append(sid)
+        t = threading.Thread(
+            target=run_session_worker,
+            kwargs={
+                "ipc_port": ipc_port,
+                "ipc_token": ipc_token,
+                "session_id": sid,
+                "data_dir": svc_dir,
+                "client_name": cname,
+                "ip_label": ip_lbl,
+                "capture_factory": _FakeCapturer,
+                "monitors_provider": lambda: [MonitorInfo(index=0, name="Monitor 1", left=0, top=0, width=64, height=64, is_primary=True)],
+            },
+            daemon=True,
+        )
+        t.start()
+        worker_threads.append(t)
+        return 12345
+
+    broker = ServiceSessionBroker(
+        data_dir=svc_dir,
+        port_override=0,
+        start_relay=False,
+        sessions_provider=lambda: fake_sessions,
+        worker_spawner=_spawner,
+        use_hardware_id=False,
+    )
+    broker.config.rotate_on_disconnect = False
+    port = broker.start()
+    try:
+        pin = broker.get_dynamic_pin()
+        seen_sessions = []
+
+        client = RemoteClient("127.0.0.1", port, pin, client_name="Admin-PC")
+
+        def _pick(_host: str, sessions: list):
+            seen_sessions.extend(sessions)
+            return 2  # CORP\buhgalter
+
+        client.on_select_session = _pick
+        resp = client.connect(timeout=8.0)
+        assert resp["ok"] is True
+        assert resp["session_id"] == 2
+        assert len(seen_sessions) == 3
+        assert any(s["display_name"] == r"CORP\buhgalter" for s in seen_sessions)
+        assert spawned_sids == [2]
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and client.get_latest_frame()[0] == 0:
+            time.sleep(0.05)
+        assert client.get_latest_frame()[0] >= 1
+        client.disconnect()
+
+        # 3. Одна сесія -> підключається одразу без запиту вибору
+        fake_sessions_single = [fake_sessions[0]]
+        broker._sessions_provider = lambda: fake_sessions_single
+        prompted = []
+        client2 = RemoteClient("127.0.0.1", port, broker.get_dynamic_pin(), client_name="Admin-PC")
+        client2.on_select_session = lambda _h, s: (prompted.append(s), 1)[1]
+        resp2 = client2.connect(timeout=8.0)
+        assert resp2["ok"] is True and resp2["session_id"] == 1
+        assert prompted == []
+        client2.disconnect()
+    finally:
+        broker.stop()
+        for t in worker_threads:
+            t.join(timeout=2.0)
+
+    # 4. Smoke-тест діалогу SessionSelectDialog
+    win = MainWindow(data_dir=tmp_path / "pick_ui", enable_tray=False, port_override=0)
+    try:
+        win.withdraw()
+        decisions = []
+        dlg = SessionSelectDialog(
+            win,
+            host_name="RDS-SRV-01",
+            sessions=[s.to_dict() for s in fake_sessions],
+            on_decision=lambda sid: decisions.append(sid),
+        )
+        win.update()
+        dlg._select(2)
+        dlg._decide(2)
+        assert decisions == [2]
+    finally:
+        win.quit_app()
+
+
+def test_installer_scopes_and_machine_secret_box(tmp_path: Path):
+    """Перевіряє machine-scope DPAPI SecretBox та шляхи встановлення для домену/служби."""
+    from landesk.config import get_service_data_dir
+    from landesk.installer import get_all_users_install_dir, get_install_dir
+
+    box = SecretBox(tmp_path / "machine.key", machine_scope=True)
+    enc = box.encrypt_str("DomainSecret!42")
+    assert enc and enc != "DomainSecret!42"
+    box2 = SecretBox(tmp_path / "machine.key", machine_scope=True)
+    assert box2.decrypt_str(enc) == "DomainSecret!42"
+
+    assert "Programs" in str(get_install_dir())
+    assert "Program Files" in str(get_all_users_install_dir())
+    assert "ProgramData" in str(get_service_data_dir())
+
+
+
 
 

@@ -118,7 +118,15 @@ class _DATA_BLOB(ctypes.Structure):
     ]
 
 
-def _dpapi_protect(data: bytes) -> Optional[bytes]:
+def get_service_data_dir() -> Path:
+    """Возвращает общий каталог данных службы Windows (C:\\ProgramData\\LanDesk)."""
+    if sys.platform == "win32":
+        programdata = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
+        return Path(programdata) / APP_NAME
+    return Path("/var/lib") / APP_NAME.lower()
+
+
+def _dpapi_protect(data: bytes, *, machine_scope: bool = False) -> Optional[bytes]:
     if sys.platform != "win32":
         return None
     try:
@@ -129,13 +137,17 @@ def _dpapi_protect(data: bytes) -> Optional[bytes]:
         in_blob = _DATA_BLOB(len(data), buf)
         out_blob = _DATA_BLOB()
 
+        flags = 0x01  # CRYPTPROTECT_UI_FORBIDDEN
+        if machine_scope:
+            flags |= 0x04  # CRYPTPROTECT_LOCAL_MACHINE
+
         ok = crypt32.CryptProtectData(
             ctypes.byref(in_blob),
             APP_NAME,
             None,
             None,
             None,
-            0x01,  # CRYPTPROTECT_UI_FORBIDDEN
+            flags,
             ctypes.byref(out_blob),
         )
         if not ok:
@@ -181,8 +193,9 @@ def _dpapi_unprotect(data: bytes) -> Optional[bytes]:
 class SecretBox:
     """Шифрование строк и байтов на основе Fernet с ключом под защитой DPAPI."""
 
-    def __init__(self, key_path: Optional[Path] = None):
+    def __init__(self, key_path: Optional[Path] = None, *, machine_scope: bool = False):
         self.key_path = Path(key_path) if key_path is not None else (get_data_dir() / "secret.key")
+        self._machine_scope = bool(machine_scope)
         self._fernet = Fernet(self._load_or_create_key())
 
     def _load_or_create_key(self) -> bytes:
@@ -200,7 +213,7 @@ class SecretBox:
                 return raw.strip()
 
         key = Fernet.generate_key()
-        protected = _dpapi_protect(key)
+        protected = _dpapi_protect(key, machine_scope=self._machine_scope)
         if protected is not None:
             self.key_path.write_bytes(_DPAPI_MAGIC + protected)
         else:

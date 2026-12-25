@@ -116,6 +116,7 @@ class RemoteClient:
 
         self.host_name = ""
         self.monitors: List[dict] = []
+        self.selected_session_id: Optional[int] = None
         self.latency_ms: float = 0.0
         self.disconnect_reason: str = ""
 
@@ -123,6 +124,8 @@ class RemoteClient:
         self.on_clipboard_received: Optional[Callable[[str], None]] = None
         self.on_file_ack: Optional[Callable[[dict], None]] = None
         self.on_disconnected: Optional[Callable[[str], None]] = None
+        self.on_waiting_confirmation: Optional[Callable[[str, int], None]] = None
+        self.on_select_session: Optional[Callable[[str, List[dict]], Optional[int]]] = None
         self.on_waiting_confirmation: Optional[Callable[[str, int], None]] = None
         self._connect_channel: Optional[EncryptedChannel] = None
         self._connect_aborted = False
@@ -190,10 +193,23 @@ class RemoteClient:
                 {
                     "password": self.password,
                     "client_name": self.client_name,
+                    "supports_session_select": self.on_select_session is not None,
                 },
             )
             while True:
                 msg_type, resp = channel.recv_json()
+                if msg_type == MsgType.AUTH_RESP and isinstance(resp, dict) and resp.get("select_session") is True:
+                    sessions = list(resp.get("sessions") or [])
+                    hname = str(resp.get("host_name") or "")
+                    if sock is not None:
+                        sock.settimeout(120.0)
+                    chosen = self.on_select_session(hname, sessions) if self.on_select_session is not None else None
+                    if chosen is None or self._connect_aborted:
+                        channel.close()
+                        raise ConnectionError("Підключення скасовано.")
+                    self.selected_session_id = int(chosen)
+                    channel.send_json(MsgType.AUTH_REQ, {"session_id": int(chosen)})
+                    continue
                 if msg_type == MsgType.AUTH_RESP and isinstance(resp, dict) and resp.get("pending") is True:
                     wait_sec = max(10, min(120, int(resp.get("timeout") or 45)))
                     if sock is not None:

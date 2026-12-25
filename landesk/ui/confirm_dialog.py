@@ -451,3 +451,172 @@ class ConnectingDialog(ctk.CTkToplevel):
                 self.destroy()
         except Exception:
             pass
+
+
+class SessionSelectDialog(ctk.CTkToplevel):
+    """AnyDesk-стиль діалог вибору користувача/сесії Windows при підключенні до сервера (RDS)."""
+
+    def __init__(
+        self,
+        master: ctk.CTk,
+        *,
+        host_name: str,
+        sessions: list,
+        on_decision: Callable[[Optional[int]], None],
+    ) -> None:
+        super().__init__(master)
+        self._sessions = list(sessions or [])
+        self._on_decision = on_decision
+        self._decided = False
+        self._selected_sid: Optional[int] = (
+            int(self._sessions[0]["session_id"]) if self._sessions else None
+        )
+        self._row_frames: dict[int, ctk.CTkFrame] = {}
+
+        self.title(t("sess_pick_title"))
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+        w = 430
+        h = min(460, max(290, 200 + len(self._sessions) * 56))
+        x = max(0, (sw - w) // 2)
+        y = max(0, (sh - h) // 2)
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        self.resizable(False, False)
+        self.configure(fg_color=theme.BG_APP)
+        apply_window_icon(self)
+        self.attributes("-topmost", True)
+        self.protocol("WM_DELETE_WINDOW", lambda: self._decide(None))
+        self.bind("<Escape>", lambda _e: self._decide(None))
+
+        card = ctk.CTkFrame(
+            self,
+            fg_color=theme.BG_CARD,
+            corner_radius=14,
+            border_width=1,
+            border_color=theme.ID_CARD_BORDER,
+        )
+        card.pack(fill="both", expand=True, padx=14, pady=14)
+
+        ctk.CTkLabel(
+            card,
+            text=t("sess_pick_heading", host=host_name or "Windows Server"),
+            font=theme.font_title(15),
+            text_color=theme.TEXT_PRIMARY,
+            anchor="w",
+        ).pack(fill="x", padx=18, pady=(16, 2))
+        ctk.CTkLabel(
+            card,
+            text=t("sess_pick_sub"),
+            font=theme.font_body(11),
+            text_color=theme.TEXT_SECONDARY,
+            anchor="w",
+        ).pack(fill="x", padx=18, pady=(0, 10))
+
+        scroll = ctk.CTkScrollableFrame(card, fg_color="transparent")
+        scroll.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+
+        for s in self._sessions:
+            sid = int(s.get("session_id", 0))
+            disp = str(s.get("display_name") or s.get("username") or f"Session {sid}")
+            st_lbl = str(s.get("state_label") or "active")
+            is_active = st_lbl in ("active", "connected")
+            station = "Console" if s.get("is_console") else str(s.get("station_name") or "RDP")
+            meta = f"Session {sid} • {station} • {t('sess_state_active') if is_active else t('sess_state_disc')}"
+
+            row = ctk.CTkFrame(
+                scroll,
+                fg_color=theme.ID_CARD_BG if sid == self._selected_sid else theme.BG_CARD_ALT,
+                corner_radius=10,
+                border_width=1,
+                border_color=theme.ACCENT if sid == self._selected_sid else theme.BORDER_SUBTLE,
+                height=50,
+            )
+            row.pack(fill="x", padx=4, pady=3)
+            row.pack_propagate(False)
+            self._row_frames[sid] = row
+
+            dot = ctk.CTkLabel(
+                row,
+                text="●",
+                font=theme.font_body(12),
+                text_color=theme.SUCCESS if is_active else theme.WARNING,
+                width=22,
+            )
+            dot.pack(side="left", padx=(10, 4))
+
+            info_col = ctk.CTkFrame(row, fg_color="transparent")
+            info_col.pack(side="left", fill="both", expand=True, pady=5)
+            lbl_name = ctk.CTkLabel(
+                info_col,
+                text=disp,
+                font=theme.font_body(12, bold=True),
+                text_color=theme.TEXT_PRIMARY,
+                anchor="w",
+            )
+            lbl_name.pack(fill="x")
+            lbl_meta = ctk.CTkLabel(
+                info_col,
+                text=meta,
+                font=theme.font_body(10),
+                text_color=theme.TEXT_MUTED,
+                anchor="w",
+            )
+            lbl_meta.pack(fill="x")
+
+            for widget in (row, dot, info_col, lbl_name, lbl_meta):
+                widget.bind("<Button-1>", lambda _e, s_id=sid: self._select(s_id))
+                widget.bind("<Double-Button-1>", lambda _e, s_id=sid: (self._select(s_id), self._decide(s_id)))
+
+        btns = ctk.CTkFrame(card, fg_color="transparent")
+        btns.pack(fill="x", padx=18, pady=(0, 14))
+        ctk.CTkButton(
+            btns,
+            text=t("cancel"),
+            width=100,
+            height=34,
+            **theme.secondary_btn_style(),
+            command=lambda: self._decide(None),
+        ).pack(side="right")
+        ctk.CTkButton(
+            btns,
+            text=t("btn_connect"),
+            width=136,
+            height=34,
+            fg_color=theme.ACCENT,
+            hover_color=theme.ACCENT_HOVER,
+            text_color="white",
+            corner_radius=8,
+            font=theme.font_body(11, bold=True),
+            command=lambda: self._decide(self._selected_sid),
+        ).pack(side="right", padx=(0, 8))
+
+        self.lift()
+        try:
+            self.focus_force()
+        except Exception:
+            pass
+
+    def _select(self, sid: int) -> None:
+        self._selected_sid = sid
+        for s_id, frame in self._row_frames.items():
+            if not frame.winfo_exists():
+                continue
+            if s_id == sid:
+                frame.configure(fg_color=theme.ID_CARD_BG, border_color=theme.ACCENT)
+            else:
+                frame.configure(fg_color=theme.BG_CARD_ALT, border_color=theme.BORDER_SUBTLE)
+
+    def _decide(self, sid: Optional[int]) -> None:
+        if self._decided:
+            return
+        self._decided = True
+        try:
+            if self.winfo_exists():
+                self.destroy()
+        except Exception:
+            pass
+        try:
+            self._on_decision(sid)
+        except Exception:
+            pass
+

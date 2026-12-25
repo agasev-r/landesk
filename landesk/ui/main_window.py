@@ -40,7 +40,9 @@ from . import theme
 from .about_dialog import AboutDialog
 from .account_dialog import AccountDialog
 from .clipboard_fix import install_universal_shortcuts
-from .confirm_dialog import ConnectingDialog, IncomingRequestDialog
+from .confirm_dialog import ConnectingDialog, IncomingRequestDialog, SessionSelectDialog
+from ..win_service import read_service_status
+from ..wts_sessions import is_service_running
 from .contact_dialog import ContactDialog
 from .groups_dialog import GroupsDialog
 from .install_dialog import InstallDialog
@@ -1273,7 +1275,12 @@ class MainWindow(ctk.CTk):
         self._update_server_status_text()
         self._notify_mini()
 
+    def _is_using_windows_service(self) -> bool:
+        return (self._data_dir == get_data_dir()) and is_service_running()
+
     def _start_relay_agent(self) -> None:
+        if self._is_using_windows_service():
+            return
         url = (self.config.relay_url or DEFAULT_RELAY_URL).strip()
         tok = self.config.get_relay_token(self.secret_box)
         room = self.config.relay_room_id.strip()
@@ -1319,6 +1326,20 @@ class MainWindow(ctk.CTk):
     def _update_server_status_text(self) -> None:
         if not hasattr(self, "server_status_label") or not self.server_status_label.winfo_exists():
             return
+        if self._is_using_windows_service():
+            svc = read_service_status() or {}
+            if self._ui_mode == "user":
+                if svc.get("online"):
+                    self.server_status_label.configure(text=t("server_service_active"), text_color=theme.SUCCESS, fg_color=theme.SUCCESS_BG)
+                else:
+                    self.server_status_label.configure(text=t("server_service_active"), text_color=theme.WARNING, fg_color=theme.WARNING_BG)
+            else:
+                self.server_status_label.configure(text=t("server_service_active"), text_color=theme.SUCCESS, fg_color=theme.SUCCESS_BG)
+            if hasattr(self, "relay_status_lbl") and self.relay_status_lbl.winfo_exists():
+                rid = str(svc.get("device_id") or self.config.relay_room_id)
+                lbl = t("online_ready") if self._ui_mode == "user" else t("online_status_online", id=format_device_id(rid))
+                self.relay_status_lbl.configure(text=lbl if svc.get("online") else t("server_service_active"), text_color=theme.SUCCESS if svc.get("online") else theme.WARNING)
+            return
         if self._ui_mode == "user":
             rst = self.relay_agent.status
             if rst.state == "online":
@@ -1336,6 +1357,14 @@ class MainWindow(ctk.CTk):
             self.server_status_label.configure(text=txt, text_color=theme.DANGER, fg_color=theme.BADGE_BG)
 
     def _start_server(self) -> None:
+        if self._is_using_windows_service():
+            svc = read_service_status() or {}
+            pin = str(svc.get("pin") or "")
+            if pin and len(pin) == 4 and hasattr(self, "pin_label") and self.pin_label.winfo_exists():
+                self.pin_label.configure(text=self._format_pin(pin))
+            self._update_server_status_text()
+            self._notify_mini()
+            return
         try:
             port = self.server.start(self.config.port)
             self._update_server_status_text()
@@ -2149,6 +2178,39 @@ class MainWindow(ctk.CTk):
                     conn_dlg.winfo_exists() and conn_dlg.set_waiting_confirmation(hn, s)
                 )
             )
+
+            def _select_session_cb(host_name: str, sessions: List[dict]) -> Optional[int]:
+                done = threading.Event()
+                picked: List[Optional[int]] = [None]
+
+                def _open() -> None:
+                    if cancelled[0] or not self.winfo_exists():
+                        done.set()
+                        return
+                    try:
+                        if conn_dlg.winfo_exists():
+                            conn_dlg.withdraw()
+                    except Exception:
+                        pass
+
+                    def _on_dec(sid: Optional[int]) -> None:
+                        picked[0] = sid
+                        if sid is not None and not cancelled[0]:
+                            try:
+                                if conn_dlg.winfo_exists():
+                                    conn_dlg.deiconify()
+                                    conn_dlg.lift()
+                            except Exception:
+                                pass
+                        done.set()
+
+                    SessionSelectDialog(self, host_name=host_name, sessions=sessions, on_decision=_on_dec)
+
+                self._enqueue_ui(_open)
+                done.wait(timeout=125.0)
+                return picked[0]
+
+            client.on_select_session = _select_session_cb
             if cancelled[0]:
                 self._enqueue_ui(conn_dlg.finish)
                 return

@@ -1,4 +1,4 @@
-"""Модальный диалог установки / удаления LanDesk на компьютер."""
+"""Модальный диалог установки / удаления LanDesk (пользователь, домен AD, служба Windows RDS)."""
 
 from __future__ import annotations
 
@@ -10,16 +10,19 @@ import customtkinter as ctk
 from ..assets_util import apply_window_icon
 from ..i18n import t
 from ..installer import (
+    get_all_users_install_dir,
     get_install_dir,
     install_application,
     is_installed,
+    launch_elevated_install,
     uninstall_application,
 )
+from ..wts_sessions import is_user_admin
 from . import theme
 
 
 class InstallDialog(ctk.CTkToplevel):
-    """Окно выбора между быстрым запуском и полноценной установкой LanDesk."""
+    """Окно выбора режима установки LanDesk: текущий пользователь / домен AD / служба Windows."""
 
     def __init__(
         self,
@@ -34,8 +37,8 @@ class InstallDialog(ctk.CTkToplevel):
         self.title(t("install_title"))
         sw = self.winfo_screenwidth()
         sh = self.winfo_screenheight()
-        w = min(470, max(350, sw - 40))
-        h = min(410, max(340, sh - 80))
+        w = min(490, max(360, sw - 40))
+        h = min(510, max(400, sh - 80))
         x = max(0, (sw - w) // 2)
         y = max(0, (sh - h) // 2)
         self.geometry(f"{w}x{h}+{x}+{y}")
@@ -59,31 +62,56 @@ class InstallDialog(ctk.CTkToplevel):
             text=t("install_heading"),
             font=theme.font_title(18),
             text_color=theme.TEXT_PRIMARY,
-        ).pack(anchor="w", padx=20, pady=(18, 6))
+        ).pack(anchor="w", padx=20, pady=(16, 4))
 
         ctk.CTkLabel(
             card,
             text=t("install_desc"),
-            font=theme.font_body(12),
+            font=theme.font_body(11),
             text_color=theme.TEXT_SECONDARY,
-            wraplength=400,
+            wraplength=420,
             justify="left",
-        ).pack(anchor="w", padx=20, pady=(0, 10))
+        ).pack(anchor="w", padx=20, pady=(0, 8))
 
-        already = is_installed()
-        status_text = (
-            t("install_already", path=get_install_dir())
-            if already
-            else t("install_target", path=get_install_dir())
-        )
         ctk.CTkLabel(
             card,
-            text=status_text,
-            font=theme.font_body(11),
+            text=t("install_scope_lbl"),
+            font=theme.font_body(11, bold=True),
+            text_color=theme.TEXT_PRIMARY,
+        ).pack(anchor="w", padx=20, pady=(2, 4))
+
+        self.scope_var = ctk.StringVar(value="user")
+        scope_box = ctk.CTkFrame(card, fg_color=theme.BG_CARD_ALT, corner_radius=9, border_width=1, border_color=theme.BORDER_SUBTLE)
+        scope_box.pack(fill="x", padx=20, pady=(0, 8))
+
+        for val, label_key in (
+            ("user", "install_scope_user"),
+            ("all_users", "install_scope_all"),
+            ("service", "install_scope_service"),
+        ):
+            ctk.CTkRadioButton(
+                scope_box,
+                text=t(label_key),
+                variable=self.scope_var,
+                value=val,
+                font=theme.font_body(11),
+                text_color=theme.TEXT_PRIMARY,
+                radiobutton_width=16,
+                radiobutton_height=16,
+                command=self._update_target_label,
+            ).pack(anchor="w", padx=12, pady=5)
+
+        already = is_installed()
+        self.target_lbl = ctk.CTkLabel(
+            card,
+            text="",
+            font=theme.font_body(10),
             text_color=theme.SUCCESS if already else theme.TEXT_MUTED,
-            wraplength=400,
+            wraplength=420,
             justify="left",
-        ).pack(anchor="w", padx=20, pady=(0, 12))
+        )
+        self.target_lbl.pack(anchor="w", padx=20, pady=(0, 8))
+        self._update_target_label()
 
         self.desktop_var = ctk.BooleanVar(value=True)
         ctk.CTkCheckBox(
@@ -92,7 +120,7 @@ class InstallDialog(ctk.CTkToplevel):
             variable=self.desktop_var,
             font=theme.font_body(12),
             text_color=theme.TEXT_PRIMARY,
-        ).pack(anchor="w", padx=20, pady=5)
+        ).pack(anchor="w", padx=20, pady=4)
 
         self.startmenu_var = ctk.BooleanVar(value=True)
         ctk.CTkCheckBox(
@@ -101,7 +129,7 @@ class InstallDialog(ctk.CTkToplevel):
             variable=self.startmenu_var,
             font=theme.font_body(12),
             text_color=theme.TEXT_PRIMARY,
-        ).pack(anchor="w", padx=20, pady=5)
+        ).pack(anchor="w", padx=20, pady=4)
 
         self.autostart_var = ctk.BooleanVar(value=True)
         ctk.CTkCheckBox(
@@ -110,10 +138,10 @@ class InstallDialog(ctk.CTkToplevel):
             variable=self.autostart_var,
             font=theme.font_body(12),
             text_color=theme.TEXT_PRIMARY,
-        ).pack(anchor="w", padx=20, pady=5)
+        ).pack(anchor="w", padx=20, pady=4)
 
         btn_row = ctk.CTkFrame(card, fg_color="transparent")
-        btn_row.pack(fill="x", padx=20, pady=(18, 16))
+        btn_row.pack(fill="x", side="bottom", padx=20, pady=(12, 16))
 
         if already:
             ctk.CTkButton(
@@ -153,13 +181,44 @@ class InstallDialog(ctk.CTkToplevel):
         self.bind("<Escape>", lambda _e: self.destroy())
         self.wait_window(self)
 
+    def _update_target_label(self) -> None:
+        scope = self.scope_var.get()
+        path = get_all_users_install_dir() if scope in ("all_users", "service") else get_install_dir()
+        already = is_installed()
+        txt = t("install_already", path=path) if (already and scope == "user") else t("install_target", path=path)
+        self.target_lbl.configure(text=txt)
+
     def _do_install(self) -> None:
+        scope = self.scope_var.get()
+        create_desktop = bool(self.desktop_var.get())
+        create_startmenu = bool(self.startmenu_var.get())
+        enable_autostart = bool(self.autostart_var.get())
+
+        if scope in ("all_users", "service") and not is_user_admin():
+            try:
+                launched = launch_elevated_install(
+                    scope,
+                    create_desktop=create_desktop,
+                    create_start_menu=create_startmenu,
+                    enable_autostart=enable_autostart,
+                    autostart_mode=self._autostart_mode,
+                )
+                if launched:
+                    messagebox.showinfo(t("install_title"), t("install_uac_started"), parent=self)
+                    self.destroy()
+                    return
+            except Exception as exc:
+                messagebox.showerror(t("install_title"), t("install_err", err=exc), parent=self)
+                return
+
         try:
             dest = install_application(
-                create_desktop=bool(self.desktop_var.get()),
-                create_start_menu=bool(self.startmenu_var.get()),
-                enable_autostart=bool(self.autostart_var.get()),
+                create_desktop=create_desktop,
+                create_start_menu=create_startmenu,
+                enable_autostart=enable_autostart,
                 autostart_mode=self._autostart_mode,
+                scope=scope,
+                install_service=(scope == "service"),
             )
         except Exception as exc:
             messagebox.showerror(t("install_title"), t("install_err", err=exc), parent=self)
