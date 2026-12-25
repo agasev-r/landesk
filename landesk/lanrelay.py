@@ -260,6 +260,8 @@ class LanRelayAgent:
         firewall: Optional[LanRelayFirewall] = None,
         key_file: Optional[Path] = None,
         on_update: Optional[Callable[[LanRelaySnapshot], None]] = None,
+        is_service_owner: bool = False,
+        delegate_to_service: bool = False,
     ) -> None:
         self.device_id = "".join(ch for ch in device_id if ch.isdigit())
         self.api = LanRelayApiClient(relay_url, token)
@@ -269,6 +271,8 @@ class LanRelayAgent:
         self.is_gateway = bool(is_gateway)
         self.firewall: LanRelayFirewall = firewall if firewall is not None else LanRelayFirewall()
         self.on_update = on_update
+        self._is_service_owner = bool(is_service_owner)
+        self._delegate_to_service = bool(delegate_to_service)
 
         self.router = VrfRouterTable(self_device_id=self.device_id)
         self._lock = threading.RLock()
@@ -362,8 +366,27 @@ class LanRelayAgent:
             self._gateway_nat = None
         return ""
 
+    def _delegated_to_service(self) -> bool:
+        """True, если трафиком, UDP-портом и X25519-ключом владеет фоновая служба LanRelayService."""
+        if self._is_service_owner or not self._delegate_to_service:
+            return False
+        try:
+            from .lanrelay_service import is_lanrelay_service_active
+
+            return bool(is_lanrelay_service_active())
+        except Exception:
+            return False
+
     def set_gateway(self, enabled: bool) -> None:
         self.is_gateway = bool(enabled)
+        if self._delegated_to_service():
+            try:
+                from .lanrelay_service import write_lanrelay_runtime_prefs
+
+                write_lanrelay_runtime_prefs(is_gateway=self.is_gateway)
+            except Exception:
+                pass
+            return
         if self._adapter is not None and self._adapter.is_active:
             nat_msg = self._ensure_gateway_nat()
             with self._lock:
@@ -372,6 +395,55 @@ class LanRelayAgent:
         threading.Thread(target=self.refresh_now, daemon=True).start()
 
     def refresh_now(self) -> LanRelaySnapshot:
+        if self._delegated_to_service():
+            try:
+                from .lanrelay_service import read_lanrelay_service_status
+
+                svc = read_lanrelay_service_status() or {}
+                if svc.get("running"):
+                    groups = svc.get("groups") or []
+                    peers = svc.get("peers") or []
+                    vrf_routes = svc.get("vrf_routes") or []
+                    bypass = svc.get("bypass_domains") or list(DEFAULT_BYPASS_DOMAINS)
+                    vip = str(svc.get("virtual_ip") or "")
+                    self.router.update(vrf_routes, bypass_domains=bypass, peers=peers)
+                    with self._lock:
+                        if vip:
+                            self._snap.virtual_ip = vip
+                        self._snap.groups = groups
+                        self._snap.peers = peers
+                        self._snap.vrf_routes = vrf_routes
+                        self._snap.bypass_domains = bypass
+                        self._snap.tunnel_state = str(svc.get("tunnel_state") or "active")
+                        self._snap.nat_status = str(svc.get("nat_status") or "")
+                        self._snap.last_error = str(svc.get("last_error") or "")
+                    self._emit()
+                    return self.snapshot()
+            except Exception:
+                pass
+            # Read-only fallback: NEVER overwrite the service's X25519 pub_key or is_gateway on relay
+            try:
+                cfg = self.api.get_device_config(self.device_id).get("config") or {}
+                groups = cfg.get("groups") or []
+                peers = cfg.get("peers") or []
+                vrf_routes = cfg.get("vrf_routes") or []
+                bypass = cfg.get("bypass_domains") or list(DEFAULT_BYPASS_DOMAINS)
+                vip = str(cfg.get("virtual_ip") or "")
+                self.router.update(vrf_routes, bypass_domains=bypass, peers=peers)
+                with self._lock:
+                    if vip:
+                        self._snap.virtual_ip = vip
+                    self._snap.groups = groups
+                    self._snap.peers = peers
+                    self._snap.vrf_routes = vrf_routes
+                    self._snap.bypass_domains = bypass
+                self._emit()
+            except Exception as exc:
+                with self._lock:
+                    self._snap.last_error = str(exc)
+                self._emit()
+            return self.snapshot()
+
         try:
             reg = self.api.register_device_key(
                 self.device_id,
@@ -424,7 +496,7 @@ class LanRelayAgent:
         return res
 
     def _ensure_udp_stun(self) -> None:
-        if len(self.device_id) != 9:
+        if len(self.device_id) != 9 or self._delegated_to_service():
             return
         try:
             resolved_ip = socket.gethostbyname(self.udp_host)

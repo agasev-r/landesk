@@ -28,9 +28,10 @@ from ..lanrelay_service import (
     get_lanrelay_install_dir,
     install_lanrelay_application,
     is_lanrelay_running_from_install_dir,
-    is_lanrelay_service_running,
+    is_lanrelay_service_active,
     read_lanrelay_service_status,
     uninstall_lanrelay_application,
+    write_lanrelay_runtime_prefs,
 )
 from ..network import format_device_id
 from ..wts_sessions import is_user_admin
@@ -184,6 +185,7 @@ class LanRelayWindow(ctk.CTk):
             udp_port=self.config.lanrelay_udp_port,
             is_gateway=self.config.lanrelay_is_gateway,
             firewall=fw,
+            delegate_to_service=True,
             on_update=lambda s: self._enqueue_ui(lambda sn=s: self._render_snapshot(sn)),
         )
 
@@ -232,13 +234,14 @@ class LanRelayWindow(ctk.CTk):
             self.after(100, self._poll_queue)
 
     def _start_backend(self) -> None:
-        if is_lanrelay_service_running():
+        if is_lanrelay_service_active():
             svc = read_lanrelay_service_status() or {}
             if svc.get("virtual_ip"):
                 self._lanrelay_ip = str(svc["virtual_ip"])
                 self.ip_lbl.configure(text=self._lanrelay_ip)
-            self.state_lbl.configure(text=t("server_service_active"), text_color=theme.SUCCESS)
+            self.state_lbl.configure(text=t("lr_service_active"), text_color=theme.SUCCESS)
             self.tunnel_btn.configure(state="disabled")
+            self.agent.start()
             return
         self.agent.start()
 
@@ -351,6 +354,7 @@ class LanRelayWindow(ctk.CTk):
         self.config.lanrelay_fw_allow_icmp = bool(data["allow_icmp"])
         self.config.lanrelay_fw_rules = list(data["rules"])
         self.config.save(self._config_path)
+        write_lanrelay_runtime_prefs(firewall=data)
 
     def _toggle_lang(self) -> None:
         new_lang = "en" if get_language() == "uk" else "uk"
@@ -367,6 +371,7 @@ class LanRelayWindow(ctk.CTk):
         val = bool(self.gw_var.get())
         self.config.lanrelay_is_gateway = val
         self.config.save(self._config_path)
+        write_lanrelay_runtime_prefs(is_gateway=val)
         self.agent.set_gateway(val)
 
     def _refresh_autostart_btn(self) -> None:
@@ -398,7 +403,7 @@ class LanRelayWindow(ctk.CTk):
             ok_svc = False
             for _ in range(24):
                 time.sleep(0.5)
-                if is_lanrelay_service_running():
+                if is_lanrelay_service_active():
                     ok_svc = True
                     break
 
@@ -421,7 +426,7 @@ class LanRelayWindow(ctk.CTk):
         threading.Thread(target=_wait_svc, daemon=True).start()
 
     def _toggle_tunnel(self) -> None:
-        if is_lanrelay_service_running():
+        if is_lanrelay_service_active():
             svc = read_lanrelay_service_status() or {}
             if svc.get("virtual_ip"):
                 self._lanrelay_ip = str(svc["virtual_ip"])

@@ -16,7 +16,7 @@ from typing import Dict, Optional
 from . import DEFAULT_RELAY_URL
 from .autostart import is_autostart_enabled, set_autostart
 from .config import AppConfig, SecretBox, get_data_dir, write_registry_device_id
-from .installer import _grant_service_status_read_acl, create_shortcut
+from .installer import _grant_service_status_read_acl, create_shortcut, safe_replace_exe
 from .lanrelay import LanRelayAgent
 from .lanrelay_fw import LanRelayFirewall
 from .wts_sessions import is_service_installed, is_service_running, is_user_admin
@@ -60,6 +60,98 @@ def is_lanrelay_running_from_install_dir() -> bool:
         cur = Path(sys.executable).resolve().parent
         return cur in (get_lanrelay_install_dir().resolve(), get_lanrelay_all_users_dir().resolve())
     except OSError:
+        return False
+
+
+def get_lanrelay_runtime_prefs_path() -> Path:
+    return get_lanrelay_service_data_dir() / "runtime_prefs.json"
+
+
+def ensure_runtime_prefs_acl() -> None:
+    """Создаёт runtime_prefs.json (только is_gateway и firewall) и разрешает обычным пользователям менять его без UAC."""
+    prefs_path = get_lanrelay_runtime_prefs_path()
+    prefs_path.parent.mkdir(parents=True, exist_ok=True)
+    if not prefs_path.exists():
+        cfg_path = get_lanrelay_service_data_dir() / "config.json"
+        initial: Dict = {"is_gateway": False}
+        if cfg_path.is_file():
+            try:
+                cfg = AppConfig.load(cfg_path, use_hardware_id=True)
+                initial = {
+                    "is_gateway": bool(cfg.lanrelay_is_gateway),
+                    "firewall": {
+                        "enabled": bool(cfg.lanrelay_fw_enabled),
+                        "default_in": str(cfg.lanrelay_fw_default_in),
+                        "allow_icmp": bool(cfg.lanrelay_fw_allow_icmp),
+                        "rules": list(cfg.lanrelay_fw_rules),
+                    },
+                    "updated_at": time.time(),
+                }
+            except Exception:
+                pass
+        try:
+            prefs_path.write_text(json.dumps(initial, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            return
+    if sys.platform == "win32" and is_user_admin():
+        try:
+            subprocess.run(
+                ["icacls", str(prefs_path), "/grant", "*S-1-5-32-545:(M)", "/Q"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+        except Exception:
+            pass
+
+
+def write_lanrelay_runtime_prefs(
+    *,
+    is_gateway: Optional[bool] = None,
+    firewall: Optional[Dict] = None,
+    prefs_path: Optional[Path] = None,
+) -> bool:
+    """Атомарно обновляет runtime_prefs.json для передачи изменений Exit Node / Firewall в LanRelayService без UAC."""
+    target = Path(prefs_path) if prefs_path is not None else get_lanrelay_runtime_prefs_path()
+    try:
+        data: Dict = {}
+        if target.is_file():
+            try:
+                loaded = json.loads(target.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        if is_gateway is not None:
+            data["is_gateway"] = bool(is_gateway)
+        if firewall is not None and isinstance(firewall, dict):
+            data["firewall"] = {
+                "enabled": bool(firewall.get("enabled", True)),
+                "default_in": str(firewall.get("default_in", "allow")),
+                "allow_icmp": bool(firewall.get("allow_icmp", True)),
+                "rules": list(firewall.get("rules") or []),
+            }
+        data["updated_at"] = time.time()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(target)
+        return True
+    except OSError:
+        return False
+
+
+def is_lanrelay_service_active(*, max_age_sec: float = 30.0) -> bool:
+    """True, если служба LanRelayService работает (по SCM или по свежему heartbeat service_status.json)."""
+    if is_lanrelay_service_running():
+        return True
+    st = read_lanrelay_service_status()
+    if not st or not st.get("running"):
+        return False
+    try:
+        ts = float(st.get("updated_at") or 0.0)
+        return ts > 0.0 and (time.time() - ts) <= max_age_sec
+    except (TypeError, ValueError):
         return False
 
 
@@ -264,6 +356,7 @@ def install_lanrelay_service(
     _grant_service_status_read_acl(svc_dir)
     if source_data_dir is not None:
         sync_user_config_to_service_dir(source_data_dir, svc_dir)
+    ensure_runtime_prefs_acl()
     ensure_vpn_network_protocols()
     bin_path = f'"{exe_path}" {service_arg}'
     if is_lanrelay_service_installed():
@@ -295,8 +388,7 @@ def install_vpn_service_from_current_exe(
     target_exe = target_dir / exe_name
     if getattr(sys, "frozen", False):
         src_exe = Path(sys.executable).resolve()
-        if src_exe != target_exe.resolve():
-            shutil.copy2(src_exe, target_exe)
+        safe_replace_exe(src_exe, target_exe, stop_services=(LANRELAY_SERVICE_NAME,))
     else:
         target_exe = Path(sys.executable).resolve()
     try:
@@ -327,8 +419,7 @@ def install_lanrelay_application(
 
     if getattr(sys, "frozen", False):
         src_exe = Path(sys.executable).resolve()
-        if src_exe != target_exe.resolve():
-            shutil.copy2(src_exe, target_exe)
+        safe_replace_exe(src_exe, target_exe, stop_services=(LANRELAY_SERVICE_NAME,))
     else:
         target_exe.write_bytes(b"") if not target_exe.exists() else None
 
@@ -440,14 +531,79 @@ def run_lanrelay_service() -> int:
         firewall=fw,
         key_file=svc_dir / "lanrelay_key.enc",
         on_update=_on_update,
+        is_service_owner=True,
     )
-    agent.start()
-    threading.Thread(target=agent.start_tunnel, daemon=True).start()
 
-    # Нативна реєстрація SCM (Windows Service Control Manager)
+    prefs_path = get_lanrelay_runtime_prefs_path()
+    last_mtimes: Dict[str, float] = {"prefs": 0.0, "cfg": 0.0}
+
+    def _reload_live_prefs() -> None:
+        changed_cfg = False
+        try:
+            if prefs_path.is_file():
+                mt = prefs_path.stat().st_mtime
+                if mt != last_mtimes["prefs"]:
+                    last_mtimes["prefs"] = mt
+                    prefs = json.loads(prefs_path.read_text(encoding="utf-8"))
+                    if isinstance(prefs, dict):
+                        if "is_gateway" in prefs:
+                            gw_val = bool(prefs["is_gateway"])
+                            if gw_val != agent.is_gateway:
+                                cfg.lanrelay_is_gateway = gw_val
+                                agent.set_gateway(gw_val)
+                                changed_cfg = True
+                        fw_dict = prefs.get("firewall")
+                        if isinstance(fw_dict, dict):
+                            new_fw = LanRelayFirewall.from_dict(fw_dict)
+                            agent.firewall = new_fw
+                            cfg.lanrelay_fw_enabled = bool(fw_dict.get("enabled", True))
+                            cfg.lanrelay_fw_default_in = str(fw_dict.get("default_in", "allow"))
+                            cfg.lanrelay_fw_allow_icmp = bool(fw_dict.get("allow_icmp", True))
+                            cfg.lanrelay_fw_rules = list(fw_dict.get("rules") or [])
+                            changed_cfg = True
+        except Exception:
+            pass
+
+        try:
+            if cfg_path.is_file() and not changed_cfg:
+                mt_c = cfg_path.stat().st_mtime
+                if last_mtimes["cfg"] == 0.0:
+                    last_mtimes["cfg"] = mt_c
+                elif mt_c != last_mtimes["cfg"]:
+                    last_mtimes["cfg"] = mt_c
+                    fresh = AppConfig.load(cfg_path, use_hardware_id=True)
+                    if bool(fresh.lanrelay_is_gateway) != agent.is_gateway:
+                        cfg.lanrelay_is_gateway = bool(fresh.lanrelay_is_gateway)
+                        agent.set_gateway(cfg.lanrelay_is_gateway)
+                    agent.firewall = LanRelayFirewall.from_dict(
+                        {
+                            "enabled": fresh.lanrelay_fw_enabled,
+                            "default_in": fresh.lanrelay_fw_default_in,
+                            "allow_icmp": fresh.lanrelay_fw_allow_icmp,
+                            "rules": fresh.lanrelay_fw_rules,
+                        }
+                    )
+        except Exception:
+            pass
+
+        if changed_cfg:
+            try:
+                cfg.save(cfg_path)
+                last_mtimes["cfg"] = cfg_path.stat().st_mtime
+            except Exception:
+                pass
+
+    def _start_agent_and_tunnel() -> None:
+        _reload_live_prefs()
+        agent.start()
+        threading.Thread(target=agent.start_tunnel, daemon=True).start()
+
+    # Нативна реєстрація SCM (Windows Service Control Manager) з коректними 64-бітними wintypes
     if sys.platform == "win32":
-        advapi32 = ctypes.windll.advapi32
+        from ctypes import wintypes
+
         SERVICE_WIN32_OWN_PROCESS = 0x10
+        SERVICE_START_PENDING = 0x2
         SERVICE_RUNNING = 0x4
         SERVICE_STOP_PENDING = 0x3
         SERVICE_STOPPED = 0x1
@@ -458,67 +614,87 @@ def run_lanrelay_service() -> int:
 
         class SERVICE_STATUS(ctypes.Structure):
             _fields_ = [
-                ("dwServiceType", ctypes.c_ulong),
-                ("dwCurrentState", ctypes.c_ulong),
-                ("dwControlsAccepted", ctypes.c_ulong),
-                ("dwWin32ExitCode", ctypes.c_ulong),
-                ("dwServiceSpecificExitCode", ctypes.c_ulong),
-                ("dwCheckPoint", ctypes.c_ulong),
-                ("dwWaitHint", ctypes.c_ulong),
+                ("dwServiceType", wintypes.DWORD),
+                ("dwCurrentState", wintypes.DWORD),
+                ("dwControlsAccepted", wintypes.DWORD),
+                ("dwWin32ExitCode", wintypes.DWORD),
+                ("dwServiceSpecificExitCode", wintypes.DWORD),
+                ("dwCheckPoint", wintypes.DWORD),
+                ("dwWaitHint", wintypes.DWORD),
             ]
 
-        status_handle = [0]
+        SERVICE_MAIN_PROC = ctypes.WINFUNCTYPE(None, wintypes.DWORD, ctypes.POINTER(wintypes.LPWSTR))
+        HANDLER_EX_PROC = ctypes.WINFUNCTYPE(wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p)
 
-        def _set_state(state: int) -> None:
+        class SERVICE_TABLE_ENTRYW(ctypes.Structure):
+            _fields_ = [("lpServiceName", wintypes.LPWSTR), ("lpServiceProc", SERVICE_MAIN_PROC)]
+
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        advapi32.StartServiceCtrlDispatcherW.argtypes = [ctypes.POINTER(SERVICE_TABLE_ENTRYW)]
+        advapi32.StartServiceCtrlDispatcherW.restype = wintypes.BOOL
+        advapi32.RegisterServiceCtrlHandlerExW.argtypes = [wintypes.LPCWSTR, HANDLER_EX_PROC, ctypes.c_void_p]
+        advapi32.RegisterServiceCtrlHandlerExW.restype = wintypes.HANDLE
+        advapi32.SetServiceStatus.argtypes = [wintypes.HANDLE, ctypes.POINTER(SERVICE_STATUS)]
+        advapi32.SetServiceStatus.restype = wintypes.BOOL
+
+        status_handle = [wintypes.HANDLE()]
+
+        def _set_state(state: int, accepted: int = 0, exit_code: int = 0) -> None:
             if not status_handle[0]:
                 return
             st = SERVICE_STATUS(
                 SERVICE_WIN32_OWN_PROCESS,
                 state,
-                SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN if state == SERVICE_RUNNING else 0,
+                accepted,
+                exit_code,
                 0,
                 0,
-                0,
-                0,
+                5000,
             )
             advapi32.SetServiceStatus(status_handle[0], ctypes.byref(st))
 
-        handler_type = ctypes.WINFUNCTYPE(None, ctypes.c_ulong)
-        main_type = ctypes.WINFUNCTYPE(None, ctypes.c_ulong, ctypes.POINTER(ctypes.c_wchar_p))
-
-        def _ctrl_handler(ctrl: int) -> None:
+        @HANDLER_EX_PROC
+        def _ctrl_handler(ctrl, _event_type, _event_data, _ctx):
             if ctrl in (SERVICE_CONTROL_STOP, SERVICE_CONTROL_SHUTDOWN):
                 _set_state(SERVICE_STOP_PENDING)
                 stop_ev.set()
+            return 0
 
-        handler_cb = handler_type(_ctrl_handler)
-
-        def _svc_main(_argc: int, _argv) -> None:
-            h = advapi32.RegisterServiceCtrlHandlerW(LANRELAY_SERVICE_NAME, handler_cb)
+        @SERVICE_MAIN_PROC
+        def _svc_main(_argc, _argv):
+            h = advapi32.RegisterServiceCtrlHandlerExW(LANRELAY_SERVICE_NAME, _ctrl_handler, None)
             status_handle[0] = h
-            _set_state(SERVICE_RUNNING)
-            while not stop_ev.is_set():
-                stop_ev.wait(5.0)
-            agent.stop()
-            _write_lanrelay_service_status({"running": False, "updated_at": time.time()})
+            _set_state(SERVICE_START_PENDING)
+            try:
+                _start_agent_and_tunnel()
+                _set_state(SERVICE_RUNNING, accepted=SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN)
+                while not stop_ev.is_set():
+                    stop_ev.wait(2.0)
+                    if not stop_ev.is_set():
+                        _reload_live_prefs()
+            except Exception:
+                _set_state(SERVICE_STOPPED, exit_code=1)
+                return
+            finally:
+                agent.stop()
+                _write_lanrelay_service_status({"running": False, "updated_at": time.time()})
             _set_state(SERVICE_STOPPED)
 
-        svc_main_cb = main_type(_svc_main)
-
-        class SERVICE_TABLE_ENTRYW(ctypes.Structure):
-            _fields_ = [("lpServiceName", ctypes.c_wchar_p), ("lpServiceProc", main_type)]
-
-        table = (SERVICE_TABLE_ENTRYW * 2)(
-            SERVICE_TABLE_ENTRYW(LANRELAY_SERVICE_NAME, svc_main_cb),
-            SERVICE_TABLE_ENTRYW(None, main_type()),
-        )
+        table = (SERVICE_TABLE_ENTRYW * 2)()
+        table[0].lpServiceName = LANRELAY_SERVICE_NAME
+        table[0].lpServiceProc = _svc_main
+        table[1].lpServiceName = None
+        table[1].lpServiceProc = ctypes.cast(0, SERVICE_MAIN_PROC)
         ok = advapi32.StartServiceCtrlDispatcherW(table)
         if ok:
             return 0
 
+    _start_agent_and_tunnel()
     try:
         while not stop_ev.is_set():
             stop_ev.wait(2.0)
+            if not stop_ev.is_set():
+                _reload_live_prefs()
     except KeyboardInterrupt:
         pass
     finally:

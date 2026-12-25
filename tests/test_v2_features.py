@@ -3017,6 +3017,93 @@ def test_startup_installer_dialog_smoke(tmp_path):
         assert saved.language == "en"
 
 
+def test_safe_replace_exe_handles_locked_target(tmp_path, monkeypatch):
+    import shutil
+    from landesk import installer
+
+    src = tmp_path / "new.exe"
+    dst = tmp_path / "LanDesk.exe"
+    src.write_bytes(b"NEW_BINARY")
+    dst.write_bytes(b"OLD_BINARY")
+
+    orig_copy2 = shutil.copy2
+    calls = {"n": 0}
+
+    def flaky_copy2(s, d, *args, **kwargs):
+        calls["n"] += 1
+        # Simulate target locked until it is renamed out of the way
+        if Path(d) == dst and dst.exists():
+            raise PermissionError(13, "File is locked by another process")
+        return orig_copy2(s, d, *args, **kwargs)
+
+    monkeypatch.setattr(installer.shutil, "copy2", flaky_copy2)
+    monkeypatch.setattr(installer, "_terminate_processes_using_exe", lambda _p: None)
+    monkeypatch.setattr(installer.time, "sleep", lambda _s: None)
+
+    installer.safe_replace_exe(src, dst, stop_services=())
+    assert dst.read_bytes() == b"NEW_BINARY"
+    backups = list(tmp_path.glob("LanDesk.exe.old.*"))
+    assert len(backups) == 1
+    assert backups[0].read_bytes() == b"OLD_BINARY"
+
+
+def test_lanrelay_runtime_prefs_and_service_delegation(tmp_path, monkeypatch):
+    import json
+    from landesk import lanrelay_service
+    from landesk.lanrelay import LanRelayAgent
+
+    prefs_path = tmp_path / "runtime_prefs.json"
+    assert lanrelay_service.write_lanrelay_runtime_prefs(is_gateway=True, prefs_path=prefs_path) is True
+    assert lanrelay_service.write_lanrelay_runtime_prefs(
+        firewall={"enabled": True, "default_in": "deny", "allow_icmp": False, "rules": [{"port": 3389}]},
+        prefs_path=prefs_path,
+    ) is True
+    data = json.loads(prefs_path.read_text(encoding="utf-8"))
+    assert data["is_gateway"] is True
+    assert data["firewall"]["default_in"] == "deny"
+    assert data["firewall"]["allow_icmp"] is False
+    assert data["firewall"]["rules"] == [{"port": 3389}]
+
+    # Verify delegated GUI agent NEVER calls register_device_key or opens UDP socket
+    monkeypatch.setattr(lanrelay_service, "is_lanrelay_service_active", lambda **kw: True)
+    monkeypatch.setattr(
+        lanrelay_service,
+        "read_lanrelay_service_status",
+        lambda: {
+            "running": True,
+            "virtual_ip": "100.121.175.133",
+            "tunnel_state": "active",
+            "nat_status": "Userspace NAT (TCP/UDP/ICMP)",
+            "groups": [{"id": "g1", "name": "HostNet"}],
+            "peers": [],
+            "vrf_routes": [],
+        },
+    )
+
+    box = SecretBox(tmp_path / "secret.key")
+    agent = LanRelayAgent(
+        device_id="679587108",
+        relay_url="https://127.0.0.1:1/relay.php",
+        token="tok",
+        secret_box=box,
+        key_file=tmp_path / "k.enc",
+        is_service_owner=False,
+        delegate_to_service=True,
+    )
+
+    def _forbid(*a, **kw):
+        raise AssertionError("Delegated GUI agent must NOT call register_device_key")
+
+    monkeypatch.setattr(agent.api, "register_device_key", _forbid)
+    agent._ensure_udp_stun()
+    assert agent._udp_sock is None
+    snap = agent.refresh_now()
+    assert snap.virtual_ip == "100.121.175.133"
+    assert snap.tunnel_state == "active"
+    assert snap.nat_status == "Userspace NAT (TCP/UDP/ICMP)"
+    assert snap.groups == [{"id": "g1", "name": "HostNet"}]
+
+
 
 
 

@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -17,7 +18,7 @@ from . import APP_NAME, __version__
 from .assets_util import get_asset_path
 from .autostart import AUTOSTART_MODES
 from .config import AppConfig, get_data_dir, get_service_data_dir, write_registry_device_id
-from .wts_sessions import SERVICE_NAME, is_service_installed, is_user_admin
+from .wts_sessions import SERVICE_NAME, is_service_installed, is_service_running, is_user_admin
 
 _UNINSTALL_KEY = rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{APP_NAME}"
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -341,6 +342,151 @@ def launch_elevated_install(
     return bool(res and int(res) > 32)
 
 
+def _terminate_processes_using_exe(target_exe: Path) -> None:
+    """Завершает сторонние процессы, запущенные из target_exe (не трогая текущий PID)."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        want = str(target_exe.resolve()).lower()
+    except OSError:
+        want = str(target_exe).lower()
+    my_pid = os.getpid()
+
+    TH32CS_SNAPPROCESS = 0x00000002
+    PROCESS_TERMINATE = 0x0001
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == INVALID_HANDLE_VALUE:
+        return
+    try:
+        pe = PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = kernel32.Process32FirstW(snap, ctypes.byref(pe))
+        while ok:
+            pid = int(pe.th32ProcessID)
+            if pid and pid != my_pid:
+                h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, False, pid)
+                if h:
+                    try:
+                        buf_len = wintypes.DWORD(1024)
+                        buf = ctypes.create_unicode_buffer(1024)
+                        if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(buf_len)):
+                            proc_path = buf.value.lower()
+                            if proc_path == want:
+                                kernel32.TerminateProcess(h, 0)
+                    finally:
+                        kernel32.CloseHandle(h)
+            ok = kernel32.Process32NextW(snap, ctypes.byref(pe))
+    finally:
+        kernel32.CloseHandle(snap)
+
+
+def safe_replace_exe(src_exe: Path, target_exe: Path, *, stop_services: tuple[str, ...] = ()) -> None:
+    """Надёжно заменяет target_exe даже если файл занят запущенным GUI или службой Windows."""
+    try:
+        if src_exe.resolve() == target_exe.resolve():
+            return
+    except OSError:
+        pass
+
+    target_exe.parent.mkdir(parents=True, exist_ok=True)
+    # Чистим старые .old файлы (лучшее усилие)
+    for stale in target_exe.parent.glob(f"{target_exe.name}.old*"):
+        try:
+            stale.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    if sys.platform == "win32" and target_exe.exists():
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        for svc in stop_services:
+            if not svc:
+                continue
+            try:
+                if is_service_installed(svc) and is_user_admin():
+                    subprocess.run(
+                        ["sc.exe", "stop", svc],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=creationflags,
+                    )
+                    for _ in range(7):
+                        if not is_service_running(svc):
+                            break
+                        time.sleep(0.5)
+            except Exception:
+                pass
+        _terminate_processes_using_exe(target_exe)
+        time.sleep(0.4)
+
+    last_err: Optional[Exception] = None
+    for _ in range(6):
+        try:
+            shutil.copy2(src_exe, target_exe)
+            return
+        except (PermissionError, OSError) as exc:
+            last_err = exc
+            time.sleep(0.35)
+
+    # Fallback: NTFS позволяет переименовать запущенный .exe и положить новый рядом
+    if target_exe.exists():
+        backup = target_exe.with_name(f"{target_exe.name}.old.{int(time.time())}")
+        try:
+            target_exe.rename(backup)
+            shutil.copy2(src_exe, target_exe)
+            if sys.platform == "win32":
+                try:
+                    import ctypes
+                    from ctypes import wintypes
+
+                    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                    kernel32.MoveFileExW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+                    kernel32.MoveFileExW.restype = wintypes.BOOL
+                    kernel32.MoveFileExW(str(backup), None, 0x4)  # MOVEFILE_DELAY_UNTIL_REBOOT
+                except Exception:
+                    pass
+            return
+        except Exception as exc:
+            last_err = exc
+    if last_err is not None:
+        raise last_err
+
+
 def install_application(
     *,
     create_desktop: bool = True,
@@ -372,14 +518,13 @@ def install_application(
 
     if getattr(sys, "frozen", False):
         src_exe = Path(sys.executable).resolve()
-        if src_exe != target_exe.resolve():
-            shutil.copy2(src_exe, target_exe)
+        safe_replace_exe(src_exe, target_exe, stop_services=(SERVICE_NAME, "LanRelayService"))
         run_target = target_exe
         run_args = ""
     else:
         dev_exe = Path(__file__).resolve().parent.parent / "dist" / f"{APP_NAME}.exe"
         if dev_exe.exists():
-            shutil.copy2(dev_exe, target_exe)
+            safe_replace_exe(dev_exe, target_exe, stop_services=(SERVICE_NAME, "LanRelayService"))
             run_target = target_exe
             run_args = ""
         else:

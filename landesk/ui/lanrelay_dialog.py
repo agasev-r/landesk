@@ -17,8 +17,9 @@ from ..input_ctrl import set_clipboard_text
 from ..lanrelay import LanRelayError, LanRelaySnapshot
 from ..lanrelay_service import (
     elevate_install_vpn_service,
-    is_lanrelay_service_running,
+    is_lanrelay_service_active,
     read_lanrelay_service_status,
+    write_lanrelay_runtime_prefs,
 )
 from ..wts_sessions import is_user_admin
 from . import theme
@@ -196,6 +197,7 @@ class LanRelayDialog(ctk.CTkToplevel):
         self._app.config.lanrelay_fw_allow_icmp = bool(data["allow_icmp"])
         self._app.config.lanrelay_fw_rules = list(data["rules"])
         self._app.config.save()
+        write_lanrelay_runtime_prefs(firewall=data)
 
     def _copy_ip(self) -> None:
         vip = self._agent.snapshot().virtual_ip
@@ -207,6 +209,7 @@ class LanRelayDialog(ctk.CTkToplevel):
         val = bool(self.gw_var.get())
         self._app.config.lanrelay_is_gateway = val
         self._app.config.save()
+        write_lanrelay_runtime_prefs(is_gateway=val)
         self._agent.set_gateway(val)
 
     def _refresh_async(self) -> None:
@@ -234,7 +237,7 @@ class LanRelayDialog(ctk.CTkToplevel):
             ok_svc = False
             for _ in range(24):
                 time.sleep(0.5)
-                if is_lanrelay_service_running():
+                if is_lanrelay_service_active():
                     ok_svc = True
                     break
 
@@ -256,7 +259,7 @@ class LanRelayDialog(ctk.CTkToplevel):
         threading.Thread(target=_wait_svc, daemon=True).start()
 
     def _toggle_tunnel(self) -> None:
-        if is_lanrelay_service_running():
+        if is_lanrelay_service_active():
             svc = read_lanrelay_service_status() or {}
             if svc.get("virtual_ip"):
                 self.ip_lbl.configure(text=str(svc["virtual_ip"]))
@@ -340,12 +343,18 @@ class LanRelayDialog(ctk.CTkToplevel):
 
     def render_snapshot(self, snap: LanRelaySnapshot) -> None:
         self.ip_lbl.configure(text=snap.virtual_ip or t("lr_ip_pending"))
-        if snap.tunnel_state == "active":
+        if is_lanrelay_service_active():
+            label = t("lr_service_active")
+            if snap.nat_status:
+                label = f"{label} • {snap.nat_status}"
+            self.state_lbl.configure(text=label, text_color=theme.SUCCESS)
+            self.tunnel_btn.configure(text=t("lr_tunnel_on"), state="disabled", fg_color=theme.BTN_SECONDARY, text_color=theme.SUCCESS)
+        elif snap.tunnel_state == "active":
             self.state_lbl.configure(text=t("lr_tunnel_on"), text_color=theme.SUCCESS)
-            self.tunnel_btn.configure(text=t("lr_tunnel_stop"), fg_color=theme.DANGER, hover_color=theme.DANGER_HOVER)
+            self.tunnel_btn.configure(text=t("lr_tunnel_stop"), state="normal", fg_color=theme.DANGER, hover_color=theme.DANGER_HOVER, text_color="white")
         else:
             self.state_lbl.configure(text=t("lr_tunnel_off"), text_color=theme.TEXT_SECONDARY)
-            self.tunnel_btn.configure(text=t("lr_tunnel_start"), fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER)
+            self.tunnel_btn.configure(text=t("lr_tunnel_start"), state="normal", fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER, text_color="white")
 
         self.err_lbl.configure(text=snap.last_error or "")
         domains = ", ".join(snap.bypass_domains or ["*.hostnet.space"])
