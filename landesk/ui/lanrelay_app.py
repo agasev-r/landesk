@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import queue
+import sys
 import threading
+import time
 from pathlib import Path
 from tkinter import messagebox
 from typing import Callable, Dict, List, Optional
@@ -20,6 +22,7 @@ from ..lanrelay import LanRelayAgent, LanRelayError, LanRelaySnapshot
 from ..lanrelay_fw import LanRelayFirewall
 from ..lanrelay_service import (
     LANRELAY_APP_NAME,
+    elevate_install_vpn_service,
     elevate_lanrelay_install,
     get_lanrelay_all_users_dir,
     get_lanrelay_install_dir,
@@ -382,11 +385,61 @@ class LanRelayWindow(ctk.CTk):
             pass
         self._refresh_autostart_btn()
 
+    def _prompt_install_vpn_service(self) -> None:
+        self.config.save(self._config_path)
+        if not messagebox.askyesno(t("warning"), t("lr_uac_install_ask"), parent=self):
+            return
+        if not elevate_install_vpn_service(source_data_dir=self._data_dir, is_landesk_exe=False):
+            return
+        self.tunnel_btn.configure(state="disabled")
+        self.state_lbl.configure(text=t("lr_uac_installing"), text_color=theme.WARNING)
+
+        def _wait_svc() -> None:
+            ok_svc = False
+            for _ in range(24):
+                time.sleep(0.5)
+                if is_lanrelay_service_running():
+                    ok_svc = True
+                    break
+
+            def _ui() -> None:
+                if not self.winfo_exists():
+                    return
+                if ok_svc:
+                    svc = read_lanrelay_service_status() or {}
+                    if svc.get("virtual_ip"):
+                        self._lanrelay_ip = str(svc["virtual_ip"])
+                        self.ip_lbl.configure(text=self._lanrelay_ip)
+                    self.state_lbl.configure(text=t("lr_service_active"), text_color=theme.SUCCESS)
+                    messagebox.showinfo(t("ok"), t("lr_uac_service_ready"), parent=self)
+                else:
+                    self.tunnel_btn.configure(state="normal")
+                    self._render_snapshot(self.agent.snapshot())
+
+            self._enqueue_ui(_ui)
+
+        threading.Thread(target=_wait_svc, daemon=True).start()
+
     def _toggle_tunnel(self) -> None:
+        if is_lanrelay_service_running():
+            svc = read_lanrelay_service_status() or {}
+            if svc.get("virtual_ip"):
+                self._lanrelay_ip = str(svc["virtual_ip"])
+                self.ip_lbl.configure(text=self._lanrelay_ip)
+            self.state_lbl.configure(text=t("lr_service_active"), text_color=theme.SUCCESS)
+            self.tunnel_btn.configure(state="disabled")
+            messagebox.showinfo(t("ok"), t("lr_uac_service_ready"), parent=self)
+            return
+
         if self.agent.snapshot().tunnel_state == "active":
             self.agent.stop_tunnel()
             self._render_snapshot(self.agent.snapshot())
             return
+
+        if sys.platform == "win32" and not is_user_admin():
+            self._prompt_install_vpn_service()
+            return
+
         self.tunnel_btn.configure(state="disabled")
 
         def worker() -> None:
@@ -397,7 +450,7 @@ class LanRelayWindow(ctk.CTk):
                 self.tunnel_btn.configure(state="normal")
                 self._render_snapshot(snap)
                 if not ok and err and ("admin" in err.lower() or "access" in err.lower()):
-                    messagebox.showwarning(t("warning"), t("lr_admin_needed"), parent=self)
+                    self._prompt_install_vpn_service()
 
             self._enqueue_ui(ui)
 

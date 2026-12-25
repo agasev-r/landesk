@@ -19,6 +19,9 @@ def main() -> int:
     parser.add_argument("--uninstall", action="store_true", help="Uninstall LanDesk from this PC")
     parser.add_argument("--client-only", action="store_true", help="Run in client-only mode (no admin panel)")
     parser.add_argument("--service", action="store_true", help="Run as Windows Service (LanDeskService)")
+    parser.add_argument("--lanrelay-service", action="store_true", help="Run as Windows Service (LanRelayService)")
+    parser.add_argument("--install-vpn-service", action="store_true", help="Install LanRelayService once (UAC)")
+    parser.add_argument("--source-data", type=str, default="")
     parser.add_argument("--session-worker", action="store_true", help="Run isolated session desktop worker")
     parser.add_argument("--ipc-port", type=int, default=0)
     parser.add_argument("--ipc-token", type=str, default="")
@@ -36,6 +39,18 @@ def main() -> int:
 
     if args.service:
         return run_windows_service()
+
+    if args.lanrelay_service:
+        from landesk.lanrelay_service import run_lanrelay_service
+
+        return run_lanrelay_service()
+
+    if args.install_vpn_service:
+        from landesk.lanrelay_service import install_vpn_service_from_current_exe
+
+        src = Path(args.source_data) if args.source_data else None
+        install_vpn_service_from_current_exe(source_data_dir=src, is_landesk_exe=True)
+        return 0
 
     if args.session_worker:
         enable_dpi_awareness()

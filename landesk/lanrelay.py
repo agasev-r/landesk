@@ -23,6 +23,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from .config import SecretBox, get_data_dir
 from .fqdn_dns import DEFAULT_BYPASS_DOMAINS, FqdnDnsProxy, VrfRouterTable
 from .lanrelay_fw import LanRelayFirewall
+from .lanrelay_nat import UserspaceGatewayNat
 from .network import get_primary_local_ip
 from .relay import _create_ssl_context
 from .wintun_drv import (
@@ -257,11 +258,12 @@ class LanRelayAgent:
         udp_port: int = 5981,
         is_gateway: bool = False,
         firewall: Optional[LanRelayFirewall] = None,
+        key_file: Optional[Path] = None,
         on_update: Optional[Callable[[LanRelaySnapshot], None]] = None,
     ) -> None:
         self.device_id = "".join(ch for ch in device_id if ch.isdigit())
         self.api = LanRelayApiClient(relay_url, token)
-        self.crypto = PeerCrypto.load_or_create(secret_box)
+        self.crypto = PeerCrypto.load_or_create(secret_box, key_file=key_file)
         self.udp_host = udp_host or "relay.hostnet.space"
         self.udp_port = int(udp_port or 5981)
         self.is_gateway = bool(is_gateway)
@@ -277,6 +279,7 @@ class LanRelayAgent:
         self._udp_addr: Optional[Tuple[str, int]] = None
         self._adapter: Optional[WintunAdapter] = None
         self._dns_proxy: Optional[FqdnDnsProxy] = None
+        self._gateway_nat: Optional[UserspaceGatewayNat] = None
         self._phys_if: Optional[int] = None
         self._applied_routes: List[Tuple[str, str]] = []
         self._peer_pub_by_ip: Dict[str, str] = {}
@@ -325,20 +328,47 @@ class LanRelayAgent:
             self._poll_thread.join(timeout=2.0)
         self._poll_thread = None
 
+    def _send_packet_to_peer(self, peer_vip: str, ipv4_pkt: bytes) -> None:
+        """Шифрует готовый IPv4-пакет и отправляет его пиру через UDP-плоскость."""
+        with self._lock:
+            my_vip = self._snap.virtual_ip
+            peer_pub = self._peer_pub_by_ip.get(peer_vip)
+            sock = self._udp_sock
+            addr = self._udp_addr
+        if not my_vip or not peer_pub or not sock or not addr:
+            return
+        try:
+            enc = self.crypto.encrypt_for_peer(peer_pub, ipv4_pkt)
+            hdr = UDP_MAGIC + bytes([UDP_TYPE_RELAY]) + socket.inet_aton(my_vip) + socket.inet_aton(peer_vip)
+            sock.sendto(hdr + enc, addr)
+        except Exception:
+            pass
+
+    def _ensure_gateway_nat(self) -> str:
+        if self.is_gateway:
+            if self._gateway_nat is None:
+                nat = UserspaceGatewayNat(
+                    send_to_peer=self._send_packet_to_peer,
+                    phys_if_index=self._phys_if,
+                )
+                nat.start()
+                self._gateway_nat = nat
+            return "Userspace NAT (TCP/UDP/ICMP)"
+        if self._gateway_nat is not None:
+            try:
+                self._gateway_nat.stop()
+            except Exception:
+                pass
+            self._gateway_nat = None
+        return ""
+
     def set_gateway(self, enabled: bool) -> None:
         self.is_gateway = bool(enabled)
-        if self.is_gateway and self._adapter is not None and self._adapter.is_active:
-            adapter_name = self._adapter.name
-            phys_if = self._phys_if
-
-            def _enable_nat() -> None:
-                _ok, msg = configure_gateway_nat(adapter_name, phys_if)
-                with self._lock:
-                    self._snap.nat_status = msg
-                self.refresh_now()
-
-            threading.Thread(target=_enable_nat, daemon=True).start()
-            return
+        if self._adapter is not None and self._adapter.is_active:
+            nat_msg = self._ensure_gateway_nat()
+            with self._lock:
+                self._snap.nat_status = nat_msg
+            self._emit()
         threading.Thread(target=self.refresh_now, daemon=True).start()
 
     def refresh_now(self) -> LanRelaySnapshot:
@@ -501,9 +531,7 @@ class LanRelayAgent:
                 except OSError:
                     dns_proxy = None
 
-            nat_msg = ""
-            if self.is_gateway:
-                _nat_ok, nat_msg = configure_gateway_nat(adapter.name, self._phys_if)
+            nat_msg = self._ensure_gateway_nat()
 
             self._tunnel_stop.clear()
             self._adapter = adapter
@@ -531,6 +559,12 @@ class LanRelayAgent:
 
     def stop_tunnel(self) -> None:
         self._tunnel_stop.set()
+        if self._gateway_nat is not None:
+            try:
+                self._gateway_nat.stop()
+            except Exception:
+                pass
+            self._gateway_nat = None
         if self._dns_proxy:
             self._dns_proxy.stop()
             self._dns_proxy = None
@@ -620,7 +654,11 @@ class LanRelayAgent:
                     continue
                 inner_dst = socket.inet_ntoa(plain[16:20])
                 is_transit_req = self.is_gateway and bool(my_vip) and (inner_dst != my_vip)
-                if not is_transit_req and not self.firewall.check_packet(plain, "in"):
+                if is_transit_req:
+                    if self._gateway_nat is not None:
+                        self._gateway_nat.handle_packet(src_ip, plain)
+                    continue
+                if not self.firewall.check_packet(plain, "in"):
                     continue
                 self._adapter.write_packet(plain)
             except Exception:

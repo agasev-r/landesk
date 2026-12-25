@@ -8,6 +8,7 @@ import sys
 from landesk.capture import enable_dpi_awareness
 from landesk.lanrelay_service import (
     install_lanrelay_application,
+    install_vpn_service_from_current_exe,
     run_lanrelay_service,
     uninstall_lanrelay_application,
 )
@@ -19,6 +20,8 @@ def main() -> int:
     parser.add_argument("--minimized", action="store_true")
     parser.add_argument("--mini", action="store_true")
     parser.add_argument("--service", action="store_true", help="Run as Windows Service (LanRelayService)")
+    parser.add_argument("--install-vpn-service", action="store_true", help="Install LanRelayService once (UAC)")
+    parser.add_argument("--source-data", type=str, default="")
     parser.add_argument("--install-all-users", action="store_true")
     parser.add_argument("--install-service", action="store_true")
     parser.add_argument("--uninstall", action="store_true")
@@ -30,6 +33,13 @@ def main() -> int:
 
     if args.service:
         return run_lanrelay_service()
+
+    if args.install_vpn_service:
+        from pathlib import Path
+
+        src = Path(args.source_data) if args.source_data else None
+        install_vpn_service_from_current_exe(source_data_dir=src, is_landesk_exe=False)
+        return 0
 
     if args.install_service or args.install_all_users:
         install_lanrelay_application(

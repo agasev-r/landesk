@@ -2733,17 +2733,20 @@ def test_lanrelay_gateway_transit_header_and_strict_fw(tmp_path: Path):
     decrypted = peer.decrypt_from_peer(gw.crypto.public_key_b64(), raw_frame[13:])
     assert decrypted == reply_pkt
 
-    # 2. Inbound transit request (src=100.71.74.204 -> dst=1.1.1.1): MUST bypass gateway local stealth FW
-    written = []
+    # 2. Inbound transit request (src=100.71.74.204 -> dst=1.1.1.1): MUST bypass gateway local stealth FW and route to UserspaceGatewayNat
+    routed_to_nat = []
+
+    class _FakeNat:
+        def handle_packet(self, src_ip, pkt):
+            routed_to_nat.append((src_ip, pkt))
+            gw._tunnel_stop.set()
 
     class _FakeAdapterRx:
         def __init__(self):
             self.is_active = True
 
-        def write_packet(self, pkt):
-            written.append(pkt)
-            gw._tunnel_stop.set()
-            return True
+        def write_packet(self, _pkt):
+            raise AssertionError("Transit packet must go to UserspaceGatewayNat, not Wintun")
 
     req_pkt = _make_tcp_pkt(peer_vip, "1.1.1.1", 55123, 443)
     enc_req = peer.encrypt_for_peer(gw.crypto.public_key_b64(), req_pkt)
@@ -2760,12 +2763,151 @@ def test_lanrelay_gateway_transit_header_and_strict_fw(tmp_path: Path):
             self._done = True
             return self._frame, ("127.0.0.1", 5981)
 
+    gw._gateway_nat = _FakeNat()
     gw._udp_sock = _FakeSockRx(in_frame)
     gw._adapter = _FakeAdapterRx()
     gw._tunnel_stop.clear()
     gw._udp_to_tun_loop()
 
-    assert written == [req_pkt]
+    assert routed_to_nat == [(peer_vip, req_pkt)]
+
+
+def test_userspace_gateway_nat_udp_and_tcp(tmp_path: Path):
+    """Перевіряє роботу UserspaceGatewayNat (UDP echo + повний TCP HTTP handshake/data) та міграцію ключа у службу."""
+    import queue as _q
+    import socket as _sock
+    import struct as _st
+    import threading as _th
+    from landesk.config import AppConfig, SecretBox
+    from landesk.lanrelay import PeerCrypto
+    from landesk.lanrelay_nat import (
+        TCP_ACK,
+        TCP_FIN,
+        TCP_PSH,
+        TCP_SYN,
+        UserspaceGatewayNat,
+        _checksum16,
+        build_ipv4_tcp_packet,
+        build_ipv4_udp_packet,
+    )
+    from landesk.lanrelay_service import sync_user_config_to_service_dir
+
+    # 1. Local UDP echo server
+    udp_srv = _sock.socket(_sock.AF_INET, _sock.SOCK_DGRAM)
+    udp_srv.bind(("127.0.0.1", 0))
+    udp_port = udp_srv.getsockname()[1]
+    udp_stop = _th.Event()
+
+    def _udp_echo():
+        udp_srv.settimeout(0.2)
+        while not udp_stop.is_set():
+            try:
+                data, addr = udp_srv.recvfrom(4096)
+                udp_srv.sendto(b"ECHO:" + data, addr)
+            except _sock.timeout:
+                continue
+            except OSError:
+                break
+
+    # 2. Local TCP HTTP server
+    tcp_srv = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+    tcp_srv.bind(("127.0.0.1", 0))
+    tcp_srv.listen(4)
+    tcp_port = tcp_srv.getsockname()[1]
+    tcp_stop = _th.Event()
+
+    def _tcp_http():
+        tcp_srv.settimeout(0.2)
+        while not tcp_stop.is_set():
+            try:
+                conn, _ = tcp_srv.accept()
+            except _sock.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                _ = conn.recv(1024)
+                conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nHELLO")
+            finally:
+                conn.close()
+
+    t_u = _th.Thread(target=_udp_echo, daemon=True)
+    t_t = _th.Thread(target=_tcp_http, daemon=True)
+    t_u.start()
+    t_t.start()
+
+    rx_q: "_q.Queue[tuple]" = _q.Queue()
+    nat = UserspaceGatewayNat(lambda peer_vip, pkt: rx_q.put((peer_vip, pkt)), allow_loopback_for_test=True)
+    nat.start()
+    try:
+        peer_vip = "100.71.74.204"
+        # UDP test
+        q_pkt = build_ipv4_udp_packet(peer_vip, 40001, "127.0.0.1", udp_port, b"dns-ping")
+        nat.handle_packet(peer_vip, q_pkt)
+        rp_vip, rp_pkt = rx_q.get(timeout=3.0)
+        assert rp_vip == peer_vip
+        assert _checksum16(rp_pkt[:20]) == 0
+        assert rp_pkt[9] == 17
+        assert rp_pkt[28:] == b"ECHO:dns-ping"
+
+        # TCP test: SYN -> SYN+ACK (MSS 1340) -> ACK + PSH GET -> HTTP 200 HELLO -> FIN
+        isn = 1000
+        nat.handle_packet(peer_vip, build_ipv4_tcp_packet(peer_vip, 50001, "127.0.0.1", tcp_port, isn, 0, TCP_SYN))
+        _, synack = rx_q.get(timeout=3.0)
+        assert _checksum16(synack[:20]) == 0
+        assert synack[9] == 6
+        s_sport, s_dport, s_seq, s_ack, s_off, s_flags, _ = _st.unpack("!HHIIBBH", synack[20:36])
+        assert s_sport == tcp_port and s_dport == 50001
+        assert (s_flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK)
+        assert s_ack == isn + 1
+        assert ((s_off >> 4) * 4) == 24  # 20B header + 4B MSS option
+
+        req = b"GET / HTTP/1.0\r\n\r\n"
+        nat.handle_packet(peer_vip, build_ipv4_tcp_packet(peer_vip, 50001, "127.0.0.1", tcp_port, isn + 1, s_seq + 1, TCP_ACK))
+        nat.handle_packet(peer_vip, build_ipv4_tcp_packet(peer_vip, 50001, "127.0.0.1", tcp_port, isn + 1, s_seq + 1, TCP_PSH | TCP_ACK, payload=req))
+
+        collected = bytearray()
+        remote_seq = s_seq + 1
+        deadline = 3.0
+        while deadline > 0 and b"HELLO" not in collected:
+            _, tp = rx_q.get(timeout=3.0)
+            hdr_len = ((tp[32] >> 4) & 0x0F) * 4
+            p_seq = _st.unpack("!I", tp[24:28])[0]
+            p_flags = tp[33]
+            body = tp[20 + hdr_len :]
+            if body:
+                collected.extend(body)
+                remote_seq = p_seq + len(body)
+                nat.handle_packet(peer_vip, build_ipv4_tcp_packet(peer_vip, 50001, "127.0.0.1", tcp_port, isn + 1 + len(req), remote_seq, TCP_ACK))
+            if p_flags & TCP_FIN:
+                break
+        assert b"HTTP/1.0 200 OK" in collected and b"HELLO" in collected
+        nat.handle_packet(peer_vip, build_ipv4_tcp_packet(peer_vip, 50001, "127.0.0.1", tcp_port, isn + 1 + len(req), remote_seq, TCP_FIN | TCP_ACK))
+    finally:
+        nat.stop()
+        udp_stop.set()
+        tcp_stop.set()
+        udp_srv.close()
+        tcp_srv.close()
+
+    # 3. Verify 1-time config + X25519 key migration to service dir
+    src_dir = tmp_path / "user_data"
+    svc_dir = tmp_path / "svc_data"
+    src_dir.mkdir()
+    src_box = SecretBox(src_dir / "secret.key")
+    cfg = AppConfig(relay_room_id="679587108", lanrelay_is_gateway=True, lanrelay_fw_default_in="deny")
+    cfg.save(src_dir / "config.json")
+    orig_crypto = PeerCrypto.load_or_create(src_box, key_file=src_dir / "lanrelay_key.enc")
+
+    sync_user_config_to_service_dir(source_data_dir=src_dir, service_data_dir=svc_dir)
+    svc_cfg = AppConfig.load(svc_dir / "config.json")
+    svc_box = SecretBox(svc_dir / "secret.key", machine_scope=True)
+    svc_crypto = PeerCrypto.load_or_create(svc_box, key_file=svc_dir / "lanrelay_key.enc")
+    assert svc_cfg.relay_room_id == "679587108"
+    assert svc_cfg.lanrelay_is_gateway is True
+    assert svc_cfg.lanrelay_fw_default_in == "deny"
+    assert svc_crypto.public_key_b64() == orig_crypto.public_key_b64()
+
 
 
 

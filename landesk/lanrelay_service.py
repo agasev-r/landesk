@@ -136,13 +136,100 @@ def elevate_lanrelay_install(
     return int(rc) > 32
 
 
-def install_lanrelay_service(exe_path: Path) -> None:
+def sync_user_config_to_service_dir(
+    source_data_dir: Optional[Path] = None,
+    service_data_dir: Optional[Path] = None,
+) -> None:
+    """Копирует настройки LanRelay и X25519-ключ пользователя в каталог службы (1 раз, чтобы сохранить IP и группы)."""
+    src_dir = Path(source_data_dir) if source_data_dir is not None else get_data_dir()
+    svc_dir = Path(service_data_dir) if service_data_dir is not None else get_lanrelay_service_data_dir()
+    svc_dir.mkdir(parents=True, exist_ok=True)
+    if src_dir.resolve() == svc_dir.resolve():
+        return
+
+    src_cfg_path = src_dir / "config.json"
+    svc_cfg_path = svc_dir / "config.json"
+    svc_box = SecretBox(svc_dir / "secret.key", machine_scope=True)
+    svc_cfg = AppConfig.load(svc_cfg_path, use_hardware_id=True)
+
+    if src_cfg_path.is_file():
+        try:
+            src_cfg = AppConfig.load(src_cfg_path, use_hardware_id=True)
+            if src_cfg.relay_room_id:
+                svc_cfg.relay_room_id = src_cfg.relay_room_id
+            if src_cfg.relay_url:
+                svc_cfg.relay_url = src_cfg.relay_url
+            svc_cfg.lanrelay_udp_host = src_cfg.lanrelay_udp_host
+            svc_cfg.lanrelay_udp_port = src_cfg.lanrelay_udp_port
+            svc_cfg.lanrelay_is_gateway = bool(src_cfg.lanrelay_is_gateway)
+            svc_cfg.lanrelay_fw_enabled = bool(src_cfg.lanrelay_fw_enabled)
+            svc_cfg.lanrelay_fw_default_in = src_cfg.lanrelay_fw_default_in
+            svc_cfg.lanrelay_fw_allow_icmp = bool(src_cfg.lanrelay_fw_allow_icmp)
+            svc_cfg.lanrelay_fw_rules = list(src_cfg.lanrelay_fw_rules)
+            svc_cfg.lanrelay_enabled = True
+            svc_cfg.language = src_cfg.language
+            src_key_file = src_dir / "secret.key"
+            if src_key_file.is_file():
+                src_box = SecretBox(src_key_file)
+                tok = src_cfg.get_relay_token(src_box)
+                if tok:
+                    svc_cfg.set_relay_token(tok, svc_box)
+        except Exception:
+            pass
+    svc_cfg.save(svc_cfg_path)
+    if svc_cfg.relay_room_id:
+        write_registry_device_id(svc_cfg.relay_room_id)
+
+    # Перешифровываем X25519-ключ пользователя под машинный ключ службы
+    src_lr_key = src_dir / "lanrelay_key.enc"
+    svc_lr_key = svc_dir / "lanrelay_key.enc"
+    src_secret_key = src_dir / "secret.key"
+    if src_lr_key.is_file() and src_secret_key.is_file():
+        try:
+            src_box = SecretBox(src_secret_key)
+            raw_priv = src_box.decrypt_bytes(src_lr_key.read_bytes())
+            if len(raw_priv) == 32:
+                svc_lr_key.write_bytes(svc_box.encrypt_bytes(raw_priv))
+        except Exception:
+            pass
+
+
+def elevate_install_vpn_service(
+    *,
+    source_data_dir: Optional[Path] = None,
+    is_landesk_exe: bool = False,
+) -> bool:
+    """Один раз запрашивает UAC для установки постоянной службы LanRelayService (дальше VPN работает без запросов)."""
+    if sys.platform != "win32":
+        return False
+    src_dir = Path(source_data_dir) if source_data_dir is not None else get_data_dir()
+    args = ["--install-vpn-service", "--source-data", f'"{src_dir}"']
+    if getattr(sys, "frozen", False):
+        exe = sys.executable
+        params = " ".join(args)
+    else:
+        exe = sys.executable
+        script_name = "main.py" if is_landesk_exe else "lanrelay_main.py"
+        script = str(Path(__file__).resolve().parent.parent / script_name)
+        params = f'"{script}" ' + " ".join(args)
+    rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, None, 1)
+    return int(rc) > 32
+
+
+def install_lanrelay_service(
+    exe_path: Path,
+    *,
+    service_arg: str = "--service",
+    source_data_dir: Optional[Path] = None,
+) -> None:
     if sys.platform != "win32":
         raise OSError("Windows Service supported on Windows only")
     svc_dir = get_lanrelay_service_data_dir()
     svc_dir.mkdir(parents=True, exist_ok=True)
     _grant_service_status_read_acl(svc_dir)
-    bin_path = f'"{exe_path}" --service'
+    if source_data_dir is not None:
+        sync_user_config_to_service_dir(source_data_dir, svc_dir)
+    bin_path = f'"{exe_path}" {service_arg}'
     if is_lanrelay_service_installed():
         subprocess.run(["sc", "stop", LANRELAY_SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_CREATE_NO_WINDOW)
         time.sleep(1.0)
@@ -158,6 +245,31 @@ def install_lanrelay_service(exe_path: Path) -> None:
     subprocess.run(["sc", "description", LANRELAY_SERVICE_NAME, _LANRELAY_DESCRIPTION], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_CREATE_NO_WINDOW)
     subprocess.run(["sc", "failure", LANRELAY_SERVICE_NAME, "reset=", "86400", "actions=", "restart/5000/restart/10000/restart/30000"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_CREATE_NO_WINDOW)
     subprocess.run(["sc", "start", LANRELAY_SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_CREATE_NO_WINDOW)
+
+
+def install_vpn_service_from_current_exe(
+    *,
+    source_data_dir: Optional[Path] = None,
+    is_landesk_exe: bool = False,
+) -> Path:
+    """Копирует текущий exe в Program Files\\LanRelay (при необходимости), переносит конфиг и запускает службу."""
+    target_dir = get_lanrelay_all_users_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    exe_name = "LanDesk.exe" if is_landesk_exe else f"{LANRELAY_APP_NAME}.exe"
+    target_exe = target_dir / exe_name
+    if getattr(sys, "frozen", False):
+        src_exe = Path(sys.executable).resolve()
+        if src_exe != target_exe.resolve():
+            shutil.copy2(src_exe, target_exe)
+    else:
+        target_exe = Path(sys.executable).resolve()
+    try:
+        _grant_service_status_read_acl(target_dir)
+    except Exception:
+        pass
+    svc_arg = "--lanrelay-service" if is_landesk_exe else "--service"
+    install_lanrelay_service(target_exe, service_arg=svc_arg, source_data_dir=source_data_dir)
+    return target_exe
 
 
 def install_lanrelay_application(
@@ -274,6 +386,7 @@ def run_lanrelay_service() -> int:
                 "peers": snap.peers,
                 "vrf_routes": snap.vrf_routes,
                 "bypass_domains": snap.bypass_domains,
+                "nat_status": snap.nat_status,
                 "fw_stats": snap.fw_stats,
                 "updated_at": time.time(),
             }
@@ -288,6 +401,7 @@ def run_lanrelay_service() -> int:
         udp_port=cfg.lanrelay_udp_port,
         is_gateway=cfg.lanrelay_is_gateway,
         firewall=fw,
+        key_file=svc_dir / "lanrelay_key.enc",
         on_update=_on_update,
     )
     agent.start()
