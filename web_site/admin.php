@@ -106,9 +106,26 @@ endif;
 $curAdminId = (int)($_SESSION['ld_admin_id'] ?? 0);
 $curAdminUser = (string)($_SESSION['ld_admin_user'] ?? 'admin');
 $tab = (string)($_GET['tab'] ?? 'devices');
-if (!in_array($tab, ['devices', 'history', 'users', 'admins', 'settings'], true)) {
+if (!in_array($tab, ['devices', 'lanrelay', 'history', 'users', 'admins', 'settings'], true)) {
     $tab = 'devices';
 }
+
+$extBase = ld_external_relay_base($cfg);
+$adminRelayCall = static function (string $method, string $path, ?array $payload = null) use ($extBase, $relaySecret): array {
+    if ($extBase === '' || $relaySecret === '') {
+        throw new RuntimeException('Зовнішній сервер Relay / LanRelay не налаштовано.');
+    }
+    $body = $payload !== null ? (string)json_encode($payload) : null;
+    $resp = ld_external_relay_http($extBase, $relaySecret, $method, $path, $body, 4.5, 'application/json');
+    $data = json_decode((string)$resp['body'], true);
+    if ($resp['status'] === 0 || !is_array($data)) {
+        throw new RuntimeException('Немає зв\'язку з сервером Relay / LanRelay (' . $extBase . ').');
+    }
+    if ($resp['status'] >= 400 || empty($data['ok'])) {
+        throw new RuntimeException((string)($data['error'] ?? ('HTTP ' . $resp['status'])));
+    }
+    return $data;
+};
 
 // Періодично очищаємо історію старшу за 30 днів
 ld_prune_old_connection_logs($pdo, 30);
@@ -268,6 +285,136 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     throw new RuntimeException($smtpErr ?: 'Не вдалося надіслати лист.');
                 }
                 $flash = "Тестовий лист успішно надіслано на {$to}.";
+            // --- Налаштування зовнішнього Relay / LanRelay ---
+            } elseif ($act === 'save_relay_settings') {
+                $tab = 'settings';
+                $rawUrl = trim((string)($_POST['external_relay_url'] ?? ''));
+                if ($rawUrl !== '') {
+                    if (!preg_match('#^https?://#i', $rawUrl)) {
+                        $rawUrl = 'https://' . $rawUrl;
+                    }
+                    $rawUrl = preg_replace('#/relay\.php$#i', '', rtrim($rawUrl, '/')) ?? rtrim($rawUrl, '/');
+                    $rawUrl = rtrim($rawUrl, '/');
+                }
+                $cfg['external_relay_url'] = $rawUrl;
+                if (!ld_save_config($cfg)) {
+                    throw new RuntimeException('Не вдалося зберегти storage/config.php.');
+                }
+                $extBase = ld_external_relay_base($cfg);
+                $flash = $rawUrl !== ''
+                    ? "Адресу Relay / LanRelay оновлено: {$rawUrl}"
+                    : 'Зовнішній Relay URL очищено (використовується автовизначення / локальний режим).';
+            // --- Керування LanRelay, IP-пулом та VRF ---
+            } elseif ($act === 'admin_lr_set_ip') {
+                $tab = 'lanrelay';
+                $devId = preg_replace('/\D+/', '', (string)($_POST['device_id'] ?? '')) ?? '';
+                $vip = trim((string)($_POST['virtual_ip'] ?? 'auto'));
+                if (strlen($devId) !== 9) {
+                    throw new RuntimeException('Некоректний 9-значний ID пристрою.');
+                }
+                $res = $adminRelayCall('POST', "/lanrelay/device/{$devId}/ip", ['virtual_ip' => $vip !== '' ? $vip : 'auto']);
+                $assigned = (string)($res['device']['virtual_ip'] ?? '');
+                $flash = 'Для ' . ld_format_id($devId) . " призначено LanRelay IP: {$assigned}";
+            } elseif ($act === 'admin_lr_create_group') {
+                $tab = 'lanrelay';
+                $gName = trim((string)($_POST['name'] ?? ''));
+                $gOwner = trim((string)($_POST['owner'] ?? '')) ?: $curAdminUser;
+                $gMode = ((string)($_POST['mode'] ?? 'mesh')) === 'admin_only' ? 'admin_only' : 'mesh';
+                if ($gName === '') {
+                    throw new RuntimeException('Вкажіть назву мережі.');
+                }
+                $adminRelayCall('POST', '/lanrelay/groups', ['name' => $gName, 'owner' => $gOwner, 'mode' => $gMode]);
+                $flash = "Мережу «{$gName}» створено (власник: {$gOwner}).";
+            } elseif ($act === 'admin_lr_update_group') {
+                $tab = 'lanrelay';
+                $gid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['group_id'] ?? '')) ?? '';
+                $gName = trim((string)($_POST['name'] ?? ''));
+                $gMode = ((string)($_POST['mode'] ?? 'mesh')) === 'admin_only' ? 'admin_only' : 'mesh';
+                $adminRelayCall('PUT', "/lanrelay/groups/{$gid}", ['name' => $gName, 'mode' => $gMode]);
+                $flash = 'Налаштування мережі оновлено.';
+            } elseif ($act === 'admin_lr_delete_group') {
+                $tab = 'lanrelay';
+                $gid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['group_id'] ?? '')) ?? '';
+                $adminRelayCall('DELETE', "/lanrelay/groups/{$gid}");
+                $flash = 'Мережу видалено.';
+            } elseif ($act === 'admin_lr_regen_code') {
+                $tab = 'lanrelay';
+                $gid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['group_id'] ?? '')) ?? '';
+                $res = $adminRelayCall('POST', "/lanrelay/groups/{$gid}/regenerate-code", []);
+                $newCode = (string)($res['group']['join_code'] ?? '');
+                $flash = "Новий код запрошення: {$newCode}";
+            } elseif ($act === 'admin_lr_join_device') {
+                $tab = 'lanrelay';
+                $devId = preg_replace('/\D+/', '', (string)($_POST['device_id'] ?? '')) ?? '';
+                $joinCode = strtoupper(trim((string)($_POST['join_code'] ?? '')));
+                $role = ((string)($_POST['role'] ?? 'member')) === 'admin' ? 'admin' : 'member';
+                if (strlen($devId) !== 9 || $joinCode === '') {
+                    throw new RuntimeException('Вкажіть 9-значний ID та код запрошення.');
+                }
+                $res = $adminRelayCall('POST', '/lanrelay/join', ['device_id' => $devId, 'join_code' => $joinCode, 'role' => $role]);
+                $assigned = (string)($res['device']['virtual_ip'] ?? '');
+                $flash = 'Пристрій ' . ld_format_id($devId) . ' додано до мережі' . ($assigned !== '' ? " (IP: {$assigned})." : '.');
+            } elseif ($act === 'admin_lr_member_role') {
+                $tab = 'lanrelay';
+                $gid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['group_id'] ?? '')) ?? '';
+                $devId = preg_replace('/\D+/', '', (string)($_POST['device_id'] ?? '')) ?? '';
+                $role = ((string)($_POST['role'] ?? 'member')) === 'admin' ? 'admin' : 'member';
+                $adminRelayCall('POST', "/lanrelay/groups/{$gid}/member-role", ['device_id' => $devId, 'role' => $role]);
+                $flash = 'Роль учасника оновлено.';
+            } elseif ($act === 'admin_lr_kick_member') {
+                $tab = 'lanrelay';
+                $gid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['group_id'] ?? '')) ?? '';
+                $devId = preg_replace('/\D+/', '', (string)($_POST['device_id'] ?? '')) ?? '';
+                $adminRelayCall('POST', '/lanrelay/leave', ['group_id' => $gid, 'device_id' => $devId]);
+                $flash = 'Пристрій видалено з мережі.';
+            } elseif ($act === 'admin_lr_save_routes') {
+                $tab = 'lanrelay';
+                $gid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['group_id'] ?? '')) ?? '';
+                $rawJson = (string)($_POST['routes_json'] ?? '[]');
+                $decoded = json_decode($rawJson, true);
+                if (!is_array($decoded)) {
+                    throw new RuntimeException('Некоректний формат маршрутів.');
+                }
+                $clean = [];
+                foreach ($decoded as $rt) {
+                    if (!is_array($rt)) continue;
+                    $kind = strtolower(trim((string)($rt['kind'] ?? '')));
+                    if (!in_array($kind, ['domain', 'subnet', 'exit'], true)) continue;
+                    $target = trim((string)($rt['target'] ?? ''));
+                    if ($kind === 'exit' && $target === '') $target = '0.0.0.0/0';
+                    if ($target === '') continue;
+                    $clean[] = [
+                        'id' => (string)($rt['id'] ?? ''),
+                        'kind' => $kind,
+                        'target' => $target,
+                        'primary_device_id' => preg_replace('/\D+/', '', (string)($rt['primary_device_id'] ?? '')) ?? '',
+                        'backup_device_id' => preg_replace('/\D+/', '', (string)($rt['backup_device_id'] ?? '')) ?? '',
+                        'enabled' => !isset($rt['enabled']) || (bool)$rt['enabled'],
+                    ];
+                }
+                $op = (string)($_POST['route_op'] ?? '');
+                if ($op === 'add') {
+                    $newKind = strtolower(trim((string)($_POST['new_kind'] ?? 'domain')));
+                    $newTarget = trim((string)($_POST['new_target'] ?? ''));
+                    if ($newKind === 'exit' && $newTarget === '') $newTarget = '0.0.0.0/0';
+                    $newPrimary = preg_replace('/\D+/', '', (string)($_POST['new_primary'] ?? '')) ?? '';
+                    $newBackup = preg_replace('/\D+/', '', (string)($_POST['new_backup'] ?? '')) ?? '';
+                    if ($newTarget !== '' && $newPrimary !== '') {
+                        $clean[] = [
+                            'id' => bin2hex(random_bytes(4)),
+                            'kind' => in_array($newKind, ['domain', 'subnet', 'exit'], true) ? $newKind : 'domain',
+                            'target' => $newTarget,
+                            'primary_device_id' => $newPrimary,
+                            'backup_device_id' => $newBackup,
+                            'enabled' => true,
+                        ];
+                    }
+                } elseif ($op === 'delete') {
+                    $delId = (string)($_POST['route_id'] ?? '');
+                    $clean = array_values(array_filter($clean, static fn(array $r): bool => (string)($r['id'] ?? '') !== $delId));
+                }
+                $adminRelayCall('PUT', "/lanrelay/groups/{$gid}/routes", ['routes' => $clean]);
+                $flash = 'Маршрути VRF збережено.';
             }
         } catch (Throwable $e) {
             $flash = 'Помилка: ' . $e->getMessage();
@@ -278,6 +425,49 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 // Збір статистики (синхронізація із зовнішнім Go-релеєм, якщо увімкнений)
 ld_sync_external_devices($pdo, $cfg);
+$extDevicesList = [];
+$virtualIpMap = [];
+$relayStats = null;
+$allLrGroups = [];
+$lrAdminError = '';
+if ($extBase !== '' && $relaySecret !== '') {
+    $dResp = ld_external_relay_http($extBase, $relaySecret, 'GET', '/admin/devices', null, 3.0);
+    if ($dResp['status'] === 200 && $dResp['body'] !== '') {
+        $dJson = json_decode($dResp['body'], true);
+        if (is_array($dJson) && !empty($dJson['ok']) && isset($dJson['devices']) && is_array($dJson['devices'])) {
+            $extDevicesList = $dJson['devices'];
+            foreach ($extDevicesList as $ed) {
+                $eid = (string)($ed['device_id'] ?? '');
+                $evip = (string)($ed['virtual_ip'] ?? '');
+                if ($eid !== '' && $evip !== '') {
+                    $virtualIpMap[$eid] = $evip;
+                }
+            }
+        }
+    }
+    if ($tab === 'lanrelay') {
+        $sResp = ld_external_relay_http($extBase, $relaySecret, 'GET', '/admin/stats', null, 3.0);
+        if ($sResp['status'] === 200 && $sResp['body'] !== '') {
+            $sJson = json_decode($sResp['body'], true);
+            if (is_array($sJson) && !empty($sJson['ok'])) {
+                $relayStats = $sJson;
+            }
+        }
+        $gResp = ld_external_relay_http($extBase, $relaySecret, 'GET', '/lanrelay/groups', null, 3.5);
+        if ($gResp['status'] === 200 && $gResp['body'] !== '') {
+            $gJson = json_decode($gResp['body'], true);
+            if (is_array($gJson) && !empty($gJson['ok']) && isset($gJson['groups']) && is_array($gJson['groups'])) {
+                $allLrGroups = $gJson['groups'];
+            }
+        }
+        if ($relayStats === null && empty($extDevicesList)) {
+            $lrAdminError = 'Не вдалося підключитися до сервера Relay / LanRelay: ' . $extBase;
+        }
+    }
+} elseif ($tab === 'lanrelay') {
+    $lrAdminError = 'Зовнішній сервер Relay / LanRelay ще не налаштований. Вкажіть адресу на вкладці «⚙ Клієнт / Сервер».';
+}
+
 $allDevices = $pdo->query('SELECT * FROM devices ORDER BY last_seen DESC')->fetchAll();
 $allDeviceIds = array_map(static fn($row) => (string)$row['id_9'], $allDevices);
 $onlineMap = ld_check_rooms_online_map($cfg, $allDeviceIds);
@@ -296,6 +486,7 @@ foreach ($allDevices as $d) {
     $online = !$blocked && !empty($onlineMap[$id9]);
     $lastTs = strtotime((string)$d['last_seen']) ?: 0;
     $inactive30 = ($nowTs - $lastTs) > (30 * 86400);
+    $vip = (string)($virtualIpMap[$id9] ?? '');
 
     if ($online) $countOnline++;
     if ($blocked) $countBlocked++;
@@ -304,13 +495,14 @@ foreach ($allDevices as $d) {
     $d['_online'] = $online;
     $d['_blocked'] = $blocked;
     $d['_inactive30'] = $inactive30;
+    $d['_virtual_ip'] = $vip;
 
     if ($filter === 'online' && !$online) continue;
     if ($filter === 'offline' && ($online || $blocked)) continue;
     if ($filter === 'blocked' && !$blocked) continue;
     if ($q !== '') {
         $qDigits = preg_replace('/\D+/', '', $q) ?? '';
-        $hay = mb_strtolower($id9 . ' ' . $d['hostname'] . ' ' . $d['local_ip'] . ' ' . $d['public_ip'] . ' ' . $d['comment']);
+        $hay = mb_strtolower($id9 . ' ' . $d['hostname'] . ' ' . $d['local_ip'] . ' ' . $d['public_ip'] . ' ' . $vip . ' ' . $d['comment']);
         if (mb_strpos($hay, mb_strtolower($q)) === false && ($qDigits === '' || strpos($id9, $qDigits) === false)) {
             continue;
         }
@@ -377,6 +569,7 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
     <!-- Вкладки адмін-панелі -->
     <nav class="admin-tabs">
         <a class="admin-tab <?= $tab === 'devices' ? 'active' : '' ?>" href="admin.php?tab=devices">💻 Пристрої <span class="tab-badge"><?= $countTotal ?></span></a>
+        <a class="admin-tab <?= $tab === 'lanrelay' ? 'active' : '' ?>" href="admin.php?tab=lanrelay">🌐 LanRelay / Мережі <?php if ($tab === 'lanrelay'): ?><span class="tab-badge"><?= count($allLrGroups) ?></span><?php endif; ?></a>
         <a class="admin-tab <?= $tab === 'history' ? 'active' : '' ?>" href="admin.php?tab=history">🕒 Історія (30 дн.) <span class="tab-badge"><?= $countLogs ?></span></a>
         <a class="admin-tab <?= $tab === 'users' ? 'active' : '' ?>" href="admin.php?tab=users">👤 Користувачі <span class="tab-badge"><?= $countUsers ?></span></a>
         <a class="admin-tab <?= $tab === 'admins' ? 'active' : '' ?>" href="admin.php?tab=admins">🛡 Адміністратори <span class="tab-badge"><?= $countAdmins ?></span></a>
@@ -415,6 +608,7 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                         <th>ID</th>
                         <th>ПК</th>
                         <th>LAN IP</th>
+                        <th>LanRelay IP</th>
                         <th>WAN IP</th>
                         <th>Коментар</th>
                         <th>Активність</th>
@@ -424,12 +618,13 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                     </thead>
                     <tbody>
                     <?php if (empty($devices)): ?>
-                        <tr><td colspan="9" style="text-align:center;color:var(--text-muted);padding:26px;">Пристроїв за вибраним фільтром немає.</td></tr>
+                        <tr><td colspan="10" style="text-align:center;color:var(--text-muted);padding:26px;">Пристроїв за вибраним фільтром немає.</td></tr>
                     <?php else: ?>
                         <?php foreach ($devices as $d):
                             $id9 = (string)$d['id_9'];
                             $blocked = (bool)$d['_blocked'];
                             $online = (bool)$d['_online'];
+                            $vip = (string)($d['_virtual_ip'] ?? '');
                             $lastTs = strtotime((string)$d['last_seen']) ?: 0;
                             $lastShort = $lastTs > 0 ? date('d.m H:i', $lastTs) : (string)$d['last_seen'];
                             $seenTitle = 'Рег: ' . (string)$d['first_seen'] . ' | Був: ' . (string)$d['last_seen'];
@@ -447,6 +642,7 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                                 <td class="id-cell"><?= ld_h(ld_format_id($id9)) ?></td>
                                 <td><span style="font-weight:600;"><?= ld_h((string)$d['hostname'] ?: '—') ?></span> <span class="ver-tag">v<?= ld_h((string)$d['app_version'] ?: '?') ?></span></td>
                                 <td class="mono"><?= ld_h((string)$d['local_ip'] ?: '—') ?></td>
+                                <td class="mono" style="font-weight:700;color:var(--accent);"><?= $vip !== '' ? ld_h($vip) : '—' ?></td>
                                 <td class="mono" style="color:var(--text-sec);"><?= ld_h((string)$d['public_ip'] ?: '—') ?></td>
                                 <td class="sheet-comment-cell">
                                     <form method="post" class="sheet-comment-form">
@@ -483,6 +679,373 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                 </table>
             </div>
         </div>
+
+    <?php elseif ($tab === 'lanrelay'): ?>
+        <?php if ($lrAdminError !== ''): ?>
+            <div class="alert alert-err"><?= ld_h($lrAdminError) ?></div>
+        <?php endif; ?>
+
+        <!-- Статус Relay-сервера -->
+        <div class="card">
+            <div class="toolbar">
+                <div>
+                    <h3 style="margin:0 0 4px;">📡 Стан сервера Relay / LanRelay</h3>
+                    <div style="font-size:12.5px;color:var(--text-sec);display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                        <span>Endpoint: <code class="mono"><?= ld_h($extBase !== '' ? $extBase : 'не задано') ?></code></span>
+                        <span>•</span>
+                        <span>UDP порт: <code class="mono">5981</code></span>
+                        <span>•</span>
+                        <span>Пул: <code class="mono">100.64.0.0/10</code></span>
+                        <span class="pill pill-online">🛡 Прямий обхід: *.hostnet.space</span>
+                    </div>
+                </div>
+                <div class="toolbar-group">
+                    <?php if ($relayStats !== null): ?>
+                        <span class="pill pill-online">● Онлайн • v<?= ld_h((string)($relayStats['version'] ?? '?')) ?></span>
+                    <?php else: ?>
+                        <span class="pill pill-blocked">○ Недоступний</span>
+                    <?php endif; ?>
+                    <a class="btn btn-secondary btn-sm" href="admin.php?tab=lanrelay">↻ Оновити</a>
+                </div>
+            </div>
+            <?php if ($relayStats !== null): ?>
+                <div class="grid-4" style="margin-top:8px;">
+                    <div class="stat-card">
+                        <div class="stat-label">Онлайн на Relay</div>
+                        <div class="stat-value online"><?= (int)($relayStats['online_devices'] ?? 0) ?></div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-label">Активні сесії</div>
+                        <div class="stat-value"><?= (int)($relayStats['active_sessions'] ?? 0) ?></div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-label">Мереж LanRelay</div>
+                        <div class="stat-value warn"><?= (int)($relayStats['groups'] ?? count($allLrGroups)) ?></div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-label">Заблоковано</div>
+                        <div class="stat-value blocked"><?= (int)($relayStats['blocked'] ?? 0) ?></div>
+                    </div>
+                </div>
+            <?php endif; ?>
+        </div>
+
+        <!-- Керування IP-адресами 100.64.0.0/10 -->
+        <div class="card">
+            <h3 style="margin:0 0 6px;">🔢 Керування пулом IP-адрес (100.64.0.0/10)</h3>
+            <p style="margin:0 0 12px;font-size:12.5px;color:var(--text-sec);">
+                Кожному 9-значному ID автоматично присвоюється унікальний постійний IP. Можна змінити вручну (крім <code>100.64.0.0</code>, <code>100.64.0.1</code>, <code>.0</code> та <code>.255</code>) або згенерувати новий кнопкою «↻ Авто».
+            </p>
+            <div class="sheet-wrap">
+                <table class="sheet-table">
+                    <thead>
+                    <tr>
+                        <th>Статус</th>
+                        <th>ID</th>
+                        <th>ПК / Шлюз</th>
+                        <th>LAN / WAN IP</th>
+                        <th>UDP Endpoint</th>
+                        <th style="min-width:290px;">LanRelay IP (100.64.0.0/10)</th>
+                    </tr>
+                    </thead>
+                    <tbody>
+                    <?php if (empty($extDevicesList)): ?>
+                        <tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:20px;">Немає зареєстрованих пристроїв на Relay-сервері.</td></tr>
+                    <?php else: ?>
+                        <?php foreach ($extDevicesList as $ed):
+                            $edId = (string)($ed['device_id'] ?? '');
+                            $edVip = (string)($ed['virtual_ip'] ?? '');
+                            $edHost = (string)($ed['hostname'] ?? '');
+                            $edOnline = !empty($ed['online']);
+                            $edBlocked = !empty($ed['blocked']);
+                            $edGw = !empty($ed['is_gateway']);
+                            $edLan = (string)($ed['local_ip'] ?? '—');
+                            $edWan = (string)($ed['client_ip'] ?? '—');
+                            $edUdp = (string)($ed['udp_endpoint'] ?? '—');
+                        ?>
+                            <tr>
+                                <td>
+                                    <?php if ($edBlocked): ?>
+                                        <span class="pill pill-blocked">⛔ Блок</span>
+                                    <?php elseif ($edOnline): ?>
+                                        <span class="pill pill-online">● Онлайн</span>
+                                    <?php else: ?>
+                                        <span class="pill pill-offline">○ Офлайн</span>
+                                    <?php endif; ?>
+                                </td>
+                                <td class="id-cell"><?= ld_h(ld_format_id($edId)) ?></td>
+                                <td>
+                                    <strong><?= ld_h($edHost !== '' ? $edHost : '—') ?></strong>
+                                    <?php if ($edGw): ?><span class="pill pill-shared" style="margin-left:4px;">GW</span><?php endif; ?>
+                                </td>
+                                <td class="mono" style="font-size:12px;color:var(--text-sec);"><?= ld_h($edLan) ?> / <?= ld_h($edWan) ?></td>
+                                <td class="mono" style="font-size:11.5px;color:var(--text-muted);"><?= ld_h($edUdp !== '' ? $edUdp : '—') ?></td>
+                                <td>
+                                    <div style="display:flex;gap:5px;align-items:center;flex-wrap:nowrap;">
+                                        <form method="post" style="display:flex;gap:4px;align-items:center;margin:0;">
+                                            <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
+                                            <input type="hidden" name="act" value="admin_lr_set_ip">
+                                            <input type="hidden" name="device_id" value="<?= ld_h($edId) ?>">
+                                            <input type="text" name="virtual_ip" class="mono" value="<?= ld_h($edVip) ?>" style="width:138px;padding:4px 7px;font-size:12px;font-weight:700;color:var(--accent);" required>
+                                            <button type="submit" class="btn btn-primary btn-xs" title="Зберегти IP">✓</button>
+                                        </form>
+                                        <form method="post" style="margin:0;">
+                                            <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
+                                            <input type="hidden" name="act" value="admin_lr_set_ip">
+                                            <input type="hidden" name="device_id" value="<?= ld_h($edId) ?>">
+                                            <input type="hidden" name="virtual_ip" value="auto">
+                                            <button type="submit" class="btn btn-secondary btn-xs" title="Призначити новий випадковий IP">↻ Авто</button>
+                                        </form>
+                                    </div>
+                                </td>
+                            </tr>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <!-- Мережі LanRelay та маршрутизація VRF (усі користувачі) -->
+        <div class="card">
+            <h3 style="margin:0 0 10px;">🌐 Мережі LanRelay та маршрутизація VRF (усі власники)</h3>
+            <form method="post" class="inline-panel" style="padding:12px 14px;display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;margin-bottom:0;">
+                <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
+                <input type="hidden" name="act" value="admin_lr_create_group">
+                <div class="form-group" style="margin:0;flex:1;min-width:180px;">
+                    <label>Назва нової мережі</label>
+                    <input type="text" name="name" placeholder="Напр. Головний офіс" required>
+                </div>
+                <div class="form-group" style="margin:0;min-width:150px;">
+                    <label>Власник</label>
+                    <input type="text" name="owner" value="<?= ld_h($curAdminUser) ?>" placeholder="логін">
+                </div>
+                <div class="form-group" style="margin:0;min-width:170px;">
+                    <label>Режим</label>
+                    <select name="mode">
+                        <option value="mesh">Mesh (усі бачать усіх)</option>
+                        <option value="admin_only">Тільки через адмінів</option>
+                    </select>
+                </div>
+                <button type="submit" class="btn btn-primary btn-sm" style="height:38px;">+ Створити мережу</button>
+            </form>
+        </div>
+
+        <?php if (empty($allLrGroups)): ?>
+            <div class="card" style="text-align:center;color:var(--text-muted);padding:24px;">
+                Мереж LanRelay поки немає.
+            </div>
+        <?php else: ?>
+            <?php foreach ($allLrGroups as $lg):
+                $lgId = (string)($lg['id'] ?? '');
+                $lgName = (string)($lg['name'] ?? '');
+                $lgOwner = (string)($lg['owner'] ?? '');
+                $lgMode = (string)($lg['mode'] ?? 'mesh');
+                $lgCode = (string)($lg['join_code'] ?? '');
+                $lgMembers = isset($lg['members_info']) && is_array($lg['members_info']) ? $lg['members_info'] : [];
+                $lgRoutes = isset($lg['routes']) && is_array($lg['routes']) ? $lg['routes'] : [];
+                $memberLabelMap = [];
+                foreach ($lgMembers as $mv) {
+                    $mid = (string)($mv['device_id'] ?? '');
+                    $mhost = trim((string)($mv['hostname'] ?? ''));
+                    $mvip = trim((string)($mv['virtual_ip'] ?? ''));
+                    $memberLabelMap[$mid] = ($mhost !== '' ? $mhost : ld_format_id($mid)) . ($mvip !== '' ? " ({$mvip})" : '');
+                }
+            ?>
+                <div class="card">
+                    <div class="toolbar" style="align-items:flex-start;">
+                        <div style="display:flex;flex-direction:column;gap:8px;flex:1;min-width:250px;">
+                            <form method="post" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0;">
+                                <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
+                                <input type="hidden" name="act" value="admin_lr_update_group">
+                                <input type="hidden" name="group_id" value="<?= ld_h($lgId) ?>">
+                                <input type="text" name="name" value="<?= ld_h($lgName) ?>" style="font-weight:700;padding:5px 10px;width:200px;" required>
+                                <select name="mode" style="width:auto;padding:5px 10px;font-size:12.5px;">
+                                    <option value="mesh" <?= $lgMode === 'mesh' ? 'selected' : '' ?>>Mesh</option>
+                                    <option value="admin_only" <?= $lgMode === 'admin_only' ? 'selected' : '' ?>>Тільки адміни</option>
+                                </select>
+                                <button type="submit" class="btn btn-secondary btn-xs">Зберегти</button>
+                                <span class="ver-tag">Власник: <?= ld_h($lgOwner !== '' ? $lgOwner : '—') ?></span>
+                            </form>
+                            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px;">
+                                <span style="color:var(--text-sec);">Join-код:</span>
+                                <code class="mono" style="background:var(--accent-soft);color:var(--accent);padding:3px 9px;border-radius:6px;font-weight:700;"><?= ld_h($lgCode) ?></code>
+                                <button type="button" class="btn btn-secondary btn-xs" onclick="navigator.clipboard&&navigator.clipboard.writeText('<?= ld_h($lgCode) ?>')">Копія</button>
+                                <form method="post" style="display:inline;margin:0;">
+                                    <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
+                                    <input type="hidden" name="act" value="admin_lr_regen_code">
+                                    <input type="hidden" name="group_id" value="<?= ld_h($lgId) ?>">
+                                    <button type="submit" class="btn btn-secondary btn-xs">↻ Новий код</button>
+                                </form>
+                            </div>
+                        </div>
+                        <form method="post" style="margin:0;" onsubmit="return confirm('Видалити мережу <?= ld_h($lgName) ?>?');">
+                            <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
+                            <input type="hidden" name="act" value="admin_lr_delete_group">
+                            <input type="hidden" name="group_id" value="<?= ld_h($lgId) ?>">
+                            <button type="submit" class="btn btn-danger btn-xs">Видалити</button>
+                        </form>
+                    </div>
+
+                    <!-- Швидке додавання пристрою за ID -->
+                    <form method="post" class="inline-panel" style="padding:8px 12px;margin:10px 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                        <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
+                        <input type="hidden" name="act" value="admin_lr_join_device">
+                        <input type="hidden" name="join_code" value="<?= ld_h($lgCode) ?>">
+                        <span style="font-size:12px;font-weight:600;color:var(--text-sec);">+ Додати ПК у мережу:</span>
+                        <input type="text" name="device_id" class="mono" placeholder="ID (9 цифр)" style="width:150px;padding:4px 8px;font-size:12px;" required>
+                        <select name="role" style="width:auto;padding:4px 8px;font-size:12px;">
+                            <option value="member">Member</option>
+                            <option value="admin">★ Admin</option>
+                        </select>
+                        <button type="submit" class="btn btn-success btn-xs">Додати</button>
+                    </form>
+
+                    <!-- Учасники -->
+                    <div class="sheet-wrap" style="margin-bottom:12px;">
+                        <table class="sheet-table">
+                            <thead>
+                            <tr>
+                                <th>Статус</th>
+                                <th>Пристрій</th>
+                                <th>ID</th>
+                                <th>LanRelay IP</th>
+                                <th>Роль</th>
+                                <th>Дії</th>
+                            </tr>
+                            </thead>
+                            <tbody>
+                            <?php if (empty($lgMembers)): ?>
+                                <tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:12px;">Учасників ще немає.</td></tr>
+                            <?php else: ?>
+                                <?php foreach ($lgMembers as $mv):
+                                    $mId = (string)($mv['device_id'] ?? '');
+                                    $mOnline = !empty($mv['online']);
+                                    $mRole = (string)($mv['role'] ?? 'member');
+                                    $mGw = !empty($mv['is_gateway']);
+                                ?>
+                                    <tr>
+                                        <td><span class="pill <?= $mOnline ? 'pill-online' : 'pill-offline' ?>"><?= $mOnline ? '● Онлайн' : '○ Офлайн' ?></span></td>
+                                        <td style="font-weight:600;">
+                                            <?= ld_h((string)($mv['hostname'] ?: $mId)) ?>
+                                            <?php if ($mGw): ?><span class="pill pill-shared" style="margin-left:4px;">GW</span><?php endif; ?>
+                                        </td>
+                                        <td class="id-cell"><?= ld_h(ld_format_id($mId)) ?></td>
+                                        <td class="mono" style="font-weight:700;color:var(--accent);"><?= ld_h((string)($mv['virtual_ip'] ?? '')) ?></td>
+                                        <td>
+                                            <form method="post" style="display:inline;margin:0;">
+                                                <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
+                                                <input type="hidden" name="act" value="admin_lr_member_role">
+                                                <input type="hidden" name="group_id" value="<?= ld_h($lgId) ?>">
+                                                <input type="hidden" name="device_id" value="<?= ld_h($mId) ?>">
+                                                <input type="hidden" name="role" value="<?= $mRole === 'admin' ? 'member' : 'admin' ?>">
+                                                <button type="submit" class="btn btn-secondary btn-xs"><?= $mRole === 'admin' ? '★ Admin' : 'Member' ?></button>
+                                            </form>
+                                        </td>
+                                        <td>
+                                            <form method="post" style="display:inline;margin:0;" onsubmit="return confirm('Прибрати пристрій з мережі?');">
+                                                <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
+                                                <input type="hidden" name="act" value="admin_lr_kick_member">
+                                                <input type="hidden" name="group_id" value="<?= ld_h($lgId) ?>">
+                                                <input type="hidden" name="device_id" value="<?= ld_h($mId) ?>">
+                                                <button type="submit" class="btn btn-danger btn-xs">Прибрати</button>
+                                            </form>
+                                        </td>
+                                    </tr>
+                                <?php endforeach; ?>
+                            <?php endif; ?>
+                            </tbody>
+                        </table>
+                    </div>
+
+                    <!-- VRF-маршрути -->
+                    <h4 style="margin:6px 0 8px;font-size:13px;">🧭 VRF-маршрути (FQDN, підмережі, Exit Node)</h4>
+                    <div class="sheet-wrap" style="margin-bottom:8px;">
+                        <table class="sheet-table">
+                            <thead>
+                            <tr>
+                                <th>Тип</th>
+                                <th>Ціль</th>
+                                <th>Основний шлюз</th>
+                                <th>Резерв (Failover)</th>
+                                <th>Дія</th>
+                            </tr>
+                            </thead>
+                            <tbody>
+                            <?php if (empty($lgRoutes)): ?>
+                                <tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:10px;">Маршрути не задані.</td></tr>
+                            <?php else: ?>
+                                <?php foreach ($lgRoutes as $rt):
+                                    $rtId = (string)($rt['id'] ?? '');
+                                    $rtKind = (string)($rt['kind'] ?? 'domain');
+                                    $rtPrimary = (string)($rt['primary_device_id'] ?? '');
+                                    $rtBackup = (string)($rt['backup_device_id'] ?? '');
+                                ?>
+                                    <tr>
+                                        <td><span class="pill pill-shared"><?= ld_h(strtoupper($rtKind)) ?></span></td>
+                                        <td class="mono" style="font-weight:600;"><?= ld_h((string)($rt['target'] ?? '')) ?></td>
+                                        <td class="mono"><?= ld_h($memberLabelMap[$rtPrimary] ?? ld_format_id($rtPrimary)) ?></td>
+                                        <td class="mono"><?= $rtBackup !== '' ? ld_h($memberLabelMap[$rtBackup] ?? ld_format_id($rtBackup)) : '—' ?></td>
+                                        <td>
+                                            <form method="post" style="display:inline;margin:0;">
+                                                <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
+                                                <input type="hidden" name="act" value="admin_lr_save_routes">
+                                                <input type="hidden" name="group_id" value="<?= ld_h($lgId) ?>">
+                                                <input type="hidden" name="route_op" value="delete">
+                                                <input type="hidden" name="route_id" value="<?= ld_h($rtId) ?>">
+                                                <input type="hidden" name="routes_json" value="<?= ld_h((string)json_encode($lgRoutes)) ?>">
+                                                <button type="submit" class="btn btn-danger btn-xs">✕</button>
+                                            </form>
+                                        </td>
+                                    </tr>
+                                <?php endforeach; ?>
+                            <?php endif; ?>
+                            </tbody>
+                        </table>
+                    </div>
+
+                    <?php if (!empty($lgMembers)): ?>
+                        <form method="post" class="inline-panel" style="padding:10px 12px;display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;">
+                            <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
+                            <input type="hidden" name="act" value="admin_lr_save_routes">
+                            <input type="hidden" name="group_id" value="<?= ld_h($lgId) ?>">
+                            <input type="hidden" name="route_op" value="add">
+                            <input type="hidden" name="routes_json" value="<?= ld_h((string)json_encode($lgRoutes)) ?>">
+                            <div class="form-group" style="margin:0;min-width:130px;">
+                                <label>Тип</label>
+                                <select name="new_kind" style="padding:5px 8px;font-size:12.5px;">
+                                    <option value="domain">FQDN (domain)</option>
+                                    <option value="subnet">Subnet (CIDR)</option>
+                                    <option value="exit">Exit Node (0.0.0.0/0)</option>
+                                </select>
+                            </div>
+                            <div class="form-group" style="margin:0;flex:1;min-width:170px;">
+                                <label>Домен / підмережа</label>
+                                <input type="text" name="new_target" class="mono" placeholder="erp.company.ua / 192.168.10.0/24" style="padding:5px 8px;font-size:12.5px;">
+                            </div>
+                            <div class="form-group" style="margin:0;min-width:165px;">
+                                <label>Основний шлюз</label>
+                                <select name="new_primary" style="padding:5px 8px;font-size:12.5px;" required>
+                                    <?php foreach ($lgMembers as $mv): $mid = (string)($mv['device_id'] ?? ''); ?>
+                                        <option value="<?= ld_h($mid) ?>"><?= ld_h($memberLabelMap[$mid] ?? $mid) ?></option>
+                                    <?php endforeach; ?>
+                                </select>
+                            </div>
+                            <div class="form-group" style="margin:0;min-width:165px;">
+                                <label>Резерв</label>
+                                <select name="new_backup" style="padding:5px 8px;font-size:12.5px;">
+                                    <option value="">—</option>
+                                    <?php foreach ($lgMembers as $mv): $mid = (string)($mv['device_id'] ?? ''); ?>
+                                        <option value="<?= ld_h($mid) ?>"><?= ld_h($memberLabelMap[$mid] ?? $mid) ?></option>
+                                    <?php endforeach; ?>
+                                </select>
+                            </div>
+                            <button type="submit" class="btn btn-primary btn-sm" style="height:34px;">+ Додати маршрут</button>
+                        </form>
+                    <?php endif; ?>
+                </div>
+            <?php endforeach; ?>
+        <?php endif; ?>
 
     <?php elseif ($tab === 'history'):
         $hq = trim((string)($_GET['q'] ?? ''));
@@ -809,6 +1372,22 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                     <button type="submit" class="btn btn-primary btn-sm">Завантажити .exe</button>
                 </form>
             </div>
+        </div>
+
+        <div class="card">
+            <h3 style="margin-top:0;">Зовнішній Relay / LanRelay сервер</h3>
+            <p style="font-size:12.5px;color:var(--text-sec);margin-top:0;">
+                Адреса виділеного Go-сервера (наприклад <code>https://relay.hostnet.space</code>), який обслуговує релей-з'єднання, пул <code>100.64.0.0/10</code> та VRF-мережі LanRelay.
+            </p>
+            <form method="post" style="display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;">
+                <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
+                <input type="hidden" name="act" value="save_relay_settings">
+                <div class="form-group" style="margin:0;flex:1;min-width:260px;">
+                    <label>URL сервера Relay / LanRelay</label>
+                    <input type="text" name="external_relay_url" class="mono" value="<?= ld_h((string)($cfg['external_relay_url'] ?? $extBase)) ?>" placeholder="https://relay.hostnet.space">
+                </div>
+                <button type="submit" class="btn btn-primary btn-sm" style="height:38px;">Зберегти Relay URL</button>
+            </form>
         </div>
 
         <div class="grid-3">

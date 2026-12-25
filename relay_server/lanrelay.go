@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -263,6 +264,76 @@ func (s *LanRelayStore) UpdateUDPEndpoint(deviceID, endpoint string) DeviceRecor
 		_ = s.saveLocked()
 	}
 	return *d
+}
+
+func isValidPoolIP(ipStr string) bool {
+	ip := net.ParseIP(strings.TrimSpace(ipStr)).To4()
+	if ip == nil {
+		return false
+	}
+	val := uint32(ip[0])<<24 | uint32(ip[1])<<16 | uint32(ip[2])<<8 | uint32(ip[3])
+	if val < cgnatBaseUint32 || val >= cgnatBaseUint32+cgnatPoolSize {
+		return false
+	}
+	offset := val - cgnatBaseUint32
+	b3 := offset & 0xFF
+	// Disallow network (.0.0), local FQDN DNS (.0.1), and host .0/.255 edges
+	if offset == 0 || offset == 1 || b3 == 0 || b3 == 255 {
+		return false
+	}
+	return true
+}
+
+func (s *LanRelayStore) SetDeviceVirtualIP(deviceID, newIP string) (DeviceRecord, error) {
+	normID := normalizeRoomID(deviceID)
+	if !validateRoom(normID) {
+		return DeviceRecord{}, fmt.Errorf("invalid device_id")
+	}
+	newIP = strings.TrimSpace(newIP)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.devices[normID]
+	if !ok {
+		d = &DeviceRecord{
+			DeviceID: normID,
+			LastSeen: time.Now().Unix(),
+		}
+		s.devices[normID] = d
+	}
+
+	oldIP := d.VirtualIP
+	var targetIP string
+	if newIP == "" || strings.EqualFold(newIP, "auto") {
+		if oldIP != "" {
+			delete(s.ipToID, oldIP)
+		}
+		targetIP = s.allocateUniqueIPLocked()
+		if targetIP == "" {
+			if oldIP != "" {
+				s.ipToID[oldIP] = normID
+			}
+			return DeviceRecord{}, fmt.Errorf("failed to allocate IP from pool")
+		}
+	} else {
+		if !isValidPoolIP(newIP) {
+			return DeviceRecord{}, fmt.Errorf("IP must be a valid host address inside 100.64.0.0/10 (excluding 100.64.0.1)")
+		}
+		if owner, taken := s.ipToID[newIP]; taken && owner != normID {
+			return DeviceRecord{}, fmt.Errorf("IP already assigned to another device")
+		}
+		if oldIP != "" && oldIP != newIP {
+			delete(s.ipToID, oldIP)
+		}
+		targetIP = newIP
+	}
+
+	d.VirtualIP = targetIP
+	s.ipToID[targetIP] = normID
+	if err := s.saveLocked(); err != nil {
+		return DeviceRecord{}, err
+	}
+	return *d, nil
 }
 
 func (s *LanRelayStore) SetDeviceKey(deviceID, pubKey, hostname, localIP string, hasGateway, isGateway bool) (DeviceRecord, bool) {
@@ -1133,6 +1204,22 @@ func (h *RelayHub) handleLanRelay(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "group": g})
+
+	case strings.HasPrefix(sub, "device/") && strings.HasSuffix(sub, "/ip") && r.Method == http.MethodPost:
+		devID := strings.TrimSuffix(strings.TrimPrefix(sub, "device/"), "/ip")
+		var req struct {
+			VirtualIP string `json:"virtual_ip"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid JSON"})
+			return
+		}
+		rec, err := h.store.SetDeviceVirtualIP(devID, req.VirtualIP)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "device": rec})
 
 	case strings.HasPrefix(sub, "device/") && strings.HasSuffix(sub, "/key") && r.Method == http.MethodPost:
 		devID := strings.TrimSuffix(strings.TrimPrefix(sub, "device/"), "/key")

@@ -99,7 +99,7 @@ class TrayHoverPopup(ctk.CTkToplevel):
     """Заокруглена світла картка (ID / IP / PIN), ідентична картці на сайті desk.hostnet.space."""
 
     WIDTH = 304
-    HEIGHT = 188
+    HEIGHT = 224
     _CHROMA_KEY = "#010203"
 
     def __init__(self, master: "MainWindow") -> None:
@@ -162,14 +162,15 @@ class TrayHoverPopup(ctk.CTkToplevel):
         )
         self.status_lbl.pack(side="right")
 
-        # 3 білих заокруглених рядки (як .mock-row на сайті: #FFFFFF, бордер #E2E8F0)
-        self.id_val_lbl = self._build_row(card, "ID", "#E53935", bottom_pad=6)
-        self.ip_val_lbl = self._build_row(card, "IP", "#0F172A", bottom_pad=6)
+        # 4 білих заокруглених рядки (ID / IP / LanRelay IP / PIN)
+        self.id_val_lbl = self._build_row(card, "ID", "#E53935", bottom_pad=5)
+        self.ip_val_lbl = self._build_row(card, "IP", "#0F172A", bottom_pad=5)
+        self.lanrelay_ip_val_lbl = self._build_row(card, "LANRELAY", "#2563EB", bottom_pad=5)
         self.pw_val_lbl, self.pw_key_lbl = self._build_row(
             card,
             t("mini_pin"),
             "#0F172A",
-            bottom_pad=11,
+            bottom_pad=10,
             return_key=True,
         )
 
@@ -188,7 +189,7 @@ class TrayHoverPopup(ctk.CTkToplevel):
             corner_radius=10,
             border_width=1,
             border_color="#E2E8F0",
-            height=38,
+            height=35,
         )
         row.pack(fill="x", padx=14, pady=(0, bottom_pad))
         row.pack_propagate(False)
@@ -232,6 +233,7 @@ class TrayHoverPopup(ctk.CTkToplevel):
 
         self.id_val_lbl.configure(text=format_device_id(self._app.config.relay_room_id))
         self.ip_val_lbl.configure(text=self._app._selected_ip)
+        self.lanrelay_ip_val_lbl.configure(text=getattr(self._app, "_lanrelay_ip", "") or "—")
 
         if self._app.config.password_mode == "dynamic":
             pin = self._app.server.get_dynamic_pin()

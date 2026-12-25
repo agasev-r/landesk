@@ -337,6 +337,7 @@ class MainWindow(ctk.CTk):
             on_blocked=self._on_relay_blocked,
         )
 
+        self._lanrelay_ip: str = ""
         self.lanrelay_agent = LanRelayAgent(
             device_id=self.config.relay_room_id,
             relay_url=self.config.relay_url or DEFAULT_RELAY_URL,
@@ -345,6 +346,7 @@ class MainWindow(ctk.CTk):
             udp_host=self.config.lanrelay_udp_host,
             udp_port=self.config.lanrelay_udp_port,
             is_gateway=self.config.lanrelay_is_gateway,
+            on_update=lambda snap: self._enqueue_ui(lambda s=snap: self._on_lanrelay_updated(s)),
         )
 
         self._online_status: Dict[str, Optional[bool]] = {}
@@ -401,7 +403,7 @@ class MainWindow(ctk.CTk):
 
         if (self.config.relay_url or DEFAULT_RELAY_URL) and self.config.relay_room_id:
             self.after(250, self._start_relay_agent)
-            self.after(900, self.lanrelay_agent.start)
+            self.after(350, self.lanrelay_agent.start)
 
         if not self._client_only:
             self.after(650, self.refresh_all_statuses)
@@ -758,24 +760,43 @@ class MainWindow(ctk.CTk):
         self.relay_status_lbl = ctk.CTkLabel(card, text=t("online_status_connecting"), font=theme.font_body(10, bold=True), text_color=theme.WARNING, anchor="w", justify="left", wraplength=330)
         self.relay_status_lbl.pack(fill="x", padx=16, pady=(0, 8))
 
-        # Локальний IP
+        # Локальний IP та присвоєний LanRelay IP (2 компактні колонки)
         ctk.CTkFrame(card, fg_color=theme.BORDER_SUBTLE, height=1).pack(fill="x", padx=16, pady=(0, 8))
-        ip_hdr = ctk.CTkFrame(card, fg_color="transparent")
-        ip_hdr.pack(fill="x", padx=16, pady=(0, 2))
-        ctk.CTkLabel(ip_hdr, text=t("local_ip_lan"), font=theme.font_body(9, bold=True), text_color=theme.TEXT_SECONDARY).pack(side="left")
+        ips_grid = ctk.CTkFrame(card, fg_color="transparent")
+        ips_grid.pack(fill="x", padx=16, pady=(0, 10))
+        ips_grid.grid_columnconfigure(0, weight=1, uniform="ipcols")
+        ips_grid.grid_columnconfigure(1, weight=1, uniform="ipcols")
+
+        # Колонка 1: LAN IP
+        lan_col = ctk.CTkFrame(ips_grid, fg_color="transparent")
+        lan_col.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        lan_hdr = ctk.CTkFrame(lan_col, fg_color="transparent")
+        lan_hdr.pack(fill="x", pady=(0, 2))
+        ctk.CTkLabel(lan_hdr, text=t("local_ip_lan"), font=theme.font_body(9, bold=True), text_color=theme.TEXT_SECONDARY).pack(side="left")
         if len(self._local_ips) > 1:
-            self.ip_menu = ctk.CTkOptionMenu(ip_hdr, values=self._local_ips, width=128, height=22, font=theme.font_body(10), **theme.option_menu_style(), command=self._on_select_ip)
+            self.ip_menu = ctk.CTkOptionMenu(lan_hdr, values=self._local_ips, width=96, height=18, font=theme.font_body(9), **theme.option_menu_style(), command=self._on_select_ip)
             self.ip_menu.set(self._selected_ip)
             self.ip_menu.pack(side="right")
         else:
-            self.port_hint_label = ctk.CTkLabel(ip_hdr, text=t("local_port", port=self.config.port), font=theme.font_body(9), text_color=theme.TEXT_MUTED)
+            self.port_hint_label = ctk.CTkLabel(lan_hdr, text=f":{self.config.port}", font=theme.font_body(9), text_color=theme.TEXT_MUTED)
             self.port_hint_label.pack(side="right")
+        ip_row = ctk.CTkFrame(lan_col, fg_color=theme.BG_CARD_ALT, corner_radius=8, border_width=1, border_color=theme.BORDER_SUBTLE)
+        ip_row.pack(fill="x")
+        self.ip_label = ctk.CTkLabel(ip_row, text=self._selected_ip, font=theme.font_mono(13), text_color=theme.TEXT_PRIMARY)
+        self.ip_label.pack(side="left", padx=(8, 4), pady=7)
+        ctk.CTkButton(ip_row, text="📋", width=28, height=24, **theme.secondary_btn_style(), font=theme.font_body(10), command=self._copy_ip).pack(side="right", padx=5)
 
-        ip_row = ctk.CTkFrame(card, fg_color=theme.BG_CARD_ALT, corner_radius=8, border_width=1, border_color=theme.BORDER_SUBTLE)
-        ip_row.pack(fill="x", padx=16, pady=(0, 10))
-        self.ip_label = ctk.CTkLabel(ip_row, text=self._selected_ip, font=theme.font_mono(16), text_color=theme.TEXT_PRIMARY)
-        self.ip_label.pack(side="left", padx=12, pady=7)
-        ctk.CTkButton(ip_row, text=f"📋 {t('copy')}", width=76, height=26, **theme.secondary_btn_style(), font=theme.font_body(10, bold=True), command=self._copy_ip).pack(side="right", padx=8)
+        # Колонка 2: LanRelay IP (100.64.x.y)
+        lr_col = ctk.CTkFrame(ips_grid, fg_color="transparent")
+        lr_col.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+        lr_hdr = ctk.CTkFrame(lr_col, fg_color="transparent")
+        lr_hdr.pack(fill="x", pady=(0, 2))
+        ctk.CTkLabel(lr_hdr, text=t("lanrelay_ip_lbl"), font=theme.font_body(9, bold=True), text_color=theme.RELAY_TEXT).pack(side="left")
+        lr_row = ctk.CTkFrame(lr_col, fg_color=theme.RELAY_BG, corner_radius=8, border_width=1, border_color=theme.ID_CARD_BORDER)
+        lr_row.pack(fill="x")
+        self.lanrelay_ip_label = ctk.CTkLabel(lr_row, text=self._lanrelay_ip or t("lanrelay_ip_pending"), font=theme.font_mono(12), text_color=theme.RELAY_TEXT)
+        self.lanrelay_ip_label.pack(side="left", padx=(8, 4), pady=7)
+        ctk.CTkButton(lr_row, text="📋", width=28, height=24, fg_color=theme.BG_CARD, hover_color=theme.BTN_SECONDARY_HOVER, text_color=theme.TEXT_PRIMARY, border_width=1, border_color=theme.ID_CARD_BORDER, corner_radius=6, font=theme.font_body(10), command=self._copy_lanrelay_ip).pack(side="right", padx=5)
 
         # Пароль доступу
         ctk.CTkFrame(card, fg_color=theme.BORDER_SUBTLE, height=1).pack(fill="x", padx=16, pady=(0, 8))
@@ -945,6 +966,15 @@ class MainWindow(ctk.CTk):
         else:
             self.port_hint_label = ctk.CTkLabel(id_card, text=t("local_port", port=self.config.port), font=theme.font_body(9), text_color=theme.TEXT_MUTED)
             self.port_hint_label.pack(anchor="w", padx=10, pady=(0, 4))
+
+        # Постійний IP LanRelay (100.64.x.y)
+        ctk.CTkLabel(id_card, text=t("lanrelay_ip_lbl"), font=theme.font_body(9, bold=True), text_color=theme.RELAY_TEXT).pack(anchor="w", padx=10, pady=(0, 2))
+        lr_row = ctk.CTkFrame(id_card, fg_color=theme.RELAY_BG, corner_radius=8, border_width=1, border_color=theme.ID_CARD_BORDER)
+        lr_row.pack(fill="x", padx=10, pady=(0, 4))
+        self.lanrelay_ip_label = ctk.CTkLabel(lr_row, text=self._lanrelay_ip or t("lanrelay_ip_pending"), font=theme.font_mono(13), text_color=theme.RELAY_TEXT)
+        self.lanrelay_ip_label.pack(side="left", padx=(10, 4), pady=4)
+        ctk.CTkButton(lr_row, text="🌐", width=28, height=22, fg_color=theme.BG_CARD, hover_color=theme.BTN_SECONDARY_HOVER, text_color=theme.TEXT_PRIMARY, border_width=1, border_color=theme.ID_CARD_BORDER, corner_radius=6, font=theme.font_body(10), command=lambda: LanRelayDialog(self)).pack(side="right", padx=(0, 6))
+        ctk.CTkButton(lr_row, text=t("copy"), width=52, height=22, fg_color=theme.BG_CARD, hover_color=theme.BTN_SECONDARY_HOVER, text_color=theme.TEXT_PRIMARY, border_width=1, border_color=theme.ID_CARD_BORDER, corner_radius=6, font=theme.font_body(10), command=self._copy_lanrelay_ip).pack(side="right", padx=(0, 4))
 
         # Кнопка автозапуска прямо на главном экране
         self.autostart_btn = ctk.CTkButton(
@@ -1298,6 +1328,29 @@ class MainWindow(ctk.CTk):
     # ------------------------------------------------------------------
     # Онлайн-сервер (9-значный ID)
     # ------------------------------------------------------------------
+
+    def _on_lanrelay_updated(self, snap) -> None:
+        vip = str(getattr(snap, "virtual_ip", "") or "").strip()
+        if vip and vip != self._lanrelay_ip:
+            self._lanrelay_ip = vip
+            if hasattr(self, "lanrelay_ip_label") and self.lanrelay_ip_label.winfo_exists():
+                self.lanrelay_ip_label.configure(text=vip)
+            if self._tray_popup is not None and self._tray_popup.winfo_exists():
+                self._tray_popup.refresh()
+            if self._enable_tray:
+                self._rebuild_tray_menu()
+                self._update_tray_tooltip()
+        elif not vip and hasattr(self, "lanrelay_ip_label") and self.lanrelay_ip_label.winfo_exists() and not self._lanrelay_ip:
+            self.lanrelay_ip_label.configure(text=t("lanrelay_ip_pending"))
+
+    def _copy_lanrelay_ip(self) -> None:
+        if self._lanrelay_ip:
+            set_clipboard_text(self._lanrelay_ip)
+            self._flash_status(f"{t('copied')} {self._lanrelay_ip}")
+
+    def _tray_copy_lanrelay_ip(self, _icon=None, _item=None) -> None:
+        if self._lanrelay_ip:
+            self._enqueue_ui(lambda: set_clipboard_text(self._lanrelay_ip))
 
     def _refresh_relay_card(self) -> None:
         if hasattr(self, "relay_id_label") and self.relay_id_label.winfo_exists():
@@ -2468,10 +2521,14 @@ class MainWindow(ctk.CTk):
         items = [
             pystray.MenuItem(t("tray_copy_id", id=rid_fmt), self._tray_copy_id),
             pystray.MenuItem(t("tray_copy_ip", ip=ip_str), self._tray_copy_ip),
+        ]
+        if self._lanrelay_ip:
+            items.append(pystray.MenuItem(t("tray_copy_lanrelay_ip", ip=self._lanrelay_ip), self._tray_copy_lanrelay_ip))
+        items.extend([
             pystray.MenuItem(t("tray_copy_pw", label=mode_lbl, pw=pw_disp), self._tray_copy_pw),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(t("tray_open"), self._tray_open_default, default=True),
-        ]
+        ])
         if self._client_only:
             items.append(pystray.MenuItem(t("tray_settings"), self._tray_open_settings))
         else:

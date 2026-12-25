@@ -475,3 +475,60 @@ func TestLanRelayStage2ManagementAndDeviceKeys(t *testing.T) {
 		t.Fatalf("expected empty groups after delete: %d %s", st, body)
 	}
 }
+
+func TestLanRelaySetDeviceVirtualIP(t *testing.T) {
+	srv, _, store, token := newTestServer(t)
+
+	d1, _ := store.UpsertDevice("400000001", "PC-A", "192.168.1.10", "1.1.1.1", "3.0")
+	d2, _ := store.UpsertDevice("400000002", "PC-B", "192.168.1.11", "1.1.1.2", "3.0")
+
+	setIP := func(devID, vip string) (int, []byte) {
+		b, _ := json.Marshal(map[string]string{"virtual_ip": vip})
+		return doReq(t, http.MethodPost, srv.URL+"/lanrelay/device/"+devID+"/ip", token, b)
+	}
+
+	// Out-of-pool and reserved IPs rejected
+	for _, bad := range []string{"192.168.1.1", "100.64.0.0", "100.64.0.1", "100.64.10.0", "100.64.10.255", "100.128.1.1"} {
+		st, _ := setIP("400000001", bad)
+		if st != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid IP %s, got %d", bad, st)
+		}
+	}
+
+	// Manual assignment updates ipToID cleanly
+	st, body := setIP("400000001", "100.64.88.99")
+	if st != http.StatusOK || !strings.Contains(string(body), `"100.64.88.99"`) {
+		t.Fatalf("manual IP assign failed: %d %s", st, body)
+	}
+	if _, exists := store.GetDeviceByVirtualIP(d1.VirtualIP); d1.VirtualIP != "100.64.88.99" && exists {
+		t.Fatal("old IP mapping was not removed")
+	}
+	if rec, ok := store.GetDeviceByVirtualIP("100.64.88.99"); !ok || rec.DeviceID != "400000001" {
+		t.Fatalf("new IP lookup failed: ok=%v rec=%+v", ok, rec)
+	}
+
+	// Duplicate IP assigned to another device rejected
+	st, _ = setIP("400000002", "100.64.88.99")
+	if st != http.StatusBadRequest {
+		t.Fatalf("expected 400 for duplicate IP, got %d", st)
+	}
+	if rec, ok := store.GetDeviceByVirtualIP(d2.VirtualIP); !ok || rec.DeviceID != "400000002" {
+		t.Fatal("d2 original IP should remain intact")
+	}
+
+	// Auto regeneration assigns a new valid pool IP and clears old one
+	st, body = setIP("400000001", "auto")
+	if st != http.StatusOK {
+		t.Fatalf("auto IP failed: %d %s", st, body)
+	}
+	var resp struct {
+		Device DeviceRecord `json:"device"`
+	}
+	_ = json.Unmarshal(body, &resp)
+	if !isValidPoolIP(resp.Device.VirtualIP) || resp.Device.VirtualIP == "" {
+		t.Fatalf("invalid auto IP: %q", resp.Device.VirtualIP)
+	}
+	if rec, ok := store.GetDeviceByVirtualIP(resp.Device.VirtualIP); !ok || rec.DeviceID != "400000001" {
+		t.Fatalf("auto IP lookup failed: ok=%v rec=%+v", ok, rec)
+	}
+}

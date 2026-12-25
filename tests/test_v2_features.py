@@ -2157,10 +2157,11 @@ def test_lanrelay_web_cabinet_groups_and_vrf_e2e(tmp_path: Path):
 
 
 def test_lanrelay_dialog_headless_smoke(tmp_path: Path):
-    """Smoke-тест діалогу LanRelayDialog та кнопки 🌐 в Admin і Client-Only режимах."""
+    """Smoke-тест діалогу LanRelayDialog, IP на головному вікні, трею та кнопки 🌐 в Admin і Client-Only режимах."""
     from landesk.lanrelay import LanRelaySnapshot
     from landesk.ui.lanrelay_dialog import LanRelayDialog
     from landesk.ui.main_window import MainWindow
+    from landesk.ui.tray_popup import TrayHoverPopup
 
     for client_only in (False, True):
         win = MainWindow(
@@ -2172,6 +2173,7 @@ def test_lanrelay_dialog_headless_smoke(tmp_path: Path):
         try:
             win.withdraw()
             assert win.lanrelay_btn is not None
+            assert hasattr(win, "lanrelay_ip_label")
             fake_snap = LanRelaySnapshot(
                 virtual_ip="100.64.55.77",
                 tunnel_state="stopped",
@@ -2182,6 +2184,14 @@ def test_lanrelay_dialog_headless_smoke(tmp_path: Path):
             )
             win.lanrelay_agent.refresh_now = lambda: fake_snap
             win.lanrelay_agent.snapshot = lambda: fake_snap
+            win._on_lanrelay_updated(fake_snap)
+            assert win.lanrelay_ip_label.cget("text") == "100.64.55.77"
+
+            popup = TrayHoverPopup(win)
+            popup.refresh()
+            assert popup.lanrelay_ip_val_lbl.cget("text") == "100.64.55.77"
+            popup.destroy()
+
             dlg = LanRelayDialog(win)
             dlg.render_snapshot(fake_snap)
             win.update()
@@ -2189,6 +2199,251 @@ def test_lanrelay_dialog_headless_smoke(tmp_path: Path):
             dlg.destroy()
         finally:
             win.quit_app()
+
+
+def test_admin_panel_lanrelay_ip_networks_and_vrf_e2e(tmp_path: Path):
+    """Перевіряє адмін-панель admin.php: LanRelay IP колонка, пул IP, релей-статус, мережі, VRF і налаштування Relay URL."""
+    import http.server
+    import re
+    import threading
+    import urllib.parse
+
+    root = Path(__file__).resolve().parent.parent
+    site = tmp_path / "site"
+    shutil.copytree(root / "web_site", site)
+    storage = site / "storage"
+    storage.mkdir(exist_ok=True)
+    db_file = storage / "landesk.sqlite"
+    queue_dir = storage / "relay_queue"
+    queue_dir.mkdir(exist_ok=True)
+    token = "tok_admin_lr_test"
+    db_php = str((site / "lib" / "db.php")).replace("\\", "/")
+
+    devices_state = {
+        "111222333": {
+            "device_id": "111222333",
+            "virtual_ip": "100.64.10.5",
+            "hostname": "SRV-CORE",
+            "local_ip": "192.168.1.5",
+            "client_ip": "1.2.3.4",
+            "version": "3.0",
+            "udp_endpoint": "1.2.3.4:55123",
+            "is_gateway": True,
+            "blocked": False,
+            "online": True,
+        }
+    }
+    groups_state = {}
+
+    class _MockRelay(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def _send(self, code: int, obj: dict):
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> dict:
+            ln = int(self.headers.get("Content-Length") or "0")
+            return json.loads(self.rfile.read(ln).decode("utf-8")) if ln > 0 else {}
+
+        def do_GET(self):
+            if self.headers.get("X-Relay-Token") != token:
+                return self._send(403, {"ok": False, "error": "Forbidden"})
+            parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path == "/admin/devices":
+                return self._send(200, {"ok": True, "devices": list(devices_state.values())})
+            if parsed.path == "/admin/stats":
+                return self._send(
+                    200,
+                    {
+                        "ok": True,
+                        "version": "3.0",
+                        "online_devices": 1,
+                        "active_sessions": 2,
+                        "groups": len(groups_state),
+                        "blocked": 0,
+                    },
+                )
+            if parsed.path == "/lanrelay/groups":
+                return self._send(200, {"ok": True, "groups": list(groups_state.values())})
+            if parsed.path == "/relay.php":
+                return self._send(200, {"ok": True, "online": {"111222333": True}})
+            return self._send(404, {"ok": False})
+
+        def do_POST(self):
+            if self.headers.get("X-Relay-Token") != token:
+                return self._send(403, {"ok": False, "error": "Forbidden"})
+            parsed = urllib.parse.urlsplit(self.path)
+            data = self._read_json()
+            if parsed.path.startswith("/lanrelay/device/") and parsed.path.endswith("/ip"):
+                dev_id = parsed.path.split("/")[3]
+                vip = data.get("virtual_ip", "auto")
+                new_ip = "100.64.99.77" if vip == "auto" else vip
+                devices_state[dev_id]["virtual_ip"] = new_ip
+                return self._send(200, {"ok": True, "device": devices_state[dev_id]})
+            if parsed.path == "/lanrelay/groups":
+                gid = "admingrp1"
+                g = {
+                    "id": gid,
+                    "name": data["name"],
+                    "owner": data["owner"],
+                    "mode": data.get("mode", "mesh"),
+                    "join_code": "LD-ADM1-2233",
+                    "members_info": [],
+                    "routes": [],
+                }
+                groups_state[gid] = g
+                return self._send(200, {"ok": True, "group": g})
+            if parsed.path == "/lanrelay/join":
+                dev_id = data["device_id"]
+                g = next(iter(groups_state.values()))
+                d = devices_state[dev_id]
+                g["members_info"].append(
+                    {
+                        "device_id": dev_id,
+                        "hostname": d["hostname"],
+                        "virtual_ip": d["virtual_ip"],
+                        "role": data.get("role", "member"),
+                        "online": True,
+                        "is_gateway": d["is_gateway"],
+                    }
+                )
+                return self._send(200, {"ok": True, "group": g, "device": d})
+            return self._send(404, {"ok": False})
+
+        def do_PUT(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            data = self._read_json()
+            if parsed.path.endswith("/routes"):
+                gid = parsed.path.split("/")[3]
+                groups_state[gid]["routes"] = data["routes"]
+                return self._send(200, {"ok": True, "group": groups_state[gid]})
+            return self._send(404, {"ok": False})
+
+    mock_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockRelay)
+    mock_port = mock_srv.server_address[1]
+    mock_thread = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+    mock_thread.start()
+
+    adm_hash = subprocess.check_output(
+        ["php", "-r", "echo password_hash('AdminPass!1', PASSWORD_DEFAULT);"], text=True
+    ).strip()
+    cfg_php = (
+        "<?php\nreturn [\n"
+        "  'db_driver' => 'sqlite',\n"
+        f"  'sqlite_path' => {json.dumps(str(db_file))},\n"
+        "  'site_title' => 'desk.hostnet.space',\n"
+        "  'admin_user' => 'admin',\n"
+        f"  'admin_pass_hash' => '{adm_hash}',\n"
+        f"  'relay_secret' => {json.dumps(token)},\n"
+        f"  'relay_storage' => {json.dumps(str(queue_dir))},\n"
+        f"  'external_relay_url' => 'http://127.0.0.1:{mock_port}',\n"
+        "  'room_ttl_sec' => 45,\n"
+        "  'session_ttl_sec' => 120,\n"
+        "];\n"
+    )
+    (storage / "config.php").write_text(cfg_php, encoding="utf-8")
+    (storage / "installed.lock").write_text("ok", encoding="utf-8")
+    subprocess.run(
+        ["php", "-r", f"define('LANDESK_APP', true); require '{db_php}'; ld_init_schema(ld_pdo(), 'sqlite');"],
+        check=True,
+    )
+
+    php_port = _free_port()
+    proc = subprocess.Popen(
+        ["php", "-S", f"127.0.0.1:{php_port}", "-t", str(site)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    adm_url = f"http://127.0.0.1:{php_port}/admin.php"
+
+    def _get(opener, url: str) -> str:
+        with opener.open(url, timeout=5.0) as resp:
+            return resp.read().decode("utf-8")
+
+    def _post(opener, fields: dict) -> str:
+        req = urllib.request.Request(
+            adm_url,
+            data=urllib.parse.urlencode(fields).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with opener.open(req, timeout=5.0) as resp:
+            return resp.read().decode("utf-8")
+
+    try:
+        deadline = time.monotonic() + 5.0
+        op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+        while time.monotonic() < deadline:
+            try:
+                _get(op, adm_url)
+                break
+            except Exception:
+                time.sleep(0.1)
+
+        # Login to admin.php and verify LanRelay IP column on devices tab
+        html = _post(op, {"login": "1", "username": "admin", "password": "AdminPass!1"})
+        assert "tab=lanrelay" in html
+        assert "LanRelay IP" in html
+        assert "100.64.10.5" in html
+        csrf = re.search(r'name="csrf"\s+value="([^"]+)"', html).group(1)
+
+        # Open LanRelay tab & verify server status + IP pool
+        lr_html = _get(op, f"{adm_url}?tab=lanrelay")
+        assert "SRV-CORE" in lr_html
+        assert "100.64.10.5" in lr_html
+        assert "5981" in lr_html
+
+        # Manual IP reassignment
+        lr_html = _post(op, {"csrf": csrf, "act": "admin_lr_set_ip", "device_id": "111222333", "virtual_ip": "100.64.88.99"})
+        assert "100.64.88.99" in lr_html
+        assert devices_state["111222333"]["virtual_ip"] == "100.64.88.99"
+
+        # Auto IP reassignment
+        lr_html = _post(op, {"csrf": csrf, "act": "admin_lr_set_ip", "device_id": "111222333", "virtual_ip": "auto"})
+        assert "100.64.99.77" in lr_html
+
+        # Create network, add device by ID, add VRF route
+        lr_html = _post(op, {"csrf": csrf, "act": "admin_lr_create_group", "name": "Corp-Mesh", "owner": "admin", "mode": "mesh"})
+        assert "Corp-Mesh" in lr_html and "LD-ADM1-2233" in lr_html
+        lr_html = _post(op, {"csrf": csrf, "act": "admin_lr_join_device", "device_id": "111222333", "join_code": "LD-ADM1-2233", "role": "admin"})
+        assert "SRV-CORE" in lr_html
+        lr_html = _post(
+            op,
+            {
+                "csrf": csrf,
+                "act": "admin_lr_save_routes",
+                "group_id": "admingrp1",
+                "route_op": "add",
+                "routes_json": "[]",
+                "new_kind": "subnet",
+                "new_target": "192.168.50.0/24",
+                "new_primary": "111222333",
+                "new_backup": "",
+            },
+        )
+        assert "192.168.50.0/24" in lr_html
+
+        # Update external_relay_url via settings tab
+        set_html = _post(op, {"csrf": csrf, "act": "save_relay_settings", "external_relay_url": f"http://127.0.0.1:{mock_port}/relay.php"})
+        assert "Relay / LanRelay" in set_html
+        saved_cfg = (storage / "config.php").read_text(encoding="utf-8")
+        assert f"http://127.0.0.1:{mock_port}" in saved_cfg
+        assert "/relay.php" not in saved_cfg
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        mock_srv.shutdown()
+        mock_srv.server_close()
+        mock_thread.join(timeout=1.5)
 
 
 
