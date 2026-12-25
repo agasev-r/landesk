@@ -13,6 +13,7 @@ data class RelayGroup(
     val id: String,
     val name: String,
     val mode: String,
+    val distance: Int = 10,
 )
 
 data class RelayPeer(
@@ -32,6 +33,7 @@ data class VrfRouteRule(
     val primaryIp: String,
     val backupIp: String,
     val local: Boolean = false,
+    val groupDistance: Int = 10,
 )
 
 data class DeviceRelayConfig(
@@ -154,6 +156,7 @@ class LanRelayApiClient(
                         id = id,
                         name = o.optString("name", id),
                         mode = o.optString("mode", "mesh"),
+                        distance = o.optInt("distance", 10).coerceIn(1, 255),
                     )
                 )
             }
@@ -204,6 +207,7 @@ class LanRelayApiClient(
                         primaryDeviceId = o.optString("primary_device_id").trim(),
                         primaryIp = o.optString("primary_ip").trim(),
                         backupIp = o.optString("backup_ip").trim(),
+                        groupDistance = o.optInt("group_distance", 10).coerceIn(1, 255),
                     )
                 )
             }

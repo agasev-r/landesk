@@ -490,17 +490,51 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     if ($act === 'lr_create_group') {
                         $gName = trim((string)($_POST['name'] ?? ''));
                         $gMode = ((string)($_POST['mode'] ?? 'mesh')) === 'admin_only' ? 'admin_only' : 'mesh';
+                        $gDist = (int)($_POST['distance'] ?? 10);
+                        $gDist = $gDist <= 0 ? 10 : min(255, $gDist);
                         if ($gName === '') {
                             throw new RuntimeException($uk ? 'Вкажіть назву мережі.' : 'Please enter a network name.');
                         }
-                        $lrCall('POST', '/lanrelay/groups', ['name' => $gName, 'owner' => $ownerName, 'mode' => $gMode]);
-                        $flash = $uk ? "Мережу «{$gName}» створено." : "Network \"{$gName}\" created.";
+                        $lrCall('POST', '/lanrelay/groups', ['name' => $gName, 'owner' => $ownerName, 'mode' => $gMode, 'distance' => $gDist]);
+                        $flash = $uk ? "Мережу «{$gName}» створено (дистанція: {$gDist})." : "Network \"{$gName}\" created (distance: {$gDist}).";
                     } elseif ($act === 'lr_update_group') {
                         $gid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['group_id'] ?? '')) ?? '';
                         $gName = trim((string)($_POST['name'] ?? ''));
                         $gMode = ((string)($_POST['mode'] ?? 'mesh')) === 'admin_only' ? 'admin_only' : 'mesh';
-                        $lrCall('PUT', "/lanrelay/groups/{$gid}?{$ownerQs}", ['name' => $gName, 'mode' => $gMode]);
+                        $gDist = (int)($_POST['distance'] ?? 10);
+                        $gDist = $gDist <= 0 ? 10 : min(255, $gDist);
+                        $lrCall('PUT', "/lanrelay/groups/{$gid}?{$ownerQs}", ['name' => $gName, 'mode' => $gMode, 'distance' => $gDist]);
                         $flash = $uk ? 'Налаштування мережі оновлено.' : 'Network updated.';
+                    } elseif ($act === 'lr_vpn_add') {
+                        $gid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['group_id'] ?? '')) ?? '';
+                        $vName = trim((string)($_POST['vpn_name'] ?? ''));
+                        $vProto = strtolower(trim((string)($_POST['vpn_protocol'] ?? 'both')));
+                        if (!in_array($vProto, ['l2tp', 'pptp', 'both'], true)) {
+                            $vProto = 'both';
+                        }
+                        $vUser = trim((string)($_POST['vpn_username'] ?? ''));
+                        $vPass = trim((string)($_POST['vpn_password'] ?? ''));
+                        $res = $lrCall('POST', "/lanrelay/groups/{$gid}/vpn-clients?{$ownerQs}", [
+                            'name' => $vName,
+                            'protocol' => $vProto,
+                            'username' => $vUser,
+                            'password' => $vPass,
+                        ]);
+                        $vip = (string)($res['vpn_client']['virtual_ip'] ?? '');
+                        $flash = $uk
+                            ? "VPN-клієнт «{$vName}» створено" . ($vip !== '' ? " (IP: {$vip})." : '.')
+                            : "VPN client \"{$vName}\" created" . ($vip !== '' ? " (IP: {$vip})." : '.');
+                    } elseif ($act === 'lr_vpn_toggle') {
+                        $vid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['vpn_id'] ?? '')) ?? '';
+                        $enabled = ((int)($_POST['enabled'] ?? 0)) === 1;
+                        $lrCall('POST', "/lanrelay/vpn-clients/{$vid}/toggle?{$ownerQs}", ['enabled' => $enabled]);
+                        $flash = $enabled
+                            ? ($uk ? 'VPN-клієнт увімкнено.' : 'VPN client enabled.')
+                            : ($uk ? 'VPN-клієнт вимкнено.' : 'VPN client disabled.');
+                    } elseif ($act === 'lr_vpn_delete') {
+                        $vid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['vpn_id'] ?? '')) ?? '';
+                        $lrCall('DELETE', "/lanrelay/vpn-clients/{$vid}?{$ownerQs}");
+                        $flash = $uk ? 'VPN-клієнт видалено.' : 'VPN client deleted.';
                     } elseif ($act === 'lr_delete_group') {
                         $gid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['group_id'] ?? '')) ?? '';
                         $lrCall('DELETE', "/lanrelay/groups/{$gid}?{$ownerQs}");
@@ -597,17 +631,20 @@ $incomingShares = [];
 $onlineCount = 0;
 $lanRelayGroups = [];
 $lanRelayError = '';
+$vpnInfo = null;
+$vpnClientsByGroup = [];
 $csrfToken = (string)($_SESSION['ld_user_csrf'] ?? '');
 
 if ($curUser !== null && $tab === 'lanrelay') {
     $extBase = ld_external_relay_base($cfg);
     $extTok = ld_external_relay_admin_token($cfg);
     if ($extBase !== '' && $extTok !== '') {
+        $ownerQsGet = 'owner=' . rawurlencode((string)$curUser['username']);
         $resp = ld_external_relay_http(
             $extBase,
             $extTok,
             'GET',
-            '/lanrelay/groups?owner=' . rawurlencode((string)$curUser['username']),
+            '/lanrelay/groups?' . $ownerQsGet,
             null,
             3.5
         );
@@ -620,6 +657,26 @@ if ($curUser !== null && $tab === 'lanrelay') {
             }
         } else {
             $lanRelayError = $uk ? 'Сервіс LanRelay тимчасово недоступний.' : 'LanRelay service is temporarily unavailable.';
+        }
+        $viResp = ld_external_relay_http($extBase, $extTok, 'GET', '/lanrelay/vpn-info', null, 3.0);
+        if ($viResp['status'] === 200 && $viResp['body'] !== '') {
+            $viJson = json_decode($viResp['body'], true);
+            if (is_array($viJson) && !empty($viJson['ok'])) {
+                $vpnInfo = $viJson;
+            }
+        }
+        foreach ($lanRelayGroups as $lgRow) {
+            $lgRowId = (string)($lgRow['id'] ?? '');
+            if ($lgRowId === '') {
+                continue;
+            }
+            $vcResp = ld_external_relay_http($extBase, $extTok, 'GET', "/lanrelay/groups/{$lgRowId}/vpn-clients?{$ownerQsGet}", null, 2.5);
+            if ($vcResp['status'] === 200 && $vcResp['body'] !== '') {
+                $vcJson = json_decode($vcResp['body'], true);
+                if (is_array($vcJson) && !empty($vcJson['ok']) && isset($vcJson['vpn_clients']) && is_array($vcJson['vpn_clients'])) {
+                    $vpnClientsByGroup[$lgRowId] = $vcJson['vpn_clients'];
+                }
+            }
         }
     } else {
         $lanRelayError = $uk ? 'Сервіс LanRelay ще не налаштований.' : 'LanRelay service is not configured yet.';
@@ -1324,9 +1381,37 @@ $captcha = ld_captcha_create($cfg);
                             <option value="admin_only"><?= $uk ? 'Тільки через адмінів' : 'Admin-only hub' ?></option>
                         </select>
                     </div>
+                    <div class="form-group" style="margin:0;width:118px;">
+                        <label><?= $uk ? 'Дистанція (1–255)' : 'Distance (1–255)' ?></label>
+                        <input type="number" name="distance" value="10" min="1" max="255" title="<?= $uk ? 'Менше значення = вищий пріоритет при перетині маршрутів' : 'Lower value = higher priority on overlapping routes' ?>">
+                    </div>
                     <button type="submit" class="btn btn-primary btn-sm" style="height:38px;">+ <?= $uk ? 'Створити мережу' : 'Create network' ?></button>
                 </form>
             </div>
+
+            <?php if (is_array($vpnInfo)): ?>
+                <div class="card" style="padding:14px 18px;">
+                    <div class="toolbar" style="margin-bottom:0;">
+                        <div style="font-size:13px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+                            <strong>🔑 <?= $uk ? 'VPN-шлюз (L2TP/IPsec, PPTP):' : 'VPN Gateway (L2TP/IPsec, PPTP):' ?></strong>
+                            <span><?= $uk ? 'Сервер:' : 'Server:' ?> <code class="mono" style="font-weight:700;"><?= ld_h((string)($vpnInfo['server_host'] ?? 'relay.hostnet.space')) ?></code></span>
+                            <button type="button" class="btn btn-secondary btn-xs" data-copy="<?= ld_h((string)($vpnInfo['server_host'] ?? 'relay.hostnet.space')) ?>" onclick="ldCopyBtn(this)"><?= $uk ? 'Копія' : 'Copy' ?></button>
+                            <?php $pskVal = (string)($vpnInfo['l2tp_psk'] ?? ''); ?>
+                            <?php if ($pskVal !== ''): ?>
+                                <span>IPsec PSK:</span>
+                                <code class="mono" id="vpnPskMask" data-val="<?= ld_h($pskVal) ?>" data-shown="0">••••••••••••</code>
+                                <button type="button" class="btn btn-secondary btn-xs" onclick="ldToggleSecret('vpnPskMask', this)"><?= $uk ? 'Показати' : 'Show' ?></button>
+                                <button type="button" class="btn btn-secondary btn-xs" data-copy="<?= ld_h($pskVal) ?>" onclick="ldCopyBtn(this)"><?= $uk ? 'Копія' : 'Copy' ?></button>
+                            <?php endif; ?>
+                        </div>
+                        <?php if (!empty($vpnInfo['vpn_bridge_active'])): ?>
+                            <span class="pill pill-online">● <?= $uk ? 'Міст активний' : 'Bridge Active' ?></span>
+                        <?php else: ?>
+                            <span class="pill pill-offline">○ <?= $uk ? 'Міст неактивний' : 'Bridge Offline' ?></span>
+                        <?php endif; ?>
+                    </div>
+                </div>
+            <?php endif; ?>
 
             <?php if (empty($lanRelayGroups)): ?>
                 <div class="card" style="text-align:center;color:var(--text-muted);padding:26px;">
@@ -1340,9 +1425,12 @@ $captcha = ld_captcha_create($cfg);
                         $lgId = (string)($lg['id'] ?? '');
                         $lgName = (string)($lg['name'] ?? '');
                         $lgMode = (string)($lg['mode'] ?? 'mesh');
+                        $lgDist = (int)($lg['distance'] ?? 10);
+                        if ($lgDist <= 0) $lgDist = 10;
                         $lgCode = (string)($lg['join_code'] ?? '');
                         $lgMembers = isset($lg['members_info']) && is_array($lg['members_info']) ? $lg['members_info'] : [];
                         $lgRoutes = isset($lg['routes']) && is_array($lg['routes']) ? $lg['routes'] : [];
+                        $lgVpnClients = $vpnClientsByGroup[$lgId] ?? [];
                         $memberLabelMap = [];
                         foreach ($lgMembers as $mv) {
                             $mid = (string)($mv['device_id'] ?? '');
@@ -1363,7 +1451,10 @@ $captcha = ld_captcha_create($cfg);
                                         <option value="mesh" <?= $lgMode === 'mesh' ? 'selected' : '' ?>>Mesh</option>
                                         <option value="admin_only" <?= $lgMode === 'admin_only' ? 'selected' : '' ?>><?= $uk ? 'Тільки адміни' : 'Admin-only' ?></option>
                                     </select>
+                                    <span style="font-size:12px;color:var(--text-sec);"><?= $uk ? 'Дистанція:' : 'Dist:' ?></span>
+                                    <input type="number" name="distance" value="<?= $lgDist ?>" min="1" max="255" style="width:72px;padding:5px 7px;font-size:12.5px;" class="mono">
                                     <button type="submit" class="btn btn-secondary btn-xs"><?= $uk ? 'Зберегти' : 'Save' ?></button>
+                                    <span class="ver-tag mono">D:<?= $lgDist ?></span>
                                 </form>
                                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px;">
                                     <span style="color:var(--text-sec);"><?= $uk ? 'Код запрошення:' : 'Invite code:' ?></span>
@@ -1540,8 +1631,130 @@ $captcha = ld_captcha_create($cfg);
                                 <button type="submit" class="btn btn-primary btn-sm" style="height:34px;">+ <?= $uk ? 'Додати маршрут' : 'Add route' ?></button>
                             </form>
                         <?php endif; ?>
+
+                        <h3 style="margin:16px 0 8px;font-size:13.5px;">🔑 <?= $uk ? 'Підключення VPN-клієнтів (L2TP/IPsec, PPTP)' : 'VPN Clients (L2TP/IPsec, PPTP)' ?> (<?= count($lgVpnClients) ?>)</h3>
+                        <p style="margin:0 0 8px;font-size:12px;color:var(--text-sec);">
+                            <?= $uk
+                                ? 'Дозволяє підключати Windows, Android, iOS, MikroTik або Linux до цієї мережі без встановлення агента LanRelay. Адреса підмережі: 100.64.0.0/10.'
+                                : 'Connect Windows, Android, iOS, MikroTik, or Linux devices to this network without installing the LanRelay agent. Subnet: 100.64.0.0/10.' ?>
+                        </p>
+                        <div class="sheet-wrap" style="margin-bottom:8px;">
+                            <table class="sheet-table">
+                                <thead>
+                                <tr>
+                                    <th><?= $uk ? 'Статус' : 'Status' ?></th>
+                                    <th><?= $uk ? 'Назва' : 'Name' ?></th>
+                                    <th><?= $uk ? 'Протокол' : 'Protocol' ?></th>
+                                    <th>Virtual IP</th>
+                                    <th><?= $uk ? 'Логін' : 'Username' ?></th>
+                                    <th><?= $uk ? 'Пароль' : 'Password' ?></th>
+                                    <th><?= $uk ? 'Дії' : 'Actions' ?></th>
+                                </tr>
+                                </thead>
+                                <tbody>
+                                <?php if (empty($lgVpnClients)): ?>
+                                    <tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:12px;">
+                                        <?= $uk ? 'VPN-клієнтів ще немає.' : 'No VPN clients yet.' ?>
+                                    </td></tr>
+                                <?php else: ?>
+                                    <?php foreach ($lgVpnClients as $vc):
+                                        $vcId = (string)($vc['id'] ?? '');
+                                        $vcEn = !empty($vc['enabled']);
+                                        $vcOn = !empty($vc['online']);
+                                        $vcProto = strtoupper((string)($vc['protocol'] ?? 'both'));
+                                        $vcUser = (string)($vc['username'] ?? '');
+                                        $vcPass = (string)($vc['password'] ?? '');
+                                        $vcPwId = 'vpw_' . preg_replace('/[^A-Za-z0-9_]/', '', $vcId);
+                                    ?>
+                                        <tr>
+                                            <td>
+                                                <?php if (!$vcEn): ?>
+                                                    <span class="pill pill-blocked">⛔ <?= $uk ? 'Вимк.' : 'Disabled' ?></span>
+                                                <?php elseif ($vcOn): ?>
+                                                    <span class="pill pill-online">● <?= $uk ? 'Онлайн' : 'Online' ?></span>
+                                                <?php else: ?>
+                                                    <span class="pill pill-offline">○ <?= $uk ? 'Офлайн' : 'Offline' ?></span>
+                                                <?php endif; ?>
+                                            </td>
+                                            <td style="font-weight:600;"><?= ld_h((string)($vc['name'] ?? '')) ?></td>
+                                            <td><span class="pill pill-shared"><?= ld_h($vcProto === 'BOTH' ? 'L2TP+PPTP' : $vcProto) ?></span></td>
+                                            <td class="mono" style="font-weight:700;color:var(--accent);"><?= ld_h((string)($vc['virtual_ip'] ?? '')) ?></td>
+                                            <td class="mono">
+                                                <?= ld_h($vcUser) ?>
+                                                <button type="button" class="btn btn-secondary btn-xs" data-copy="<?= ld_h($vcUser) ?>" onclick="ldCopyBtn(this)">📋</button>
+                                            </td>
+                                            <td class="mono" style="white-space:nowrap;">
+                                                <span id="<?= ld_h($vcPwId) ?>" data-val="<?= ld_h($vcPass) ?>" data-shown="0">••••••••</span>
+                                                <button type="button" class="btn btn-secondary btn-xs" onclick="ldToggleSecret('<?= ld_h($vcPwId) ?>', this)">👁</button>
+                                                <button type="button" class="btn btn-secondary btn-xs" data-copy="<?= ld_h($vcPass) ?>" onclick="ldCopyBtn(this)">📋</button>
+                                            </td>
+                                            <td>
+                                                <div class="sheet-actions">
+                                                    <form method="post" style="display:inline;margin:0;">
+                                                        <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                                                        <input type="hidden" name="act" value="lr_vpn_toggle">
+                                                        <input type="hidden" name="vpn_id" value="<?= ld_h($vcId) ?>">
+                                                        <input type="hidden" name="enabled" value="<?= $vcEn ? '0' : '1' ?>">
+                                                        <button type="submit" class="btn btn-xs <?= $vcEn ? 'btn-secondary' : 'btn-success' ?>"><?= $vcEn ? ($uk ? 'Вимк.' : 'Disable') : ($uk ? 'Увімк.' : 'Enable') ?></button>
+                                                    </form>
+                                                    <form method="post" style="display:inline;margin:0;" onsubmit="return confirm('<?= $uk ? 'Видалити VPN-клієнт?' : 'Delete VPN client?' ?>');">
+                                                        <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                                                        <input type="hidden" name="act" value="lr_vpn_delete">
+                                                        <input type="hidden" name="vpn_id" value="<?= ld_h($vcId) ?>">
+                                                        <button type="submit" class="btn btn-danger btn-xs">✕</button>
+                                                    </form>
+                                                </div>
+                                            </td>
+                                        </tr>
+                                    <?php endforeach; ?>
+                                <?php endif; ?>
+                                </tbody>
+                            </table>
+                        </div>
+                        <form method="post" class="inline-panel" style="padding:10px 12px;display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;">
+                            <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                            <input type="hidden" name="act" value="lr_vpn_add">
+                            <input type="hidden" name="group_id" value="<?= ld_h($lgId) ?>">
+                            <div class="form-group" style="margin:0;min-width:140px;flex:1;">
+                                <label><?= $uk ? 'Назва клієнта' : 'Client name' ?></label>
+                                <input type="text" name="vpn_name" placeholder="<?= $uk ? 'Напр. MikroTik / Телефон' : 'e.g. MikroTik / Phone' ?>" required style="padding:5px 8px;font-size:12.5px;">
+                            </div>
+                            <div class="form-group" style="margin:0;min-width:130px;">
+                                <label><?= $uk ? 'Протокол' : 'Protocol' ?></label>
+                                <select name="vpn_protocol" style="padding:5px 8px;font-size:12.5px;">
+                                    <option value="both">L2TP/IPsec + PPTP</option>
+                                    <option value="l2tp">L2TP/IPsec</option>
+                                    <option value="pptp">PPTP</option>
+                                </select>
+                            </div>
+                            <div class="form-group" style="margin:0;min-width:135px;">
+                                <label><?= $uk ? 'Логін (3–32)' : 'Username (3–32)' ?></label>
+                                <input type="text" name="vpn_username" class="mono" placeholder="vpn_user1" required minlength="3" maxlength="32" style="padding:5px 8px;font-size:12.5px;">
+                            </div>
+                            <div class="form-group" style="margin:0;min-width:145px;">
+                                <label><?= $uk ? 'Пароль (або авто)' : 'Password (or auto)' ?></label>
+                                <input type="text" name="vpn_password" class="mono" placeholder="<?= $uk ? 'автогенерація' : 'auto-generate' ?>" style="padding:5px 8px;font-size:12.5px;">
+                            </div>
+                            <button type="submit" class="btn btn-primary btn-sm" style="height:34px;">+ <?= $uk ? 'Додати VPN' : 'Add VPN' ?></button>
+                        </form>
                     </div>
                 <?php endforeach; ?>
+                <script>
+                function ldCopyBtn(btn) {
+                    var val = btn.getAttribute('data-copy') || '';
+                    if (navigator.clipboard && val) navigator.clipboard.writeText(val);
+                    var old = btn.textContent;
+                    btn.textContent = '✓';
+                    setTimeout(function(){ btn.textContent = old; }, 1000);
+                }
+                function ldToggleSecret(id, btn) {
+                    var el = document.getElementById(id);
+                    if (!el) return;
+                    var shown = el.getAttribute('data-shown') === '1';
+                    el.textContent = shown ? '••••••••' : (el.getAttribute('data-val') || '');
+                    el.setAttribute('data-shown', shown ? '0' : '1');
+                }
+                </script>
             <?php endif; ?>
 
         <?php else: ?>

@@ -326,6 +326,22 @@ class RoutesPanel(ctk.CTkFrame):
                 pady=1,
             ).pack(side="right", padx=(4, 4), pady=4)
 
+            if not is_local and rt.get("group_distance") is not None:
+                try:
+                    gd_val = int(rt.get("group_distance") or 10)
+                except (TypeError, ValueError):
+                    gd_val = 10
+                ctk.CTkLabel(
+                    card,
+                    text=f"D:{gd_val}",
+                    font=theme.font_mono(9),
+                    text_color=theme.TEXT_SECONDARY,
+                    fg_color=theme.BG_CARD_ALT,
+                    corner_radius=5,
+                    padx=5,
+                    pady=1,
+                ).pack(side="right", padx=(2, 2), pady=4)
+
     def refresh(self, snap: LanRelaySnapshot) -> None:
         self._last_snap = snap
         self._render_exit_and_gw_options(list(snap.peers or []))

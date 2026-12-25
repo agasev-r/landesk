@@ -2451,16 +2451,19 @@ def test_admin_panel_lanrelay_ip_networks_and_vrf_e2e(tmp_path: Path):
         assert "100.64.10.5" in html
         csrf = re.search(r'name="csrf"\s+value="([^"]+)"', html).group(1)
 
-        # Open LanRelay tab & verify server status, telemetry + traffic dashboard + IP pool
+        # Open Monitor tab & verify server status, telemetry + traffic dashboard
+        mon_html = _get(op, f"{adm_url}?tab=monitor")
+        assert "5981" in mon_html
+        assert "18.5%" in mon_html
+        assert "340 / 2048 MB" in mon_html
+        assert "1d 1h 1m" in mon_html
+        assert "ACL drop: 3" in mon_html
+        assert "Топ трафіку пристроїв" in mon_html
+
+        # Open LanRelay tab & verify IP pool
         lr_html = _get(op, f"{adm_url}?tab=lanrelay")
         assert "SRV-CORE" in lr_html
         assert "100.64.10.5" in lr_html
-        assert "5981" in lr_html
-        assert "18.5%" in lr_html
-        assert "340 / 2048 MB" in lr_html
-        assert "1d 1h 1m" in lr_html
-        assert "ACL drop: 3" in lr_html
-        assert "Топ трафіку пристроїв" in lr_html
 
         # Manual IP reassignment
         lr_html = _post(op, {"csrf": csrf, "act": "admin_lr_set_ip", "device_id": "111222333", "virtual_ip": "100.64.88.99"})
@@ -3660,7 +3663,7 @@ def test_admin_php_live_monitor_endpoint(tmp_path: Path):
         )
         op.open(login_req, timeout=5.0).read()
 
-        html = op.open(f"{adm_url}?tab=lanrelay", timeout=5.0).read().decode("utf-8")
+        html = op.open(f"{adm_url}?tab=monitor", timeout=5.0).read().decode("utf-8")
         assert "lrLiveCard" in html
         assert "liveSessionsBody" in html
         assert "liveFlowsBody" in html
@@ -3686,6 +3689,234 @@ def test_admin_php_live_monitor_endpoint(tmp_path: Path):
         )
         op.open(close_req, timeout=5.0).read()
         assert closed_sids == ["abcdef0123456789abcdef0123456789"]
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        mock_srv.shutdown()
+        mock_srv.server_close()
+        mock_th.join(timeout=1.5)
+
+
+def test_group_distance_priority_and_failover():
+    """Перевіряє пріоритет маршрутів за group_distance (1..255, менше = вище) та failover між групами."""
+    from landesk.fqdn_dns import VrfRouterTable
+
+    router = VrfRouterTable(self_device_id="111222333")
+    peers_online = [
+        {"device_id": "200000001", "virtual_ip": "100.64.0.10", "online": True},
+        {"device_id": "200000002", "virtual_ip": "100.64.0.20", "online": True},
+    ]
+    routes = [
+        {"kind": "subnet", "target": "10.50.0.0/16", "primary_device_id": "200000002", "primary_ip": "100.64.0.20", "group_distance": 50},
+        {"kind": "subnet", "target": "10.50.0.0/16", "primary_device_id": "200000001", "primary_ip": "100.64.0.10", "group_distance": 5},
+        {"kind": "domain", "target": "app.corp.ua", "primary_device_id": "200000002", "primary_ip": "100.64.0.20", "group_distance": 40},
+        {"kind": "domain", "target": "app.corp.ua", "primary_device_id": "200000001", "primary_ip": "100.64.0.10", "group_distance": 8},
+        {"kind": "exit", "target": "0.0.0.0/0", "primary_device_id": "200000002", "primary_ip": "100.64.0.20", "group_distance": 100},
+        {"kind": "exit", "target": "0.0.0.0/0", "primary_device_id": "200000001", "primary_ip": "100.64.0.10", "group_distance": 10},
+    ]
+    router.update(routes, peers=peers_online)
+    assert router.resolve_ip_route("10.50.1.5")["next_hop"] == "100.64.0.10"
+    assert router.resolve_domain_route("app.corp.ua")["next_hop"] == "100.64.0.10"
+    assert router.resolve_ip_route("8.8.8.8")["next_hop"] == "100.64.0.10"
+
+    # Коли шлюз групи з меншою дистанцією офлайн — перемикання на наступну групу
+    peers_failover = [
+        {"device_id": "200000001", "virtual_ip": "100.64.0.10", "online": False},
+        {"device_id": "200000002", "virtual_ip": "100.64.0.20", "online": True},
+    ]
+    router.update(routes, peers=peers_failover)
+    assert router.resolve_ip_route("10.50.1.5")["next_hop"] == "100.64.0.20"
+    assert router.resolve_domain_route("app.corp.ua")["next_hop"] == "100.64.0.20"
+    assert router.resolve_ip_route("8.8.8.8")["next_hop"] == "100.64.0.20"
+
+
+@pytest.mark.skipif(shutil.which("php") is None, reason="PHP CLI не установлен")
+def test_admin_split_tabs_search_and_vpn_clients_ui(tmp_path: Path):
+    """Перевіряє поділ admin.php на monitor/lanrelay, пошук у таблицях, distance та L2TP/PPTP VPN-клієнтів."""
+    import http.cookiejar
+    import http.server
+    import re
+    import threading
+    import urllib.parse
+
+    adm_tok = "adm-split-secret-tok"
+    groups = [
+        {
+            "id": "grp1",
+            "name": "Kyiv Office",
+            "owner": "roman",
+            "mode": "mesh",
+            "distance": 15,
+            "join_code": "LD-AAAA-BBBB",
+            "members_info": [{"device_id": "679587108", "hostname": "PC-KYIV", "virtual_ip": "100.64.1.10", "role": "admin", "online": True}],
+            "routes": [],
+        }
+    ]
+    vpn_clients = [
+        {
+            "id": "vc1",
+            "group_id": "grp1",
+            "device_id": "vpn-vc1",
+            "name": "MikroTik-HQ",
+            "protocol": "both",
+            "username": "hq_gw",
+            "password": "StrongPassword99",
+            "virtual_ip": "100.64.2.50",
+            "enabled": True,
+            "online": True,
+        }
+    ]
+    events = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def _send_json(self, obj, code=200):
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            p = urllib.parse.urlsplit(self.path)
+            if p.path == "/admin/devices":
+                self._send_json({"ok": True, "devices": [{"device_id": "679587108", "hostname": "PC-KYIV", "virtual_ip": "100.64.1.10", "online": True}]})
+            elif p.path == "/admin/stats":
+                self._send_json({"ok": True, "version": "3.1", "online_devices": 1, "active_sessions": 0, "groups": 1, "blocked": 0, "vpn_clients_count": len(vpn_clients), "vpn_bridge_active": True})
+            elif p.path == "/lanrelay/vpn-info":
+                self._send_json({"ok": True, "server_host": "relay.hostnet.space", "l2tp_psk": "SuperSecretPSK123456", "vpn_bridge_active": True, "vpn_clients_count": len(vpn_clients)})
+            elif p.path == "/lanrelay/groups":
+                self._send_json({"ok": True, "groups": groups})
+            elif p.path == "/lanrelay/groups/grp1/vpn-clients":
+                self._send_json({"ok": True, "vpn_clients": vpn_clients})
+            else:
+                self._send_json({"ok": False, "error": "not found"}, 404)
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads((self.rfile.read(ln) or b"{}").decode("utf-8"))
+            events.append((self.path, body))
+            if self.path.startswith("/lanrelay/groups/grp1/vpn-clients"):
+                vc = {"id": "vc2", "group_id": "grp1", "device_id": "vpn-vc2", "name": body["name"], "protocol": body["protocol"], "username": body["username"], "password": body.get("password") or "AutoPass12", "virtual_ip": "100.64.2.51", "enabled": True, "online": False}
+                vpn_clients.append(vc)
+                self._send_json({"ok": True, "vpn_client": vc})
+            elif self.path.startswith("/lanrelay/vpn-clients/"):
+                self._send_json({"ok": True})
+            else:
+                self._send_json({"ok": True})
+
+        def do_PUT(self):
+            ln = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads((self.rfile.read(ln) or b"{}").decode("utf-8"))
+            events.append((self.path, body))
+            self._send_json({"ok": True, "group": groups[0]})
+
+        def do_DELETE(self):
+            events.append((self.path, {}))
+            self._send_json({"ok": True})
+
+    mock_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    mock_port = mock_srv.server_address[1]
+    mock_th = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+    mock_th.start()
+
+    site = tmp_path / "site_split"
+    shutil.copytree(WEB_SITE_DIR, site)
+    storage = site / "storage"
+    storage.mkdir(exist_ok=True)
+    db_file = storage / "landesk.sqlite"
+    adm_hash = subprocess.check_output(["php", "-r", "echo password_hash('AdminPass123', PASSWORD_DEFAULT);"], text=True).strip()
+    (storage / "config.php").write_text(
+        "<?php\n"
+        "if (!defined('LANDESK_APP')) exit;\n"
+        "return [\n"
+        "  'site_title' => 'desk.hostnet.space',\n"
+        "  'db_driver' => 'sqlite',\n"
+        f"  'sqlite_path' => {json.dumps(str(db_file))},\n"
+        "  'admin_user' => 'admin',\n"
+        f"  'admin_pass_hash' => '{adm_hash}',\n"
+        "  'relay_secret' => 'client-tok-only',\n"
+        f"  'relay_admin_secret' => {json.dumps(adm_tok)},\n"
+        f"  'external_relay_url' => 'http://127.0.0.1:{mock_port}',\n"
+        f"  'relay_storage' => {json.dumps(str(storage / 'relay_queue'))},\n"
+        "];\n",
+        encoding="utf-8",
+    )
+    (storage / "installed.lock").write_text("ok", encoding="utf-8")
+    db_php = str(site / "lib" / "db.php").replace("\\", "/")
+    subprocess.run(
+        ["php", "-r", f"define('LANDESK_APP', true); require '{db_php}'; $p=ld_pdo(); ld_init_schema($p, 'sqlite'); $p->prepare('INSERT INTO users (username, email, password_hash, is_verified, is_blocked, created_at) VALUES (?,?,?,1,0,?)')->execute(['roman','r@example.com',password_hash('Pass1234', PASSWORD_DEFAULT),ld_now()]);"],
+        check=True,
+    )
+
+    php_port = _free_port()
+    proc = subprocess.Popen(["php", "-S", f"127.0.0.1:{php_port}", "-t", str(site)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    adm_url = f"http://127.0.0.1:{php_port}/admin.php"
+    acc_url = f"http://127.0.0.1:{php_port}/account.php"
+    try:
+        op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                op.open(adm_url, timeout=2.0).read()
+                break
+            except Exception:
+                time.sleep(0.1)
+
+        # Admin login
+        op.open(urllib.request.Request(adm_url, data=urllib.parse.urlencode({"login": "1", "username": "admin", "password": "AdminPass123"}).encode("utf-8"), method="POST"), timeout=5.0).read()
+
+        # Monitor tab has live dashboard + search inputs, NO IP pool
+        mon_html = op.open(f"{adm_url}?tab=monitor", timeout=5.0).read().decode("utf-8")
+        assert 'id="lrLiveCard"' in mon_html
+        for sid in ("liveSessionsSearch", "liveFlowsSearch", "liveRoutesSearch", "liveTopDevsSearch", "ldApplyLiveFilters"):
+            assert sid in mon_html
+        assert 'id="lrPoolTable"' not in mon_html
+        assert adm_tok not in mon_html
+
+        # LanRelay tab has IP pool (exactly once), network search, distance, VPN client table, NO live card
+        lr_html = op.open(f"{adm_url}?tab=lanrelay", timeout=5.0).read().decode("utf-8")
+        assert lr_html.count('id="lrPoolTable"') == 1
+        assert "lrPoolSearch" in lr_html
+        assert "lrGroupsSearch" in lr_html
+        assert "D:15" in lr_html
+        assert "MikroTik-HQ" in lr_html
+        assert "100.64.2.50" in lr_html
+        assert 'id="lrLiveCard"' not in lr_html
+
+        # Users & Admins tabs have live search inputs
+        assert "usersSearch" in op.open(f"{adm_url}?tab=users", timeout=5.0).read().decode("utf-8")
+        assert "adminsSearch" in op.open(f"{adm_url}?tab=admins", timeout=5.0).read().decode("utf-8")
+
+        # User account.php shows distance & VPN clients and can add a new VPN client
+        op.open(urllib.request.Request(acc_url, data=urllib.parse.urlencode({"act": "login", "login": "roman", "password": "Pass1234"}).encode("utf-8"), method="POST"), timeout=5.0).read()
+        acc_html = op.open(f"{acc_url}?tab=lanrelay", timeout=5.0).read().decode("utf-8")
+        assert "D:15" in acc_html
+        assert "MikroTik-HQ" in acc_html
+        assert "relay.hostnet.space" in acc_html
+        csrf_u = re.search(r'name="csrf"\s+value="([^"]+)"', acc_html).group(1)
+        op.open(
+            urllib.request.Request(
+                acc_url,
+                data=urllib.parse.urlencode({
+                    "csrf": csrf_u,
+                    "act": "lr_vpn_add",
+                    "group_id": "grp1",
+                    "vpn_name": "Phone-L2TP",
+                    "vpn_protocol": "l2tp",
+                    "vpn_username": "phone_u1",
+                    "vpn_password": "PhonePass123",
+                }).encode("utf-8"),
+                method="POST",
+            ),
+            timeout=5.0,
+        ).read()
+        assert any("/lanrelay/groups/grp1/vpn-clients" in p and b.get("username") == "phone_u1" for p, b in events)
     finally:
         proc.terminate()
         try:

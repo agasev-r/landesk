@@ -721,6 +721,20 @@ class LanRelayDashboard(ctk.CTkFrame):
                     padx=7,
                     pady=1,
                 ).pack(side="left", padx=(8, 0))
+                try:
+                    gdist = int(g.get("distance") or 10)
+                except (TypeError, ValueError):
+                    gdist = 10
+                ctk.CTkLabel(
+                    row,
+                    text=f"D:{gdist}",
+                    font=theme.font_mono(9),
+                    text_color=theme.TEXT_SECONDARY,
+                    fg_color=theme.BG_CARD_ALT,
+                    corner_radius=6,
+                    padx=6,
+                    pady=1,
+                ).pack(side="left", padx=(5, 0))
                 if self._on_leave_group is not None:
                     ctk.CTkButton(
                         row,

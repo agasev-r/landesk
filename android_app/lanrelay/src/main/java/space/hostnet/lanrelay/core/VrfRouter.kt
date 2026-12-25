@@ -30,7 +30,7 @@ class VrfRouter(selfDeviceId: String = "") {
     private var domainRulesSig: Set<String> = emptySet()
     private val domainIpNextHop = LinkedHashMap<String, String>()
     private var bypassDomains: List<String> = DEFAULT_BYPASS_DOMAINS
-    private var exitRoute: VrfRouteRule? = null
+    private var exitRoutes: List<VrfRouteRule> = emptyList()
     private var onlineByIp: Map<String, Boolean> = emptyMap()
     private var peerIps: Set<String> = emptySet()
     private var exitNodeMode: String = "auto"
@@ -66,28 +66,34 @@ class VrfRouter(selfDeviceId: String = "") {
         val subs = ArrayList<SubnetEntry>()
         val doms = ArrayList<VrfRouteRule>()
         val newSig = HashSet<String>()
-        var exitRt: VrfRouteRule? = null
+        val exits = ArrayList<VrfRouteRule>()
         for (rt in routes) {
-            when (rt.kind) {
+            val gd = rt.groupDistance.coerceIn(1, 255)
+            val normRt = rt.copy(groupDistance = gd)
+            when (normRt.kind) {
                 "subnet" -> {
-                    parseCidr(rt.target)?.let { (netAddr, netInt, maskInt, prefix) ->
-                        subs.add(SubnetEntry(rt.target, netAddr, netInt, maskInt, prefix, rt))
+                    parseCidr(normRt.target)?.let { (netAddr, netInt, maskInt, prefix) ->
+                        subs.add(SubnetEntry(normRt.target, netAddr, netInt, maskInt, prefix, normRt))
                     }
                 }
                 "domain" -> {
-                    val norm = normalizeDomain(rt.target) ?: continue
-                    val normalized = rt.copy(target = norm)
+                    val norm = normalizeDomain(normRt.target) ?: continue
+                    val normalized = normRt.copy(target = norm)
                     doms.add(normalized)
-                    newSig.add("${normalized.target}|${normalized.primaryIp}|${normalized.backupIp}")
+                    newSig.add("${normalized.target}|${normalized.primaryIp}|${normalized.backupIp}|$gd")
                 }
                 "exit" -> {
-                    if (selfId.isNotEmpty() && rt.primaryDeviceId == selfId) continue
-                    exitRt = rt
+                    if (selfId.isNotEmpty() && normRt.primaryDeviceId == selfId) continue
+                    exits.add(normRt)
                 }
             }
         }
-        // Longest prefix match first
-        subs.sortByDescending { it.prefixLen }
+        // Longest prefix match first, then lowest groupDistance
+        subs.sortWith(compareByDescending<SubnetEntry> { it.prefixLen }.thenBy { it.rule.groupDistance })
+        // Exact domains before wildcards, then lowest groupDistance
+        doms.sortWith(compareBy<VrfRouteRule> { if (it.target.startsWith("*.")) 1 else 0 }.thenBy { it.groupDistance }.thenBy { it.target })
+        // Exit nodes ordered by lowest groupDistance
+        exits.sortBy { it.groupDistance }
 
         synchronized(lock) {
             subnetRoutes = subs
@@ -97,7 +103,7 @@ class VrfRouter(selfDeviceId: String = "") {
                 domainRulesSig = newSig
             }
             this.bypassDomains = bypassList
-            exitRoute = exitRt
+            exitRoutes = exits
             onlineByIp = onlineMap
             peerIps = validIps
         }
@@ -113,6 +119,17 @@ class VrfRouter(selfDeviceId: String = "") {
         return "" to false
     }
 
+    private fun pickBestRouteLocked(candidates: List<VrfRouteRule>): Pair<String, Boolean> {
+        if (candidates.isEmpty()) return "" to false
+        for (rt in candidates) {
+            val p = rt.primaryIp
+            val b = rt.backupIp
+            if (p.isNotEmpty() && (onlineByIp[p] ?: true)) return p to false
+            if (b.isNotEmpty() && (onlineByIp[b] == true)) return b to true
+        }
+        return pickNextHopLocked(candidates[0])
+    }
+
     private fun isBypassedLocked(domain: String): Boolean {
         for (pat in bypassDomains) {
             if (matchDomainPattern(domain, pat)) return true
@@ -126,12 +143,16 @@ class VrfRouter(selfDeviceId: String = "") {
 
     fun staticDomainTargets(): List<Pair<String, String>> {
         synchronized(lock) {
-            val out = ArrayList<Pair<String, String>>()
+            val byTarget = LinkedHashMap<String, MutableList<VrfRouteRule>>()
             for (rt in domainRoutes) {
                 val target = rt.target
                 if (target.startsWith("*.")) continue
                 if (isBypassedLocked(target)) continue
-                val nh = pickNextHopLocked(rt).first
+                byTarget.getOrPut(target) { ArrayList() }.add(rt)
+            }
+            val out = ArrayList<Pair<String, String>>()
+            for ((target, candidates) in byTarget) {
+                val nh = pickBestRouteLocked(candidates).first
                 if (nh.isNotEmpty()) out.add(target to nh)
             }
             return out
@@ -145,21 +166,19 @@ class VrfRouter(selfDeviceId: String = "") {
             if (isBypassedLocked(d)) {
                 return RouteDecision(action = "direct", kind = "bypass")
             }
-            val exact = domainRoutes.filter { !it.target.startsWith("*.") }
-            val wild = domainRoutes.filter { it.target.startsWith("*.") }
-            for (rt in exact + wild) {
-                if (matchDomainPattern(d, rt.target)) {
-                    val (nh, failover) = pickNextHopLocked(rt)
-                    if (nh.isNotEmpty()) {
-                        return RouteDecision("tunnel", "domain", nh, failover)
-                    }
+            val exactHits = domainRoutes.filter { !it.target.startsWith("*.") && matchDomainPattern(d, it.target) }
+            val wildHits = domainRoutes.filter { it.target.startsWith("*.") && matchDomainPattern(d, it.target) }
+            val hits = if (exactHits.isNotEmpty()) exactHits else wildHits
+            if (hits.isNotEmpty()) {
+                val (nh, failover) = pickBestRouteLocked(hits)
+                if (nh.isNotEmpty()) {
+                    return RouteDecision("tunnel", "domain", nh, failover)
                 }
             }
             when (exitNodeMode) {
                 "off" -> return RouteDecision(action = "direct")
                 "auto" -> {
-                    val rt = exitRoute ?: return RouteDecision(action = "direct")
-                    val (nh, failover) = pickNextHopLocked(rt)
+                    val (nh, failover) = pickBestRouteLocked(exitRoutes)
                     if (nh.isNotEmpty()) return RouteDecision("tunnel", "exit", nh, failover)
                 }
                 else -> {
@@ -207,10 +226,7 @@ class VrfRouter(selfDeviceId: String = "") {
         synchronized(lock) {
             return when (exitNodeMode) {
                 "off" -> ""
-                "auto" -> {
-                    val rt = exitRoute ?: return ""
-                    pickNextHopLocked(rt).first
-                }
+                "auto" -> pickBestRouteLocked(exitRoutes).first
                 else -> {
                     if (peerIps.isEmpty() || peerIps.contains(exitNodeMode)) exitNodeMode else ""
                 }
@@ -232,19 +248,28 @@ class VrfRouter(selfDeviceId: String = "") {
             if (!domHop.isNullOrEmpty()) {
                 return RouteDecision("tunnel", "domain", domHop, false)
             }
+            val subHits = ArrayList<VrfRouteRule>()
+            var bestPrefix = -1
             for (sub in subnetRoutes) {
                 if ((ipLong and sub.maskInt) == sub.networkInt) {
-                    val (nh, failover) = pickNextHopLocked(sub.rule)
-                    if (nh.isNotEmpty()) {
-                        return RouteDecision("tunnel", "subnet", nh, failover)
+                    if (bestPrefix < 0) bestPrefix = sub.prefixLen
+                    if (sub.prefixLen == bestPrefix) {
+                        subHits.add(sub.rule)
+                    } else {
+                        break
                     }
+                }
+            }
+            if (subHits.isNotEmpty()) {
+                val (nh, failover) = pickBestRouteLocked(subHits)
+                if (nh.isNotEmpty()) {
+                    return RouteDecision("tunnel", "subnet", nh, failover)
                 }
             }
             when (exitNodeMode) {
                 "off" -> return RouteDecision(action = "direct")
                 "auto" -> {
-                    val rt = exitRoute ?: return RouteDecision(action = "direct")
-                    val (nh, failover) = pickNextHopLocked(rt)
+                    val (nh, failover) = pickBestRouteLocked(exitRoutes)
                     if (nh.isNotEmpty()) return RouteDecision("tunnel", "exit", nh, failover)
                 }
                 else -> {

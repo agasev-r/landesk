@@ -23,10 +23,15 @@ type UDPPlane struct {
 	store     *LanRelayStore
 	hub       *RelayHub
 	telemetry *Telemetry
+	bridge    *VPNBridge
 }
 
 func (u *UDPPlane) SetTelemetry(t *Telemetry) {
 	u.telemetry = t
+}
+
+func (u *UDPPlane) SetVPNBridge(b *VPNBridge) {
+	u.bridge = b
 }
 
 func NewUDPPlane(listenAddr string, store *LanRelayStore, hub *RelayHub) (*UDPPlane, error) {
@@ -85,6 +90,37 @@ func ipv4BytesToString(b []byte) string {
 	return fmt.Sprintf("%d.%d.%d.%d", b[0], b[1], b[2], b[3])
 }
 
+func (u *UDPPlane) SendBridgePacket(srcID, dstID, srcIP, dstIP string, blob []byte, dstEndpoint string) {
+	if u.conn == nil || dstEndpoint == "" {
+		return
+	}
+	sIP := net.ParseIP(srcIP).To4()
+	dIP := net.ParseIP(dstIP).To4()
+	if sIP == nil || dIP == nil {
+		return
+	}
+	dstAddr, err := net.ResolveUDPAddr("udp", dstEndpoint)
+	if err != nil {
+		return
+	}
+	pkt := make([]byte, 13+len(blob))
+	copy(pkt[:4], udpMagic)
+	pkt[4] = udpTypeRelay
+	copy(pkt[5:9], sIP)
+	copy(pkt[9:13], dIP)
+	copy(pkt[13:], blob)
+	if n, err := u.conn.WriteToUDP(pkt, dstAddr); err == nil && u.telemetry != nil {
+		u.telemetry.RecordUDPOut(n)
+		if srcID != "" {
+			u.telemetry.RecordDeviceTraffic(srcID, 0, uint64(n), 1)
+		}
+		if dstID != "" {
+			u.telemetry.RecordDeviceTraffic(dstID, uint64(n), 0, 1)
+		}
+		u.telemetry.RecordUDPFlow(srcID, dstID, srcIP, dstIP, uint64(n))
+	}
+}
+
 func (u *UDPPlane) HandlePacket(pkt []byte, remote *net.UDPAddr) {
 	if len(pkt) < 5 || string(pkt[:4]) != udpMagic {
 		return
@@ -134,7 +170,30 @@ func (u *UDPPlane) HandlePacket(pkt []byte, remote *net.UDPAddr) {
 		}
 		srcDev, hasSrc := u.store.GetDeviceByVirtualIP(srcIP)
 		dstDev, ok := u.store.GetDeviceByVirtualIP(dstIP)
-		if !ok || dstDev.UDPEndpoint == "" {
+		if !ok || dstDev.Blocked {
+			return
+		}
+		if dstDev.IsVPNBridge {
+			if u.bridge == nil || !hasSrc || srcDev.PubKey == "" {
+				return
+			}
+			vc, vok := u.store.GetVPNClientByDeviceID(dstDev.DeviceID)
+			if !vok || !vc.Enabled || vc.PrivKeyB64 == "" {
+				return
+			}
+			plain, err := BridgeDecrypt(vc.PrivKeyB64, srcDev.PubKey, pkt[13:])
+			if err != nil {
+				return
+			}
+			if err := u.bridge.WriteToTUN(plain); err == nil && u.telemetry != nil {
+				u.telemetry.RecordUDPOut(len(pkt))
+				u.telemetry.RecordDeviceTraffic(srcDev.DeviceID, 0, uint64(len(pkt)), 1)
+				u.telemetry.RecordDeviceTraffic(dstDev.DeviceID, uint64(len(plain)), 0, 1)
+				u.telemetry.RecordUDPFlow(srcDev.DeviceID, dstDev.DeviceID, srcIP, dstIP, uint64(len(pkt)))
+			}
+			return
+		}
+		if dstDev.UDPEndpoint == "" {
 			return
 		}
 		dstAddr, err := net.ResolveUDPAddr("udp", dstDev.UDPEndpoint)

@@ -20,7 +20,7 @@ import (
 const (
 	maxPushBytes    = 8 * 1024 * 1024
 	maxOnlineRooms  = 200
-	relayVersionStr = "3.0"
+	relayVersionStr = "3.1"
 	relayServiceStr = "HostNet LanDesk Go Relay"
 )
 
@@ -100,9 +100,11 @@ func (s *RelaySession) closeLocked() {
 }
 
 type RelayHub struct {
-	cfg       Config
-	store     *LanRelayStore
-	telemetry *Telemetry
+	cfg          Config
+	store        *LanRelayStore
+	telemetry    *Telemetry
+	bridge       *VPNBridge
+	onVPNChanged func()
 
 	mu       sync.RWMutex
 	rooms    map[string]*RoomState
@@ -111,6 +113,20 @@ type RelayHub struct {
 
 func (h *RelayHub) SetTelemetry(t *Telemetry) {
 	h.telemetry = t
+}
+
+func (h *RelayHub) SetVPNBridge(b *VPNBridge) {
+	h.bridge = b
+}
+
+func (h *RelayHub) SetOnVPNChanged(fn func()) {
+	h.onVPNChanged = fn
+}
+
+func (h *RelayHub) notifyVPNChanged() {
+	if h.onVPNChanged != nil {
+		h.onVPNChanged()
+	}
 }
 
 func NewRelayHub(cfg Config, store *LanRelayStore) *RelayHub {
@@ -227,8 +243,11 @@ func (h *RelayHub) IsRoomOnline(roomID string) bool {
 	if ok && time.Since(hb) <= ttl {
 		return true
 	}
-	// Standalone LanRelay.exe and Android LanRelay.apk stay online via /lanrelay/device/{id}/key and UDP STUN.
+	// Standalone LanRelay.exe, Android LanRelay.apk, and PPP VPN clients stay online via keys/UDP/PPP route table.
 	if dev, dok := h.store.GetDevice(roomID); dok {
+		if dev.IsVPNBridge && h.bridge != nil && h.bridge.IsIPOnlineOnPPP(dev.VirtualIP) {
+			return true
+		}
 		cutoff := time.Now().Unix() - int64(h.cfg.RoomTTLSec)
 		if dev.LastSeen >= cutoff || dev.UDPSeenAt >= cutoff {
 			return true
@@ -876,15 +895,17 @@ func (h *RelayHub) handleAdminStats(w http.ResponseWriter, r *http.Request) {
 
 	devCount, grpCount, blkCount := h.store.Counts()
 	resp := map[string]interface{}{
-		"ok":              true,
-		"service":         relayServiceStr,
-		"version":         relayVersionStr,
-		"rooms_cached":    rooms,
-		"online_devices":  online,
-		"active_sessions": sessions,
-		"total_devices":   devCount,
-		"groups":          grpCount,
-		"blocked":         blkCount,
+		"ok":                true,
+		"service":           relayServiceStr,
+		"version":           relayVersionStr,
+		"rooms_cached":      rooms,
+		"online_devices":    online,
+		"active_sessions":   sessions,
+		"total_devices":     devCount,
+		"groups":            grpCount,
+		"blocked":           blkCount,
+		"vpn_clients_count": h.store.VPNClientCount(),
+		"vpn_bridge_active": h.bridge != nil && h.bridge.IsActive(),
 	}
 	if h.telemetry != nil {
 		sysSnap, trafSnap, topDevs := h.telemetry.SnapshotWithOnline(h.store, h.IsRoomOnline)
@@ -913,6 +934,7 @@ type liveSessionView struct {
 type liveRouteView struct {
 	GroupID       string `json:"group_id"`
 	GroupName     string `json:"group_name"`
+	GroupDistance int    `json:"group_distance"`
 	RouteID       string `json:"route_id"`
 	Kind          string `json:"kind"`
 	Target        string `json:"target"`
@@ -1004,16 +1026,18 @@ func (h *RelayHub) handleAdminLive(w http.ResponseWriter, r *http.Request) {
 	groups := h.store.ListGroups("")
 	routes := make([]liveRouteView, 0)
 	for _, g := range groups {
+		gd := normalizeDistance(g.Distance)
 		for _, rt := range g.Routes {
 			rv := liveRouteView{
-				GroupID:   g.ID,
-				GroupName: g.Name,
-				RouteID:   rt.ID,
-				Kind:      rt.Kind,
-				Target:    rt.Target,
-				PrimaryID: rt.PrimaryDeviceID,
-				BackupID:  rt.BackupDeviceID,
-				Enabled:   rt.Enabled,
+				GroupID:       g.ID,
+				GroupName:     g.Name,
+				GroupDistance: gd,
+				RouteID:       rt.ID,
+				Kind:          rt.Kind,
+				Target:        rt.Target,
+				PrimaryID:     rt.PrimaryDeviceID,
+				BackupID:      rt.BackupDeviceID,
+				Enabled:       rt.Enabled,
 			}
 			if rt.PrimaryDeviceID != "" {
 				if pd, ok := h.store.GetDevice(rt.PrimaryDeviceID); ok {
@@ -1043,6 +1067,15 @@ func (h *RelayHub) handleAdminLive(w http.ResponseWriter, r *http.Request) {
 			routes = append(routes, rv)
 		}
 	}
+	sort.Slice(routes, func(i, j int) bool {
+		if routes[i].GroupDistance != routes[j].GroupDistance {
+			return routes[i].GroupDistance < routes[j].GroupDistance
+		}
+		if routes[i].GroupName != routes[j].GroupName {
+			return routes[i].GroupName < routes[j].GroupName
+		}
+		return routes[i].RouteID < routes[j].RouteID
+	})
 
 	devCount, grpCount, blkCount := h.store.Counts()
 	var sysSnap SystemSnapshot
@@ -1066,22 +1099,24 @@ func (h *RelayHub) handleAdminLive(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok": true,
 		"server": map[string]interface{}{
-			"service":     relayServiceStr,
-			"version":     relayVersionStr,
-			"listen_http": listenHTTP,
-			"listen_udp":  listenUDP,
-			"timestamp":   nowUnix,
-			"uptime_sec":  sysSnap.UptimeSec,
+			"service":           relayServiceStr,
+			"version":           relayVersionStr,
+			"listen_http":       listenHTTP,
+			"listen_udp":        listenUDP,
+			"timestamp":         nowUnix,
+			"uptime_sec":        sysSnap.UptimeSec,
+			"vpn_bridge_active": h.bridge != nil && h.bridge.IsActive(),
 		},
 		"counts": map[string]interface{}{
-			"online_devices":   len(seenOnline),
-			"rooms_cached":     roomsCached,
-			"active_sessions":  len(sessions),
-			"total_devices":    devCount,
-			"groups":           grpCount,
-			"blocked":          blkCount,
-			"active_udp_peers": activeUDPPeers,
-			"active_routes":    len(routes),
+			"online_devices":    len(seenOnline),
+			"rooms_cached":      roomsCached,
+			"active_sessions":   len(sessions),
+			"total_devices":     devCount,
+			"groups":            grpCount,
+			"blocked":           blkCount,
+			"active_udp_peers":  activeUDPPeers,
+			"active_routes":     len(routes),
+			"vpn_clients_count": h.store.VPNClientCount(),
 		},
 		"system":  sysSnap,
 		"traffic": trafSnap,

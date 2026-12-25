@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net"
@@ -930,5 +932,239 @@ func TestAdminLiveTelemetryAndSessionClose(t *testing.T) {
 	_ = json.Unmarshal(lBody2, &live2)
 	if len(live2.Sessions) != 0 {
 		t.Fatalf("expected 0 sessions after close, got %d", len(live2.Sessions))
+	}
+}
+
+func TestBridgeCryptoRFC7748AndRoundTrip(t *testing.T) {
+	// RFC 7748 section 6.1 test vectors
+	mustHex32 := func(s string) [32]byte {
+		b, err := hex.DecodeString(s)
+		if err != nil || len(b) != 32 {
+			t.Fatalf("bad hex32 %q: %v", s, err)
+		}
+		var out [32]byte
+		copy(out[:], b)
+		return out
+	}
+	alicePriv := mustHex32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+	alicePubWant := mustHex32("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+	bobPriv := mustHex32("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+	bobPubWant := mustHex32("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+	sharedWant := mustHex32("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+
+	alicePub, err := X25519ScalarMult(alicePriv, x25519Basepoint)
+	if err != nil || alicePub != alicePubWant {
+		t.Fatalf("alice pub mismatch: err=%v got=%x", err, alicePub)
+	}
+	bobPub, err := X25519ScalarMult(bobPriv, x25519Basepoint)
+	if err != nil || bobPub != bobPubWant {
+		t.Fatalf("bob pub mismatch: err=%v got=%x", err, bobPub)
+	}
+	sh1, err := X25519ScalarMult(alicePriv, bobPub)
+	if err != nil || sh1 != sharedWant {
+		t.Fatalf("alice shared mismatch: err=%v got=%x", err, sh1)
+	}
+	sh2, err := X25519ScalarMult(bobPriv, alicePub)
+	if err != nil || sh2 != sharedWant {
+		t.Fatalf("bob shared mismatch: err=%v got=%x", err, sh2)
+	}
+
+	// Encrypt/decrypt roundtrip using generated keypairs
+	pA, pubA, err := GenerateX25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pB, pubB, err := GenerateX25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := base64.StdEncoding.DecodeString(pubA); err != nil || len(raw) != 32 {
+		t.Fatalf("invalid pubA len: %d %v", len(raw), err)
+	}
+	msg := []byte("IPv4-packet-payload-0123456789")
+	ct, err := BridgeEncrypt(pA, pubB, msg)
+	if err != nil {
+		t.Fatalf("encrypt failed: %v", err)
+	}
+	pt, err := BridgeDecrypt(pB, pubA, ct)
+	if err != nil || !bytes.Equal(pt, msg) {
+		t.Fatalf("decrypt mismatch: err=%v pt=%q", err, pt)
+	}
+	// Tampered ciphertext must fail authentication
+	ct[len(ct)-1] ^= 0xFF
+	if _, err := BridgeDecrypt(pB, pubA, ct); err == nil {
+		t.Fatal("expected GCM auth failure for tampered blob")
+	}
+}
+
+func TestGroupDistanceAndVPNClientCRUDAndChapSecrets(t *testing.T) {
+	store, err := NewLanRelayStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientTok := "cli-tok-vpn"
+	adminTok := "adm-tok-vpn"
+	vpnNotify := 0
+	hub := NewRelayHub(Config{
+		RelayToken:    clientTok,
+		AdminToken:    adminTok,
+		RoomTTLSec:    45,
+		SessionTTLSec: 120,
+		VPNHost:       "relay.hostnet.space",
+		L2TPPSK:       "test-psk-value-1234",
+	}, store)
+	hub.SetOnVPNChanged(func() { vpnNotify++ })
+	mux := http.NewServeMux()
+	hub.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Create two groups with explicit distances (backup=50, primary=5)
+	st, b1 := doReq(t, http.MethodPost, srv.URL+"/lanrelay/groups", adminTok, []byte(`{"name":"BackupNet","owner":"roman","mode":"mesh","distance":50}`))
+	if st != http.StatusOK {
+		t.Fatalf("create g1 failed: %d %s", st, b1)
+	}
+	var r1 struct {
+		Group Group `json:"group"`
+	}
+	_ = json.Unmarshal(b1, &r1)
+	if r1.Group.Distance != 50 {
+		t.Fatalf("expected distance=50, got %d", r1.Group.Distance)
+	}
+
+	st, b2 := doReq(t, http.MethodPost, srv.URL+"/lanrelay/groups", adminTok, []byte(`{"name":"PrimaryNet","owner":"roman","mode":"mesh","distance":5}`))
+	if st != http.StatusOK {
+		t.Fatalf("create g2 failed: %d %s", st, b2)
+	}
+	var r2 struct {
+		Group Group `json:"group"`
+	}
+	_ = json.Unmarshal(b2, &r2)
+	if r2.Group.Distance != 5 {
+		t.Fatalf("expected distance=5, got %d", r2.Group.Distance)
+	}
+
+	// Default distance when omitted = 10; >255 clamps to 255
+	st, bDef := doReq(t, http.MethodPost, srv.URL+"/lanrelay/groups", adminTok, []byte(`{"name":"DefNet","owner":"roman","mode":"mesh"}`))
+	if st != http.StatusOK {
+		t.Fatalf("create def failed: %d %s", st, bDef)
+	}
+	var rDef struct {
+		Group Group `json:"group"`
+	}
+	_ = json.Unmarshal(bDef, &rDef)
+	if rDef.Group.Distance != 10 {
+		t.Fatalf("expected default distance=10, got %d", rDef.Group.Distance)
+	}
+	st, bClamp := doReq(t, http.MethodPut, srv.URL+"/lanrelay/groups/"+rDef.Group.ID+"?owner=roman", adminTok, []byte(`{"distance":999}`))
+	if st != http.StatusOK {
+		t.Fatalf("clamp update failed: %d %s", st, bClamp)
+	}
+	var rClamp struct {
+		Group Group `json:"group"`
+	}
+	_ = json.Unmarshal(bClamp, &rClamp)
+	if rClamp.Group.Distance != 255 {
+		t.Fatalf("expected clamped distance=255, got %d", rClamp.Group.Distance)
+	}
+
+	// Join device to both groups and verify sorted Groups & VrfRoutes by distance
+	store.UpsertDevice("910000001", "Client1", "10.0.0.1", "1.1.1.1", "3.1")
+	store.UpsertDevice("910000002", "GW-Slow", "10.0.0.2", "1.1.1.2", "3.1")
+	store.UpsertDevice("910000003", "GW-Fast", "10.0.0.3", "1.1.1.3", "3.1")
+	store.JoinGroup("910000001", r1.Group.JoinCode, "member")
+	store.JoinGroup("910000002", r1.Group.JoinCode, "member")
+	store.JoinGroup("910000001", r2.Group.JoinCode, "member")
+	store.JoinGroup("910000003", r2.Group.JoinCode, "member")
+	store.ReplaceRoutes(r1.Group.ID, []VrfRoute{{ID: "slow", Kind: "subnet", Target: "10.99.0.0/16", PrimaryDeviceID: "910000002", Enabled: true}})
+	store.ReplaceRoutes(r2.Group.ID, []VrfRoute{{ID: "fast", Kind: "subnet", Target: "10.99.0.0/16", PrimaryDeviceID: "910000003", Enabled: true}})
+
+	cfg, ok := store.BuildDeviceConfig("910000001", nil)
+	if !ok || len(cfg.Groups) != 2 || cfg.Groups[0].ID != r2.Group.ID || cfg.Groups[0].Distance != 5 {
+		t.Fatalf("groups not sorted by distance: %+v", cfg.Groups)
+	}
+	if len(cfg.VrfRoutes) != 2 || cfg.VrfRoutes[0].ID != "fast" || cfg.VrfRoutes[0].GroupDistance != 5 || cfg.VrfRoutes[1].ID != "slow" || cfg.VrfRoutes[1].GroupDistance != 50 {
+		t.Fatalf("vrf routes not sorted by group_distance: %+v", cfg.VrfRoutes)
+	}
+
+	// Client token must be forbidden on vpn endpoints
+	if code, _ := doReq(t, http.MethodGet, srv.URL+"/lanrelay/vpn-info", clientTok, nil); code != http.StatusForbidden {
+		t.Fatalf("expected 403 on vpn-info for client token, got %d", code)
+	}
+	if code, _ := doReq(t, http.MethodPost, srv.URL+"/lanrelay/groups/"+r2.Group.ID+"/vpn-clients", clientTok, []byte(`{"name":"x","protocol":"l2tp","username":"usr1","password":"secret123"}`)); code != http.StatusForbidden {
+		t.Fatalf("expected 403 on create vpn client for client token, got %d", code)
+	}
+
+	// Admin vpn-info
+	st, infoBody := doReq(t, http.MethodGet, srv.URL+"/lanrelay/vpn-info", adminTok, nil)
+	if st != http.StatusOK || !strings.Contains(string(infoBody), "relay.hostnet.space") || !strings.Contains(string(infoBody), "test-psk-value-1234") {
+		t.Fatalf("unexpected vpn-info: %d %s", st, infoBody)
+	}
+
+	// Create VPN client in PrimaryNet
+	st, vcBody := doReq(t, http.MethodPost, srv.URL+"/lanrelay/groups/"+r2.Group.ID+"/vpn-clients?owner=roman", adminTok, []byte(`{"name":"MikroTik-Office","protocol":"both","username":"office_gw","password":"StrongPass99"}`))
+	if st != http.StatusOK {
+		t.Fatalf("create vpn client failed: %d %s", st, vcBody)
+	}
+	if strings.Contains(string(vcBody), "priv_key") {
+		t.Fatalf("private key leaked in API response: %s", vcBody)
+	}
+	var vcResp struct {
+		VPNClient VPNClientView `json:"vpn_client"`
+	}
+	_ = json.Unmarshal(vcBody, &vcResp)
+	vc := vcResp.VPNClient
+	if !strings.HasPrefix(vc.VirtualIP, "100.") || vc.Username != "office_gw" || !vc.Enabled {
+		t.Fatalf("unexpected vpn client: %+v", vc)
+	}
+	if vpnNotify < 1 {
+		t.Fatal("expected onVPNChanged callback on create")
+	}
+
+	// Duplicate username rejected
+	if code, _ := doReq(t, http.MethodPost, srv.URL+"/lanrelay/groups/"+r2.Group.ID+"/vpn-clients?owner=roman", adminTok, []byte(`{"name":"Dup","protocol":"pptp","username":"OFFICE_GW","password":"StrongPass99"}`)); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on duplicate username, got %d", code)
+	}
+
+	// Owner check blocks other user
+	if code, _ := doReq(t, http.MethodGet, srv.URL+"/lanrelay/groups/"+r2.Group.ID+"/vpn-clients?owner=hacker", adminTok, nil); code != http.StatusForbidden {
+		t.Fatalf("expected 403 for wrong owner, got %d", code)
+	}
+
+	// VPN client can communicate with peer in same group, not outsider in BackupNet
+	d1, _ := store.GetDevice("910000001")
+	d2, _ := store.GetDevice("910000002")
+	if !store.CanCommunicate(vc.VirtualIP, d1.VirtualIP) {
+		t.Fatal("vpn client should reach peer in same group")
+	}
+	if store.CanCommunicate(vc.VirtualIP, d2.VirtualIP) {
+		t.Fatal("vpn client must not reach peer in different group")
+	}
+	if entries := store.RenderChapSecretsEntries(); len(entries) != 1 || entries[0].VirtualIP != vc.VirtualIP {
+		t.Fatalf("unexpected chap-secrets entries: %+v", entries)
+	}
+
+	// Disable VPN client -> excluded from chap-secrets and blocked in ACL
+	st, _ = doReq(t, http.MethodPost, srv.URL+"/lanrelay/vpn-clients/"+vc.ID+"/toggle?owner=roman", adminTok, []byte(`{"enabled":false}`))
+	if st != http.StatusOK {
+		t.Fatalf("toggle disable failed: %d", st)
+	}
+	if entries := store.RenderChapSecretsEntries(); len(entries) != 0 {
+		t.Fatalf("disabled client must be excluded from chap-secrets: %+v", entries)
+	}
+	if store.CanCommunicate(vc.VirtualIP, d1.VirtualIP) {
+		t.Fatal("disabled vpn client must be blocked by ACL")
+	}
+
+	// Delete group cleans up VPN client & releases virtual IP
+	st, _ = doReq(t, http.MethodDelete, srv.URL+"/lanrelay/groups/"+r2.Group.ID+"?owner=roman", adminTok, nil)
+	if st != http.StatusOK {
+		t.Fatalf("delete group failed: %d", st)
+	}
+	if store.VPNClientCount() != 0 {
+		t.Fatalf("expected 0 vpn clients after group delete, got %d", store.VPNClientCount())
+	}
+	if _, exists := store.GetDeviceByVirtualIP(vc.VirtualIP); exists {
+		t.Fatal("vpn client virtual IP should be freed on group delete")
 	}
 }

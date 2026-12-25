@@ -13,6 +13,16 @@ from .wintun_drv import bind_socket_to_interface
 DEFAULT_BYPASS_DOMAINS = ("*.hostnet.space",)
 
 
+def _group_distance(rt: Dict) -> int:
+    try:
+        d = int(rt.get("group_distance") or 10)
+    except (TypeError, ValueError):
+        return 10
+    if d <= 0:
+        return 10
+    return min(255, d)
+
+
 def _normalize_domain(name: str) -> str:
     return (name or "").strip().lower().rstrip(".")
 
@@ -149,7 +159,7 @@ class VrfRouterTable:
         self._domain_rules_sig: set = set()
         self._domain_ip_next_hop: Dict[str, str] = {}
         self._subnet_routes: List[Tuple[ipaddress.IPv4Network, Dict]] = []
-        self._exit_route: Optional[Dict] = None
+        self._exit_routes: List[Dict] = []
         self._exit_mode: str = "auto"  # "auto" | "off" | "<peer_ip>"
         self._online_by_ip: Dict[str, bool] = {}
 
@@ -164,13 +174,23 @@ class VrfRouterTable:
         with self._lock:
             return self._exit_mode
 
+    def _pick_route_from_list(self, candidates: List[Dict]) -> Tuple[str, bool]:
+        if not candidates:
+            return "", False
+        for rt in candidates:
+            pip = str(rt.get("primary_ip") or "").strip()
+            bip = str(rt.get("backup_ip") or "").strip()
+            if pip and self._online_by_ip.get(pip, True):
+                return pip, False
+            if bip and self._online_by_ip.get(bip, False):
+                return bip, True
+        return self._pick_next_hop(candidates[0])
+
     def _resolve_active_exit_locked(self) -> Tuple[str, bool]:
         if self._exit_mode == "off":
             return "", False
         if self._exit_mode == "auto":
-            if self._exit_route is None:
-                return "", False
-            return self._pick_next_hop(self._exit_route)
+            return self._pick_route_from_list(self._exit_routes)
         return self._exit_mode, False
 
     def update(
@@ -194,33 +214,43 @@ class VrfRouterTable:
         dom_routes: List[Dict] = []
         dom_sig = set()
         sub_routes: List[Tuple[ipaddress.IPv4Network, Dict]] = []
-        exit_rt: Optional[Dict] = None
+        exit_rts: List[Dict] = []
 
         for rt in vrf_routes or []:
             kind = str(rt.get("kind") or "").strip().lower()
             target = str(rt.get("target") or "").strip()
             primary_id = str(rt.get("primary_device_id") or "").strip()
+            gd = _group_distance(rt)
             if kind == "domain" and target:
                 norm_t = _normalize_domain(target)
                 if norm_t:
                     item = dict(rt)
                     item["target"] = norm_t
+                    item["group_distance"] = gd
                     dom_routes.append(item)
-                    dom_sig.add((norm_t, str(item.get("primary_ip") or "").strip(), str(item.get("backup_ip") or "").strip()))
+                    dom_sig.add((norm_t, str(item.get("primary_ip") or "").strip(), str(item.get("backup_ip") or "").strip(), gd))
             elif kind == "subnet" and target:
                 try:
                     net = ipaddress.IPv4Network(target, strict=False)
-                    sub_routes.append((net, dict(rt)))
+                    item = dict(rt)
+                    item["group_distance"] = gd
+                    sub_routes.append((net, item))
                 except ValueError:
                     continue
             elif kind == "exit":
                 # Self-loop guard: gateway never routes 0.0.0.0/0 back into itself
                 if self._self_device_id and primary_id == self._self_device_id:
                     continue
-                exit_rt = dict(rt)
+                item = dict(rt)
+                item["group_distance"] = gd
+                exit_rts.append(item)
 
-        # Longest prefix match first for subnets
-        sub_routes.sort(key=lambda item: item[0].prefixlen, reverse=True)
+        # Exact domains before wildcards, then lowest group_distance first
+        dom_routes.sort(key=lambda r: (1 if str(r.get("target") or "").startswith("*.") else 0, _group_distance(r), str(r.get("target") or "")))
+        # Longest prefix match first for subnets, then lowest group_distance
+        sub_routes.sort(key=lambda item: (-item[0].prefixlen, _group_distance(item[1])))
+        # Exit nodes ordered by lowest group_distance
+        exit_rts.sort(key=_group_distance)
 
         with self._lock:
             self._bypass_domains = bypass
@@ -229,7 +259,7 @@ class VrfRouterTable:
                 self._domain_ip_next_hop.clear()
                 self._domain_rules_sig = dom_sig
             self._subnet_routes = sub_routes
-            self._exit_route = exit_rt
+            self._exit_routes = exit_rts
             self._online_by_ip = online_map
 
     def has_domain_routes(self) -> bool:
@@ -239,14 +269,17 @@ class VrfRouterTable:
     def static_domain_targets(self) -> List[Tuple[str, str]]:
         """Возвращает (domain, next_hop) для не-wildcard доменных правил вне списка bypass."""
         with self._lock:
-            out: List[Tuple[str, str]] = []
+            by_target: Dict[str, List[Dict]] = {}
             for rt in self._domain_routes:
                 target = str(rt.get("target") or "").strip()
                 if not target or target.startswith("*."):
                     continue
                 if any(match_domain_pattern(target, pat) for pat in self._bypass_domains):
                     continue
-                nh, _ = self._pick_next_hop(rt)
+                by_target.setdefault(target, []).append(rt)
+            out: List[Tuple[str, str]] = []
+            for target, candidates in by_target.items():
+                nh, _ = self._pick_route_from_list(candidates)
                 if nh:
                     out.append((target, nh))
             return out
@@ -311,21 +344,22 @@ class VrfRouterTable:
             for pat in self._bypass_domains:
                 if match_domain_pattern(d, pat):
                     return {"action": "bypass", "domain": d, "pattern": pat}
-            # 2. Exact domain rules take precedence over wildcard domain rules
-            exact = [r for r in self._domain_routes if not str(r.get("target") or "").startswith("*.")]
-            wild = [r for r in self._domain_routes if str(r.get("target") or "").startswith("*.")]
-            for rt in exact + wild:
-                if match_domain_pattern(d, str(rt.get("target") or "")):
-                    nh, failover = self._pick_next_hop(rt)
-                    if nh:
-                        return {
-                            "action": "tunnel",
-                            "kind": "domain",
-                            "domain": d,
-                            "target": rt.get("target"),
-                            "next_hop": nh,
-                            "failover": failover,
-                        }
+            # 2. Exact domain rules take precedence over wildcard; ties broken by lowest group_distance & online health
+            exact_hits = [r for r in self._domain_routes if not str(r.get("target") or "").startswith("*.") and match_domain_pattern(d, str(r.get("target") or ""))]
+            wild_hits = [r for r in self._domain_routes if str(r.get("target") or "").startswith("*.") and match_domain_pattern(d, str(r.get("target") or ""))]
+            hits = exact_hits if exact_hits else wild_hits
+            if hits:
+                nh, failover = self._pick_route_from_list(hits)
+                if nh:
+                    chosen = hits[0]
+                    return {
+                        "action": "tunnel",
+                        "kind": "domain",
+                        "domain": d,
+                        "target": chosen.get("target"),
+                        "next_hop": nh,
+                        "failover": failover,
+                    }
             # 3. Fallback to Exit Node if configured / forced locally
             nh, failover = self._resolve_active_exit_locked()
             if nh:
@@ -356,18 +390,27 @@ class VrfRouterTable:
                     "next_hop": dom_nh,
                     "failover": False,
                 }
+            sub_hits: List[Tuple[ipaddress.IPv4Network, Dict]] = []
+            best_prefix = -1
             for net, rt in self._subnet_routes:
                 if addr in net:
-                    nh, failover = self._pick_next_hop(rt)
-                    if nh:
-                        return {
-                            "action": "tunnel",
-                            "kind": "subnet",
-                            "ip": ip_str,
-                            "target": str(net),
-                            "next_hop": nh,
-                            "failover": failover,
-                        }
+                    if best_prefix < 0:
+                        best_prefix = net.prefixlen
+                    if net.prefixlen == best_prefix:
+                        sub_hits.append((net, rt))
+                    else:
+                        break
+            if sub_hits:
+                nh, failover = self._pick_route_from_list([item[1] for item in sub_hits])
+                if nh:
+                    return {
+                        "action": "tunnel",
+                        "kind": "subnet",
+                        "ip": ip_str,
+                        "target": str(sub_hits[0][0]),
+                        "next_hop": nh,
+                        "failover": failover,
+                    }
             nh, failover = self._resolve_active_exit_locked()
             if nh:
                 return {

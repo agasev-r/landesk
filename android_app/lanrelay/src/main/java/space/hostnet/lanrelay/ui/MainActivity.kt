@@ -636,7 +636,7 @@ class MainActivity : AppCompatActivity() {
                 row.addView(textTv)
 
                 val tagTv = TextView(this).apply {
-                    text = I18n.t(if (rt.local) "route_tag_local" else "route_tag_cloud")
+                    text = if (rt.local) I18n.t("route_tag_local") else "${I18n.t("route_tag_cloud")} · D:${rt.groupDistance}"
                     textSize = 10f
                     setPadding((6 * dp).toInt(), (2 * dp).toInt(), (6 * dp).toInt(), (2 * dp).toInt())
                     setBackgroundResource(if (rt.local) R.drawable.bg_gw_badge else R.drawable.bg_badge_neutral)
@@ -781,7 +781,7 @@ class MainActivity : AppCompatActivity() {
         override fun onBindViewHolder(holder: VH, position: Int) {
             val g = items[position]
             holder.name.text = g.name
-            holder.mode.text = g.mode.uppercase()
+            holder.mode.text = "${g.mode.uppercase()} · D:${g.distance}"
             holder.btnLeave.text = I18n.t("btn_leave")
             holder.btnLeave.setOnClickListener { onLeave(g) }
         }

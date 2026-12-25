@@ -222,4 +222,35 @@ class LanRelayCoreTest {
         val udpCksum = ((pkt[26].toInt() and 0xFF) shl 8) or (pkt[27].toInt() and 0xFF)
         assertTrue(udpCksum != 0)
     }
+
+    @Test
+    fun vrfRouterGroupDistancePriorityAndFailover() {
+        val router = VrfRouter(selfDeviceId = "111222333")
+        val peersOnline = listOf(
+            RelayPeer("200000001", "GW-Fast", "100.64.0.10", "pub1", online = true, isGateway = true, groupIds = listOf("g-fast")),
+            RelayPeer("200000002", "GW-Slow", "100.64.0.20", "pub2", online = true, isGateway = true, groupIds = listOf("g-slow")),
+        )
+        val routes = listOf(
+            VrfRouteRule("subnet", "10.50.0.0/16", "200000002", "100.64.0.20", "", groupDistance = 50),
+            VrfRouteRule("subnet", "10.50.0.0/16", "200000001", "100.64.0.10", "", groupDistance = 5),
+            VrfRouteRule("domain", "app.corp.ua", "200000002", "100.64.0.20", "", groupDistance = 40),
+            VrfRouteRule("domain", "app.corp.ua", "200000001", "100.64.0.10", "", groupDistance = 8),
+            VrfRouteRule("exit", "0.0.0.0/0", "200000002", "100.64.0.20", "", groupDistance = 100),
+            VrfRouteRule("exit", "0.0.0.0/0", "200000001", "100.64.0.10", "", groupDistance = 10),
+        )
+        router.update(routes, peersOnline)
+        assertEquals("100.64.0.10", router.resolveIpRoute("10.50.1.5").nextHop)
+        assertEquals("100.64.0.10", router.resolveDomainRoute("app.corp.ua").nextHop)
+        assertEquals("100.64.0.10", router.activeExitNextHop())
+
+        // When primary group (lower distance) goes offline -> fail over to higher-distance online group
+        val peersFailover = listOf(
+            RelayPeer("200000001", "GW-Fast", "100.64.0.10", "pub1", online = false, isGateway = true, groupIds = listOf("g-fast")),
+            RelayPeer("200000002", "GW-Slow", "100.64.0.20", "pub2", online = true, isGateway = true, groupIds = listOf("g-slow")),
+        )
+        router.update(routes, peersFailover)
+        assertEquals("100.64.0.20", router.resolveIpRoute("10.50.1.5").nextHop)
+        assertEquals("100.64.0.20", router.resolveDomainRoute("app.corp.ua").nextHop)
+        assertEquals("100.64.0.20", router.activeExitNextHop())
+    }
 }

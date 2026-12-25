@@ -12,13 +12,17 @@ import (
 )
 
 type Config struct {
-	ListenHTTP    string
-	ListenUDP     string
-	RelayToken    string
-	AdminToken    string
-	DataDir       string
-	RoomTTLSec    int
-	SessionTTLSec int
+	ListenHTTP       string
+	ListenUDP        string
+	RelayToken       string
+	AdminToken       string
+	DataDir          string
+	RoomTTLSec       int
+	SessionTTLSec    int
+	VPNBridgeEnabled bool
+	ChapSecretsPath  string
+	L2TPPSK          string
+	VPNHost          string
 }
 
 func envOr(key, def string) string {
@@ -41,14 +45,19 @@ func envIntOr(key string, def int) int {
 }
 
 func loadConfig() Config {
+	vpnFlag := os.Getenv("LANDESK_VPN_BRIDGE")
 	return Config{
-		ListenHTTP:    envOr("LANDESK_LISTEN_HTTP", "127.0.0.1:8080"),
-		ListenUDP:     envOr("LANDESK_LISTEN_UDP", ":5981"),
-		RelayToken:    os.Getenv("LANDESK_RELAY_TOKEN"),
-		AdminToken:    os.Getenv("LANDESK_ADMIN_TOKEN"),
-		DataDir:       envOr("LANDESK_DATA_DIR", "/var/lib/landesk-relay"),
-		RoomTTLSec:    envIntOr("LANDESK_ROOM_TTL_SEC", 45),
-		SessionTTLSec: envIntOr("LANDESK_SESSION_TTL_SEC", 120),
+		ListenHTTP:       envOr("LANDESK_LISTEN_HTTP", "127.0.0.1:8080"),
+		ListenUDP:        envOr("LANDESK_LISTEN_UDP", ":5981"),
+		RelayToken:       os.Getenv("LANDESK_RELAY_TOKEN"),
+		AdminToken:       os.Getenv("LANDESK_ADMIN_TOKEN"),
+		DataDir:          envOr("LANDESK_DATA_DIR", "/var/lib/landesk-relay"),
+		RoomTTLSec:       envIntOr("LANDESK_ROOM_TTL_SEC", 45),
+		SessionTTLSec:    envIntOr("LANDESK_SESSION_TTL_SEC", 120),
+		VPNBridgeEnabled: vpnFlag == "1" || vpnFlag == "true" || vpnFlag == "yes",
+		ChapSecretsPath:  envOr("LANDESK_CHAP_SECRETS", "/etc/ppp/chap-secrets"),
+		L2TPPSK:          os.Getenv("LANDESK_L2TP_PSK"),
+		VPNHost:          envOr("LANDESK_VPN_HOST", "relay.hostnet.space"),
 	}
 }
 
@@ -83,6 +92,23 @@ func main() {
 	go udpPlane.Serve(ctx)
 	defer udpPlane.Close()
 
+	if cfg.VPNBridgeEnabled {
+		bridge, err := NewVPNBridge(store, udpPlane, cfg.ChapSecretsPath)
+		if err != nil {
+			log.Printf("vpn-bridge disabled due to init error: %v", err)
+		} else {
+			hub.SetVPNBridge(bridge)
+			udpPlane.SetVPNBridge(bridge)
+			hub.SetOnVPNChanged(func() {
+				if err := bridge.SyncChapSecrets(); err != nil {
+					log.Printf("vpn-bridge chap-secrets sync error: %v", err)
+				}
+			})
+			go bridge.Serve(ctx)
+			defer bridge.Close()
+		}
+	}
+
 	mux := http.NewServeMux()
 	hub.RegisterRoutes(mux)
 
@@ -97,7 +123,7 @@ func main() {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
 	go func() {
-		log.Printf("landesk-relay v3.0 listening HTTP=%s UDP=%s data=%s", cfg.ListenHTTP, cfg.ListenUDP, cfg.DataDir)
+		log.Printf("landesk-relay v3.1 listening HTTP=%s UDP=%s data=%s vpn_bridge=%v", cfg.ListenHTTP, cfg.ListenUDP, cfg.DataDir, cfg.VPNBridgeEnabled)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http server error: %v", err)
 		}

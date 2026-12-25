@@ -107,7 +107,7 @@ endif;
 $curAdminId = (int)($_SESSION['ld_admin_id'] ?? 0);
 $curAdminUser = (string)($_SESSION['ld_admin_user'] ?? 'admin');
 $tab = (string)($_GET['tab'] ?? 'devices');
-if (!in_array($tab, ['devices', 'lanrelay', 'history', 'users', 'admins', 'settings'], true)) {
+if (!in_array($tab, ['devices', 'monitor', 'lanrelay', 'history', 'users', 'admins', 'settings'], true)) {
     $tab = 'devices';
 }
 
@@ -412,7 +412,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             // --- Налаштування зовнішнього Relay / LanRelay ---
             } elseif ($act === 'save_relay_settings') {
                 $retTab = (string)($_POST['return_tab'] ?? 'settings');
-                $tab = in_array($retTab, ['lanrelay', 'settings'], true) ? $retTab : 'settings';
+                $tab = in_array($retTab, ['monitor', 'lanrelay', 'settings'], true) ? $retTab : 'settings';
                 $rawUrl = trim((string)($_POST['external_relay_url'] ?? ''));
                 if ($rawUrl !== '') {
                     if (!preg_match('#^https?://#i', $rawUrl)) {
@@ -440,8 +440,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     ? "Адресу Relay / LanRelay оновлено: {$rawUrl}"
                     : 'Зовнішній Relay URL очищено (використовується автовизначення / локальний режим).') . $tokMsg;
             } elseif ($act === 'test_relay_conn') {
-                $retTab = (string)($_POST['return_tab'] ?? 'lanrelay');
-                $tab = in_array($retTab, ['lanrelay', 'settings'], true) ? $retTab : 'lanrelay';
+                $retTab = (string)($_POST['return_tab'] ?? 'monitor');
+                $tab = in_array($retTab, ['monitor', 'lanrelay', 'settings'], true) ? $retTab : 'monitor';
                 $t0 = microtime(true);
                 $st = $adminRelayCall('GET', '/admin/stats');
                 $ms = (int)round((microtime(true) - $t0) * 1000);
@@ -454,7 +454,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     (int)($st['active_sessions'] ?? 0)
                 );
             } elseif ($act === 'admin_close_session') {
-                $tab = 'lanrelay';
+                $tab = 'monitor';
                 $sid = strtolower(trim((string)($_POST['sid'] ?? '')));
                 if (!preg_match('/^[a-f0-9]{16,64}$/', $sid)) {
                     throw new RuntimeException('Некоректний ідентифікатор сесії.');
@@ -477,18 +477,51 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $gName = trim((string)($_POST['name'] ?? ''));
                 $gOwner = trim((string)($_POST['owner'] ?? '')) ?: $curAdminUser;
                 $gMode = ((string)($_POST['mode'] ?? 'mesh')) === 'admin_only' ? 'admin_only' : 'mesh';
+                $gDist = (int)($_POST['distance'] ?? 10);
+                $gDist = $gDist <= 0 ? 10 : min(255, $gDist);
                 if ($gName === '') {
                     throw new RuntimeException('Вкажіть назву мережі.');
                 }
-                $adminRelayCall('POST', '/lanrelay/groups', ['name' => $gName, 'owner' => $gOwner, 'mode' => $gMode]);
-                $flash = "Мережу «{$gName}» створено (власник: {$gOwner}).";
+                $adminRelayCall('POST', '/lanrelay/groups', ['name' => $gName, 'owner' => $gOwner, 'mode' => $gMode, 'distance' => $gDist]);
+                $flash = "Мережу «{$gName}» створено (власник: {$gOwner}, дистанція: {$gDist}).";
             } elseif ($act === 'admin_lr_update_group') {
                 $tab = 'lanrelay';
                 $gid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['group_id'] ?? '')) ?? '';
                 $gName = trim((string)($_POST['name'] ?? ''));
                 $gMode = ((string)($_POST['mode'] ?? 'mesh')) === 'admin_only' ? 'admin_only' : 'mesh';
-                $adminRelayCall('PUT', "/lanrelay/groups/{$gid}", ['name' => $gName, 'mode' => $gMode]);
+                $gDist = (int)($_POST['distance'] ?? 10);
+                $gDist = $gDist <= 0 ? 10 : min(255, $gDist);
+                $adminRelayCall('PUT', "/lanrelay/groups/{$gid}", ['name' => $gName, 'mode' => $gMode, 'distance' => $gDist]);
                 $flash = 'Налаштування мережі оновлено.';
+            } elseif ($act === 'admin_lr_vpn_add') {
+                $tab = 'lanrelay';
+                $gid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['group_id'] ?? '')) ?? '';
+                $vName = trim((string)($_POST['vpn_name'] ?? ''));
+                $vProto = strtolower(trim((string)($_POST['vpn_protocol'] ?? 'both')));
+                if (!in_array($vProto, ['l2tp', 'pptp', 'both'], true)) {
+                    $vProto = 'both';
+                }
+                $vUser = trim((string)($_POST['vpn_username'] ?? ''));
+                $vPass = trim((string)($_POST['vpn_password'] ?? ''));
+                $res = $adminRelayCall('POST', "/lanrelay/groups/{$gid}/vpn-clients", [
+                    'name' => $vName,
+                    'protocol' => $vProto,
+                    'username' => $vUser,
+                    'password' => $vPass,
+                ]);
+                $vip = (string)($res['vpn_client']['virtual_ip'] ?? '');
+                $flash = "VPN-клієнт «{$vName}» створено" . ($vip !== '' ? " (IP: {$vip})." : '.');
+            } elseif ($act === 'admin_lr_vpn_toggle') {
+                $tab = 'lanrelay';
+                $vid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['vpn_id'] ?? '')) ?? '';
+                $enabled = ((int)($_POST['enabled'] ?? 0)) === 1;
+                $adminRelayCall('POST', "/lanrelay/vpn-clients/{$vid}/toggle", ['enabled' => $enabled]);
+                $flash = $enabled ? 'VPN-клієнт увімкнено.' : 'VPN-клієнт вимкнено.';
+            } elseif ($act === 'admin_lr_vpn_delete') {
+                $tab = 'lanrelay';
+                $vid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['vpn_id'] ?? '')) ?? '';
+                $adminRelayCall('DELETE', "/lanrelay/vpn-clients/{$vid}");
+                $flash = 'VPN-клієнт видалено.';
             } elseif ($act === 'admin_lr_delete_group') {
                 $tab = 'lanrelay';
                 $gid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['group_id'] ?? '')) ?? '';
@@ -586,6 +619,8 @@ $extDevicesList = [];
 $virtualIpMap = [];
 $relayStats = null;
 $allLrGroups = [];
+$adminVpnInfo = null;
+$adminVpnClientsByGroup = [];
 $lrAdminError = '';
 if ($extBase !== '' && $relayAdminSecret !== '') {
     $dResp = ld_external_relay_http($extBase, $relayAdminSecret, 'GET', '/admin/devices', null, 3.0);
@@ -609,7 +644,7 @@ if ($extBase !== '' && $relayAdminSecret !== '') {
             $allLrGroups = $gJson['groups'];
         }
     }
-    if ($tab === 'lanrelay') {
+    if ($tab === 'monitor' || $tab === 'lanrelay') {
         $sResp = ld_external_relay_http($extBase, $relayAdminSecret, 'GET', '/admin/stats', null, 3.0);
         if ($sResp['status'] === 200 && $sResp['body'] !== '') {
             $sJson = json_decode($sResp['body'], true);
@@ -617,11 +652,31 @@ if ($extBase !== '' && $relayAdminSecret !== '') {
                 $relayStats = $sJson;
             }
         }
+        $viResp = ld_external_relay_http($extBase, $relayAdminSecret, 'GET', '/lanrelay/vpn-info', null, 2.5);
+        if ($viResp['status'] === 200 && $viResp['body'] !== '') {
+            $viJson = json_decode($viResp['body'], true);
+            if (is_array($viJson) && !empty($viJson['ok'])) {
+                $adminVpnInfo = $viJson;
+            }
+        }
+        if ($tab === 'lanrelay') {
+            foreach ($allLrGroups as $lgRow) {
+                $lgRowId = (string)($lgRow['id'] ?? '');
+                if ($lgRowId === '') continue;
+                $vcResp = ld_external_relay_http($extBase, $relayAdminSecret, 'GET', "/lanrelay/groups/{$lgRowId}/vpn-clients", null, 2.5);
+                if ($vcResp['status'] === 200 && $vcResp['body'] !== '') {
+                    $vcJson = json_decode($vcResp['body'], true);
+                    if (is_array($vcJson) && !empty($vcJson['ok']) && isset($vcJson['vpn_clients']) && is_array($vcJson['vpn_clients'])) {
+                        $adminVpnClientsByGroup[$lgRowId] = $vcJson['vpn_clients'];
+                    }
+                }
+            }
+        }
         if ($relayStats === null && empty($extDevicesList)) {
             $lrAdminError = 'Не вдалося підключитися до сервера Relay / LanRelay: ' . $extBase;
         }
     }
-} elseif ($tab === 'lanrelay') {
+} elseif ($tab === 'monitor' || $tab === 'lanrelay') {
     $lrAdminError = 'Зовнішній сервер Relay / LanRelay ще не налаштований. Вкажіть адресу на вкладці «⚙ Клієнт / Сервер».';
 }
 
@@ -726,7 +781,8 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
     <!-- Вкладки адмін-панелі -->
     <nav class="admin-tabs">
         <a class="admin-tab <?= $tab === 'devices' ? 'active' : '' ?>" href="admin.php?tab=devices">💻 Пристрої <span class="tab-badge"><?= $countTotal ?></span></a>
-        <a class="admin-tab <?= $tab === 'lanrelay' ? 'active' : '' ?>" href="admin.php?tab=lanrelay">🌐 LanRelay / Мережі <span class="tab-badge"><?= count($allLrGroups) ?></span></a>
+        <a class="admin-tab <?= $tab === 'monitor' ? 'active' : '' ?>" href="admin.php?tab=monitor">📡 Моніторинг</a>
+        <a class="admin-tab <?= $tab === 'lanrelay' ? 'active' : '' ?>" href="admin.php?tab=lanrelay">🌐 Мережі LanRelay <span class="tab-badge"><?= count($allLrGroups) ?></span></a>
         <a class="admin-tab <?= $tab === 'history' ? 'active' : '' ?>" href="admin.php?tab=history">🕒 Історія (30 дн.) <span class="tab-badge"><?= $countLogs ?></span></a>
         <a class="admin-tab <?= $tab === 'users' ? 'active' : '' ?>" href="admin.php?tab=users">👤 Користувачі <span class="tab-badge"><?= $countUsers ?></span></a>
         <a class="admin-tab <?= $tab === 'admins' ? 'active' : '' ?>" href="admin.php?tab=admins">🛡 Адміністратори <span class="tab-badge"><?= $countAdmins ?></span></a>
@@ -862,7 +918,7 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
             </div>
         </div>
 
-    <?php elseif ($tab === 'lanrelay'): ?>
+    <?php elseif ($tab === 'monitor'): ?>
         <?php if ($lrAdminError !== ''): ?>
             <div class="alert alert-err"><?= ld_h($lrAdminError) ?></div>
         <?php endif; ?>
@@ -879,6 +935,12 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                         <span>•</span>
                         <span>Пул: <code class="mono">100.64.0.0/10</code></span>
                         <span class="pill pill-online">🛡 Прямий обхід: *.hostnet.space</span>
+                        <?php if (is_array($adminVpnInfo)): ?>
+                            <span class="pill <?= !empty($adminVpnInfo['vpn_bridge_active']) ? 'pill-online' : 'pill-offline' ?>">
+                                <?= !empty($adminVpnInfo['vpn_bridge_active']) ? '● VPN Bridge UP' : '○ VPN Bridge OFF' ?>
+                                (<?= (int)($adminVpnInfo['vpn_clients_count'] ?? 0) ?>)
+                            </span>
+                        <?php endif; ?>
                     </div>
                 </div>
                 <div class="toolbar-group">
@@ -890,16 +952,16 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                     <form method="post" style="display:inline;margin:0;">
                         <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
                         <input type="hidden" name="act" value="test_relay_conn">
-                        <input type="hidden" name="return_tab" value="lanrelay">
+                        <input type="hidden" name="return_tab" value="monitor">
                         <button type="submit" class="btn btn-primary btn-sm">🔍 Перевірити зв'язок</button>
                     </form>
-                    <a class="btn btn-secondary btn-sm" href="admin.php?tab=lanrelay">↻ Оновити</a>
+                    <a class="btn btn-secondary btn-sm" href="admin.php?tab=monitor">↻ Оновити</a>
                 </div>
             </div>
             <form method="post" class="inline-panel" style="padding:8px 12px;margin:10px 0 8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
                 <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
                 <input type="hidden" name="act" value="save_relay_settings">
-                <input type="hidden" name="return_tab" value="lanrelay">
+                <input type="hidden" name="return_tab" value="monitor">
                 <span style="font-size:12px;font-weight:600;color:var(--text-sec);">URL Relay:</span>
                 <input type="text" name="external_relay_url" class="mono" value="<?= ld_h((string)($cfg['external_relay_url'] ?? $extBase)) ?>" placeholder="https://relay.hostnet.space" style="flex:1;min-width:190px;padding:5px 9px;font-size:12.5px;">
                 <span style="font-size:12px;font-weight:600;color:var(--text-sec);">Admin-токен:</span>
@@ -1032,9 +1094,12 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                 <?php endif; ?>
 
                 <?php if (!empty($topDevs)): ?>
-                    <h4 style="margin:14px 0 6px;font-size:13px;">📊 Топ трафіку пристроїв</h4>
+                    <div class="toolbar" style="margin:14px 0 6px;">
+                        <h4 style="margin:0;font-size:13px;">📊 Топ трафіку пристроїв</h4>
+                        <input type="search" id="monTopStaticSearch" placeholder="Пошук за ID, іменем, IP..." style="max-width:260px;padding:5px 9px;font-size:12px;" oninput="ldFilterTable('monTopStaticSearch','#monTopStaticTable tbody')">
+                    </div>
                     <div class="sheet-wrap">
-                        <table class="sheet-table">
+                        <table class="sheet-table" id="monTopStaticTable">
                             <thead>
                             <tr>
                                 <th>ID</th>
@@ -1124,7 +1189,10 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                 </div>
             </div>
 
-            <h4 style="margin:10px 0 6px;font-size:13px;">🖥 Активні релей-сесії (онлайн)</h4>
+            <div class="toolbar" style="margin:10px 0 6px;">
+                <h4 style="margin:0;font-size:13px;">🖥 Активні релей-сесії (онлайн)</h4>
+                <input type="search" id="liveSessionsSearch" placeholder="Пошук SID, ID, ПК, IP..." style="max-width:260px;padding:5px 9px;font-size:12px;" oninput="ldFilterTable('liveSessionsSearch','#liveSessionsBody')">
+            </div>
             <div class="sheet-wrap" style="margin-bottom:12px;">
                 <table class="sheet-table">
                     <thead>
@@ -1144,7 +1212,10 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                 </table>
             </div>
 
-            <h4 style="margin:10px 0 6px;font-size:13px;">⚡ Активні UDP :5981 потоки між пірами</h4>
+            <div class="toolbar" style="margin:10px 0 6px;">
+                <h4 style="margin:0;font-size:13px;">⚡ Активні UDP :5981 потоки між пірами</h4>
+                <input type="search" id="liveFlowsSearch" placeholder="Пошук джерела / призначення..." style="max-width:260px;padding:5px 9px;font-size:12px;" oninput="ldFilterTable('liveFlowsSearch','#liveFlowsBody')">
+            </div>
             <div class="sheet-wrap" style="margin-bottom:12px;">
                 <table class="sheet-table">
                     <thead>
@@ -1162,12 +1233,16 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                 </table>
             </div>
 
-            <h4 style="margin:10px 0 6px;font-size:13px;">🧭 Стан усіх VRF-маршрутів (онлайн)</h4>
+            <div class="toolbar" style="margin:10px 0 6px;">
+                <h4 style="margin:0;font-size:13px;">🧭 Стан усіх VRF-маршрутів (онлайн)</h4>
+                <input type="search" id="liveRoutesSearch" placeholder="Пошук мережі, типу, цілі, шлюзу..." style="max-width:280px;padding:5px 9px;font-size:12px;" oninput="ldFilterTable('liveRoutesSearch','#liveRoutesBody')">
+            </div>
             <div class="sheet-wrap" style="margin-bottom:12px;">
                 <table class="sheet-table">
                     <thead>
                     <tr>
                         <th>Мережа</th>
+                        <th>Дист.</th>
                         <th>Тип</th>
                         <th>Ціль</th>
                         <th>Основний шлюз</th>
@@ -1177,12 +1252,15 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                     </tr>
                     </thead>
                     <tbody id="liveRoutesBody">
-                    <tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:12px;">Завантаження онлайн-даних…</td></tr>
+                    <tr><td colspan="8" style="text-align:center;color:var(--text-muted);padding:12px;">Завантаження онлайн-даних…</td></tr>
                     </tbody>
                 </table>
             </div>
 
-            <h4 style="margin:10px 0 6px;font-size:13px;">📊 Топ трафіку пристроїв (онлайн)</h4>
+            <div class="toolbar" style="margin:10px 0 6px;">
+                <h4 style="margin:0;font-size:13px;">📊 Топ трафіку пристроїв (онлайн)</h4>
+                <input type="search" id="liveTopDevsSearch" placeholder="Пошук ID, ПК, IP, Endpoint..." style="max-width:260px;padding:5px 9px;font-size:12px;" oninput="ldFilterTable('liveTopDevsSearch','#liveTopDevsBody')">
+            </div>
             <div class="sheet-wrap">
                 <table class="sheet-table">
                     <thead>
@@ -1204,12 +1282,47 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
             </div>
         </div>
 
+    <?php elseif ($tab === 'lanrelay'): ?>
+        <?php if ($lrAdminError !== ''): ?>
+            <div class="alert alert-err"><?= ld_h($lrAdminError) ?></div>
+        <?php endif; ?>
+
+        <?php if (is_array($adminVpnInfo)): ?>
+            <div class="card" style="padding:14px 18px;">
+                <div class="toolbar" style="margin-bottom:0;">
+                    <div style="font-size:13px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+                        <strong>🔑 VPN-шлюз (L2TP/IPsec, PPTP):</strong>
+                        <span>Сервер: <code class="mono" style="font-weight:700;"><?= ld_h((string)($adminVpnInfo['server_host'] ?? 'relay.hostnet.space')) ?></code></span>
+                        <button type="button" class="btn btn-secondary btn-xs" data-copy="<?= ld_h((string)($adminVpnInfo['server_host'] ?? 'relay.hostnet.space')) ?>" onclick="ldCopyBtn(this)">Копія</button>
+                        <?php $aPsk = (string)($adminVpnInfo['l2tp_psk'] ?? ''); ?>
+                        <?php if ($aPsk !== ''): ?>
+                            <span>IPsec PSK:</span>
+                            <code class="mono" id="admVpnPsk" data-val="<?= ld_h($aPsk) ?>" data-shown="0">••••••••••••</code>
+                            <button type="button" class="btn btn-secondary btn-xs" onclick="ldToggleSecret('admVpnPsk', this)">Показати</button>
+                            <button type="button" class="btn btn-secondary btn-xs" data-copy="<?= ld_h($aPsk) ?>" onclick="ldCopyBtn(this)">Копія</button>
+                        <?php endif; ?>
+                    </div>
+                    <div class="toolbar-group">
+                        <span class="pill <?= !empty($adminVpnInfo['vpn_bridge_active']) ? 'pill-online' : 'pill-offline' ?>">
+                            <?= !empty($adminVpnInfo['vpn_bridge_active']) ? '● Міст активний' : '○ Міст неактивний' ?>
+                        </span>
+                        <a class="btn btn-secondary btn-sm" href="admin.php?tab=monitor">📡 До моніторингу</a>
+                    </div>
+                </div>
+            </div>
+        <?php endif; ?>
+
         <!-- Керування IP-адресами 100.64.0.0/10 -->
         <div class="card">
-            <h3 style="margin:0 0 6px;">🔢 Керування пулом IP-адрес (100.64.0.0/10)</h3>
-            <p style="margin:0 0 12px;font-size:12.5px;color:var(--text-sec);">
-                Кожному 9-значному ID автоматично присвоюється унікальний постійний IP. Можна змінити вручну (крім <code>100.64.0.0</code>, <code>100.64.0.1</code>, <code>.0</code> та <code>.255</code>) або згенерувати новий кнопкою «↻ Авто».
-            </p>
+            <div class="toolbar">
+                <div>
+                    <h3 style="margin:0 0 4px;">🔢 Керування пулом IP-адрес (100.64.0.0/10)</h3>
+                    <p style="margin:0;font-size:12.5px;color:var(--text-sec);">
+                        Кожному пристрою присвоюється постійний IP. Можна змінити вручну (крім <code>100.64.0.0</code>, <code>100.64.0.1</code>, <code>.0</code> та <code>.255</code>) або згенерувати «↻ Авто».
+                    </p>
+                </div>
+                <input type="search" id="lrPoolSearch" placeholder="Пошук ID, ПК, LAN/WAN/LanRelay IP..." style="max-width:290px;padding:6px 10px;font-size:12.5px;" oninput="ldFilterTable('lrPoolSearch','#lrPoolTable tbody')">
+            </div>
             <form method="post" id="bulkLrDevicesForm" class="inline-panel" style="padding:8px 12px;margin:0 0 10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
                 <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
                 <input type="hidden" name="act" value="bulk_lr_devices">
@@ -1234,7 +1347,7 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                 <?php endif; ?>
             </form>
             <div class="sheet-wrap">
-                <table class="sheet-table">
+                <table class="sheet-table" id="lrPoolTable">
                     <thead>
                     <tr>
                         <th style="width:30px;text-align:center;"><input type="checkbox" title="Вибрати всі" onclick="ldToggleAll('lrdev-chk', this.checked)"></th>
@@ -1307,7 +1420,10 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
 
         <!-- Мережі LanRelay та маршрутизація VRF (усі користувачі) -->
         <div class="card">
-            <h3 style="margin:0 0 10px;">🌐 Мережі LanRelay та маршрутизація VRF (усі власники)</h3>
+            <div class="toolbar">
+                <h3 style="margin:0;">🌐 Мережі LanRelay та маршрутизація VRF (усі власники)</h3>
+                <input type="search" id="lrGroupsSearch" placeholder="Пошук мережі за назвою, власником, кодом..." style="max-width:300px;padding:6px 10px;font-size:12.5px;" oninput="ldFilterGroups('lrGroupsSearch')">
+            </div>
             <form method="post" class="inline-panel" style="padding:12px 14px;display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;margin-bottom:0;">
                 <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
                 <input type="hidden" name="act" value="admin_lr_create_group">
@@ -1326,6 +1442,10 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                         <option value="admin_only">Тільки через адмінів</option>
                     </select>
                 </div>
+                <div class="form-group" style="margin:0;width:118px;">
+                    <label>Дистанція (1–255)</label>
+                    <input type="number" name="distance" value="10" min="1" max="255" title="Менше = вищий пріоритет при перетині маршрутів">
+                </div>
                 <button type="submit" class="btn btn-primary btn-sm" style="height:38px;">+ Створити мережу</button>
             </form>
         </div>
@@ -1340,9 +1460,12 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                 $lgName = (string)($lg['name'] ?? '');
                 $lgOwner = (string)($lg['owner'] ?? '');
                 $lgMode = (string)($lg['mode'] ?? 'mesh');
+                $lgDist = (int)($lg['distance'] ?? 10);
+                if ($lgDist <= 0) $lgDist = 10;
                 $lgCode = (string)($lg['join_code'] ?? '');
                 $lgMembers = isset($lg['members_info']) && is_array($lg['members_info']) ? $lg['members_info'] : [];
                 $lgRoutes = isset($lg['routes']) && is_array($lg['routes']) ? $lg['routes'] : [];
+                $lgVpnClients = $adminVpnClientsByGroup[$lgId] ?? [];
                 $memberLabelMap = [];
                 foreach ($lgMembers as $mv) {
                     $mid = (string)($mv['device_id'] ?? '');
@@ -1350,8 +1473,9 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                     $mvip = trim((string)($mv['virtual_ip'] ?? ''));
                     $memberLabelMap[$mid] = ($mhost !== '' ? $mhost : ld_format_id($mid)) . ($mvip !== '' ? " ({$mvip})" : '');
                 }
+                $groupSearchHay = mb_strtolower($lgName . ' ' . $lgOwner . ' ' . $lgCode . ' ' . implode(' ', array_values($memberLabelMap)));
             ?>
-                <div class="card">
+                <div class="card lr-group-card" data-search="<?= ld_h($groupSearchHay) ?>">
                     <div class="toolbar" style="align-items:flex-start;">
                         <div style="display:flex;flex-direction:column;gap:8px;flex:1;min-width:250px;">
                             <form method="post" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0;">
@@ -1363,7 +1487,10 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                                     <option value="mesh" <?= $lgMode === 'mesh' ? 'selected' : '' ?>>Mesh</option>
                                     <option value="admin_only" <?= $lgMode === 'admin_only' ? 'selected' : '' ?>>Тільки адміни</option>
                                 </select>
+                                <span style="font-size:12px;color:var(--text-sec);">Дист.:</span>
+                                <input type="number" name="distance" value="<?= $lgDist ?>" min="1" max="255" class="mono" style="width:70px;padding:5px 7px;font-size:12.5px;">
                                 <button type="submit" class="btn btn-secondary btn-xs">Зберегти</button>
+                                <span class="ver-tag mono">D:<?= $lgDist ?></span>
                                 <span class="ver-tag">Власник: <?= ld_h($lgOwner !== '' ? $lgOwner : '—') ?></span>
                             </form>
                             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px;">
@@ -1401,6 +1528,10 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                     </form>
 
                     <!-- Учасники -->
+                    <div class="toolbar" style="margin:4px 0 6px;">
+                        <span style="font-size:12.5px;font-weight:600;color:var(--text-sec);">Учасники (<?= count($lgMembers) ?>)</span>
+                        <input type="search" id="lrMemSearch_<?= ld_h($lgId) ?>" placeholder="Пошук учасника (ID, ім'я, IP)..." style="max-width:260px;padding:4px 9px;font-size:12px;" oninput="ldFilterTable('lrMemSearch_<?= ld_h($lgId) ?>','#lrMemTable_<?= ld_h($lgId) ?> tbody')">
+                    </div>
                     <?php if (!empty($lgMembers)): ?>
                         <form method="post" id="bulkLrKick_<?= ld_h($lgId) ?>" style="display:flex;gap:8px;align-items:center;margin:0 0 6px;">
                             <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
@@ -1412,7 +1543,7 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                         </form>
                     <?php endif; ?>
                     <div class="sheet-wrap" style="margin-bottom:12px;">
-                        <table class="sheet-table">
+                        <table class="sheet-table" id="lrMemTable_<?= ld_h($lgId) ?>">
                             <thead>
                             <tr>
                                 <th style="width:30px;text-align:center;"><input type="checkbox" title="Вибрати всі" onclick="ldToggleAll('lrmem-<?= ld_h($lgId) ?>', this.checked)"></th>
@@ -1554,6 +1685,106 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                             <button type="submit" class="btn btn-primary btn-sm" style="height:34px;">+ Додати маршрут</button>
                         </form>
                     <?php endif; ?>
+
+                    <!-- VPN-клієнти (L2TP/IPsec, PPTP) -->
+                    <h4 style="margin:14px 0 8px;font-size:13px;">🔑 VPN-клієнти (L2TP/IPsec, PPTP) (<?= count($lgVpnClients) ?>)</h4>
+                    <div class="sheet-wrap" style="margin-bottom:8px;">
+                        <table class="sheet-table">
+                            <thead>
+                            <tr>
+                                <th>Статус</th>
+                                <th>Назва</th>
+                                <th>Протокол</th>
+                                <th>Virtual IP</th>
+                                <th>Логін</th>
+                                <th>Пароль</th>
+                                <th>Дії</th>
+                            </tr>
+                            </thead>
+                            <tbody>
+                            <?php if (empty($lgVpnClients)): ?>
+                                <tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:10px;">VPN-клієнтів ще немає.</td></tr>
+                            <?php else: ?>
+                                <?php foreach ($lgVpnClients as $vc):
+                                    $vcId = (string)($vc['id'] ?? '');
+                                    $vcEn = !empty($vc['enabled']);
+                                    $vcOn = !empty($vc['online']);
+                                    $vcProto = strtoupper((string)($vc['protocol'] ?? 'both'));
+                                    $vcUser = (string)($vc['username'] ?? '');
+                                    $vcPass = (string)($vc['password'] ?? '');
+                                    $vcPwId = 'avpw_' . preg_replace('/[^A-Za-z0-9_]/', '', $vcId);
+                                ?>
+                                    <tr>
+                                        <td>
+                                            <?php if (!$vcEn): ?>
+                                                <span class="pill pill-blocked">⛔ Вимк.</span>
+                                            <?php elseif ($vcOn): ?>
+                                                <span class="pill pill-online">● Онлайн</span>
+                                            <?php else: ?>
+                                                <span class="pill pill-offline">○ Офлайн</span>
+                                            <?php endif; ?>
+                                        </td>
+                                        <td style="font-weight:600;"><?= ld_h((string)($vc['name'] ?? '')) ?></td>
+                                        <td><span class="pill pill-shared"><?= ld_h($vcProto === 'BOTH' ? 'L2TP+PPTP' : $vcProto) ?></span></td>
+                                        <td class="mono" style="font-weight:700;color:var(--accent);"><?= ld_h((string)($vc['virtual_ip'] ?? '')) ?></td>
+                                        <td class="mono">
+                                            <?= ld_h($vcUser) ?>
+                                            <button type="button" class="btn btn-secondary btn-xs" data-copy="<?= ld_h($vcUser) ?>" onclick="ldCopyBtn(this)">📋</button>
+                                        </td>
+                                        <td class="mono" style="white-space:nowrap;">
+                                            <span id="<?= ld_h($vcPwId) ?>" data-val="<?= ld_h($vcPass) ?>" data-shown="0">••••••••</span>
+                                            <button type="button" class="btn btn-secondary btn-xs" onclick="ldToggleSecret('<?= ld_h($vcPwId) ?>', this)">👁</button>
+                                            <button type="button" class="btn btn-secondary btn-xs" data-copy="<?= ld_h($vcPass) ?>" onclick="ldCopyBtn(this)">📋</button>
+                                        </td>
+                                        <td>
+                                            <div class="sheet-actions">
+                                                <form method="post" style="display:inline;margin:0;">
+                                                    <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
+                                                    <input type="hidden" name="act" value="admin_lr_vpn_toggle">
+                                                    <input type="hidden" name="vpn_id" value="<?= ld_h($vcId) ?>">
+                                                    <input type="hidden" name="enabled" value="<?= $vcEn ? '0' : '1' ?>">
+                                                    <button type="submit" class="btn btn-xs <?= $vcEn ? 'btn-secondary' : 'btn-success' ?>"><?= $vcEn ? 'Вимк.' : 'Увімк.' ?></button>
+                                                </form>
+                                                <form method="post" style="display:inline;margin:0;" onsubmit="return confirm('Видалити VPN-клієнт?');">
+                                                    <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
+                                                    <input type="hidden" name="act" value="admin_lr_vpn_delete">
+                                                    <input type="hidden" name="vpn_id" value="<?= ld_h($vcId) ?>">
+                                                    <button type="submit" class="btn btn-danger btn-xs">✕</button>
+                                                </form>
+                                            </div>
+                                        </td>
+                                    </tr>
+                                <?php endforeach; ?>
+                            <?php endif; ?>
+                            </tbody>
+                        </table>
+                    </div>
+                    <form method="post" class="inline-panel" style="padding:10px 12px;display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;">
+                        <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
+                        <input type="hidden" name="act" value="admin_lr_vpn_add">
+                        <input type="hidden" name="group_id" value="<?= ld_h($lgId) ?>">
+                        <div class="form-group" style="margin:0;min-width:140px;flex:1;">
+                            <label>Назва клієнта</label>
+                            <input type="text" name="vpn_name" placeholder="MikroTik / iPhone" required style="padding:5px 8px;font-size:12.5px;">
+                        </div>
+                        <div class="form-group" style="margin:0;min-width:130px;">
+                            <label>Протокол</label>
+                            <select name="vpn_protocol" style="padding:5px 8px;font-size:12.5px;">
+                                <option value="both">L2TP/IPsec + PPTP</option>
+                                <option value="l2tp">L2TP/IPsec</option>
+                                <option value="pptp">PPTP</option>
+                            </select>
+                        </div>
+                        <div class="form-group" style="margin:0;min-width:135px;">
+                            <label>Логін (3–32)</label>
+                            <input type="text" name="vpn_username" class="mono" placeholder="vpn_user1" required minlength="3" maxlength="32" style="padding:5px 8px;font-size:12.5px;">
+                        </div>
+                        <div class="form-group" style="margin:0;min-width:145px;">
+                            <label>Пароль (або авто)</label>
+                            <input type="text" name="vpn_password" class="mono" placeholder="автогенерація" style="padding:5px 8px;font-size:12.5px;">
+                        </div>
+                        <button type="submit" class="btn btn-primary btn-sm" style="height:34px;">+ Додати VPN</button>
+                    </form>
                 </div>
             <?php endforeach; ?>
         <?php endif; ?>
@@ -1686,7 +1917,10 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
         ')->fetchAll();
     ?>
         <div class="card">
-            <h3 style="margin-top:0;">Зареєстровані користувачі (хмарні довідники)</h3>
+            <div class="toolbar">
+                <h3 style="margin:0;">Зареєстровані користувачі (хмарні довідники)</h3>
+                <input type="search" id="usersSearch" placeholder="Пошук за логіном, Email, статусом..." style="max-width:270px;padding:6px 10px;font-size:12.5px;" oninput="ldFilterTable('usersSearch','#usersTable tbody')">
+            </div>
             <form method="post" id="bulkUsersForm" class="inline-panel" style="padding:8px 12px;margin:0 0 10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
                 <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
                 <input type="hidden" name="act" value="bulk_users">
@@ -1698,7 +1932,7 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                 <button type="button" class="btn btn-danger btn-xs" onclick="ldSubmitBulk('bulkUsersForm','usr-chk','delete','Видалити вибраних користувачів та всі їх записи?')">🗑 Видалити</button>
             </form>
             <div class="sheet-wrap">
-                <table class="sheet-table">
+                <table class="sheet-table" id="usersTable">
                     <thead>
                     <tr>
                         <th style="width:30px;text-align:center;"><input type="checkbox" title="Вибрати всі" onclick="ldToggleAll('usr-chk', this.checked)"></th>
@@ -1780,9 +2014,12 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
     ?>
         <div class="grid-3">
             <div class="card" style="grid-column: span 2;">
-                <h3 style="margin-top:0;">Адміністратори системи</h3>
+                <div class="toolbar">
+                    <h3 style="margin:0;">Адміністратори системи</h3>
+                    <input type="search" id="adminsSearch" placeholder="Пошук за логіном, роллю..." style="max-width:240px;padding:6px 10px;font-size:12.5px;" oninput="ldFilterTable('adminsSearch','#adminsTable tbody')">
+                </div>
                 <div class="sheet-wrap">
-                    <table class="sheet-table">
+                    <table class="sheet-table" id="adminsTable">
                         <thead>
                         <tr>
                             <th>Статус</th>
@@ -2099,7 +2336,7 @@ function ldRenderLive(data) {
     setT('liveDisk', Number(sys.disk_used_gb || 0).toFixed(1) + ' / ' + Number(sys.disk_total_gb || 0).toFixed(1) + ' GB (' + Number(sys.disk_percent || 0).toFixed(1) + '%)');
     setT('liveUptime', 'Uptime: ' + ldFmtDur(sys.uptime_sec || 0));
     setT('liveCounts', (cnt.online_devices || 0) + ' / ' + (cnt.active_udp_peers || 0) + ' / ' + (cnt.active_sessions || 0));
-    setT('liveCountsSub', 'Всього пристроїв: ' + (cnt.total_devices || 0) + ' • Маршрутів: ' + (cnt.active_routes || 0));
+    setT('liveCountsSub', 'Всього пристроїв: ' + (cnt.total_devices || 0) + ' • Маршрутів: ' + (cnt.active_routes || 0) + ' • VPN: ' + (cnt.vpn_clients_count || 0));
 
     setT('livePortUdpRate', '↓ ' + ldFmtRate(trf.udp_rx_bps) + ' / ↑ ' + ldFmtRate(trf.udp_tx_bps));
     setT('livePortUdpMeta', 'Σ ' + ldFmtB(trf.udp_bytes_in) + '/' + ldFmtB(trf.udp_bytes_out) + ' • pkt/s: ' + Number(trf.udp_pps_in || 0).toFixed(0) + '/' + Number(trf.udp_pps_out || 0).toFixed(0) + ' • ACL drop: ' + (trf.udp_dropped_acl || 0));
@@ -2158,7 +2395,7 @@ function ldRenderLive(data) {
     var routes = data.routes || [];
     if (rBody) {
         if (!routes.length) {
-            rBody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:12px;">VRF-маршрути не задані.</td></tr>';
+            rBody.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--text-muted);padding:12px;">VRF-маршрути не задані.</td></tr>';
         } else {
             rBody.innerHTML = routes.map(function(rt) {
                 var pDot = rt.primary_online ? '<span style="color:#16a34a;">●</span> ' : '<span style="color:#94a3b8;">○</span> ';
@@ -2169,6 +2406,7 @@ function ldRenderLive(data) {
                 else if (rt.status === 'offline') stPill = '<span class="pill pill-blocked">⛔ Offline</span>';
                 return '<tr>'
                     + '<td><strong>' + ldEsc(rt.group_name) + '</strong></td>'
+                    + '<td class="mono"><span class="ver-tag">D:' + ldEsc(rt.group_distance || 10) + '</span></td>'
                     + '<td><span class="pill pill-shared">' + ldEsc(String(rt.kind || '').toUpperCase()) + '</span></td>'
                     + '<td class="mono" style="font-weight:600;">' + ldEsc(rt.target) + '</td>'
                     + '<td class="mono">' + pDot + ldEsc(rt.primary_host || rt.primary_id) + (rt.primary_ip ? ' (' + ldEsc(rt.primary_ip) + ')' : '') + '</td>'
@@ -2203,6 +2441,59 @@ function ldRenderLive(data) {
             }).join('');
         }
     }
+    ldApplyLiveFilters();
+}
+function ldFilterTable(inputId, tbodySelector) {
+    var inp = document.getElementById(inputId);
+    var tbody = document.querySelector(tbodySelector);
+    if (!tbody) return;
+    var q = inp ? String(inp.value || '').trim().toLowerCase() : '';
+    var qCompact = q.replace(/[\s-]+/g, '');
+    var rows = tbody.querySelectorAll('tr');
+    for (var i = 0; i < rows.length; i++) {
+        var r = rows[i];
+        if (r.cells.length === 1 && r.cells[0].hasAttribute('colspan')) {
+            r.style.display = '';
+            continue;
+        }
+        if (q === '') {
+            r.style.display = '';
+            continue;
+        }
+        var txt = (r.textContent || '').toLowerCase();
+        var txtCompact = txt.replace(/[\s-]+/g, '');
+        var ok = txt.indexOf(q) !== -1 || (qCompact.length >= 3 && txtCompact.indexOf(qCompact) !== -1);
+        r.style.display = ok ? '' : 'none';
+    }
+}
+function ldFilterGroups(inputId) {
+    var inp = document.getElementById(inputId);
+    var q = inp ? String(inp.value || '').trim().toLowerCase() : '';
+    var cards = document.querySelectorAll('.lr-group-card');
+    for (var i = 0; i < cards.length; i++) {
+        var hay = (cards[i].getAttribute('data-search') || cards[i].textContent || '').toLowerCase();
+        cards[i].style.display = (q === '' || hay.indexOf(q) !== -1) ? '' : 'none';
+    }
+}
+function ldApplyLiveFilters() {
+    ldFilterTable('liveSessionsSearch', '#liveSessionsBody');
+    ldFilterTable('liveFlowsSearch', '#liveFlowsBody');
+    ldFilterTable('liveRoutesSearch', '#liveRoutesBody');
+    ldFilterTable('liveTopDevsSearch', '#liveTopDevsBody');
+}
+function ldCopyBtn(btn) {
+    var val = btn.getAttribute('data-copy') || '';
+    if (navigator.clipboard && val) navigator.clipboard.writeText(val);
+    var old = btn.textContent;
+    btn.textContent = '✓';
+    setTimeout(function() { btn.textContent = old; }, 1000);
+}
+function ldToggleSecret(id, btn) {
+    var el = document.getElementById(id);
+    if (!el) return;
+    var shown = el.getAttribute('data-shown') === '1';
+    el.textContent = shown ? '••••••••••••' : (el.getAttribute('data-val') || '');
+    el.setAttribute('data-shown', shown ? '0' : '1');
 }
 function ldFetchLive() {
     if (!document.getElementById('lrLiveCard')) return;

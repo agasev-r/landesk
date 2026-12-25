@@ -33,6 +33,8 @@ type DeviceRecord struct {
 	Version     string `json:"version"`
 	PubKey      string `json:"pub_key,omitempty"`
 	IsGateway   bool   `json:"is_gateway,omitempty"`
+	IsVPNBridge bool   `json:"is_vpn_bridge,omitempty"`
+	VPNClientID string `json:"vpn_client_id,omitempty"`
 	UDPEndpoint string `json:"udp_endpoint,omitempty"`
 	UDPSeenAt   int64  `json:"udp_seen_at,omitempty"`
 	Blocked     bool   `json:"blocked"`
@@ -58,25 +60,73 @@ type Group struct {
 	ID       string                 `json:"id"`
 	Name     string                 `json:"name"`
 	Owner    string                 `json:"owner"`
-	Mode     string                 `json:"mode"` // "mesh" | "admin_only"
+	Mode     string                 `json:"mode"`     // "mesh" | "admin_only"
+	Distance int                    `json:"distance"` // 1..255, default 10 (lower wins)
 	JoinCode string                 `json:"join_code"`
 	Members  map[string]GroupMember `json:"members"`
 	Routes   []VrfRoute             `json:"routes"`
 	Created  int64                  `json:"created"`
 }
 
+type VPNClient struct {
+	ID         string `json:"id"`
+	GroupID    string `json:"group_id"`
+	DeviceID   string `json:"device_id"`
+	Name       string `json:"name"`
+	Protocol   string `json:"protocol"` // "l2tp" | "pptp" | "both"
+	Username   string `json:"username"`
+	Password   string `json:"password"`
+	VirtualIP  string `json:"virtual_ip"`
+	PrivKeyB64 string `json:"priv_key_b64,omitempty"`
+	PubKeyB64  string `json:"pub_key_b64,omitempty"`
+	Enabled    bool   `json:"enabled"`
+	CreatedAt  int64  `json:"created_at"`
+}
+
+type VPNClientView struct {
+	ID        string `json:"id"`
+	GroupID   string `json:"group_id"`
+	DeviceID  string `json:"device_id"`
+	Name      string `json:"name"`
+	Protocol  string `json:"protocol"`
+	Username  string `json:"username"`
+	Password  string `json:"password"`
+	VirtualIP string `json:"virtual_ip"`
+	Enabled   bool   `json:"enabled"`
+	Online    bool   `json:"online"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+type ChapSecretEntry struct {
+	Username  string
+	Password  string
+	VirtualIP string
+}
+
 type persistedState struct {
-	Devices map[string]*DeviceRecord `json:"devices"`
-	Groups  map[string]*Group        `json:"groups"`
+	Devices    map[string]*DeviceRecord `json:"devices"`
+	Groups     map[string]*Group        `json:"groups"`
+	VPNClients map[string]*VPNClient    `json:"vpn_clients,omitempty"`
 }
 
 type LanRelayStore struct {
-	mu       sync.RWMutex
-	filePath string
-	devices  map[string]*DeviceRecord
-	ipToID   map[string]string
-	groups   map[string]*Group
-	joinIdx  map[string]string
+	mu         sync.RWMutex
+	filePath   string
+	devices    map[string]*DeviceRecord
+	ipToID     map[string]string
+	groups     map[string]*Group
+	joinIdx    map[string]string
+	vpnClients map[string]*VPNClient
+}
+
+func normalizeDistance(d int) int {
+	if d <= 0 {
+		return 10
+	}
+	if d > 255 {
+		return 255
+	}
+	return d
 }
 
 func NewLanRelayStore(dataDir string) (*LanRelayStore, error) {
@@ -84,11 +134,12 @@ func NewLanRelayStore(dataDir string) (*LanRelayStore, error) {
 		return nil, err
 	}
 	s := &LanRelayStore{
-		filePath: filepath.Join(dataDir, "lanrelay_state.json"),
-		devices:  make(map[string]*DeviceRecord),
-		ipToID:   make(map[string]string),
-		groups:   make(map[string]*Group),
-		joinIdx:  make(map[string]string),
+		filePath:   filepath.Join(dataDir, "lanrelay_state.json"),
+		devices:    make(map[string]*DeviceRecord),
+		ipToID:     make(map[string]string),
+		groups:     make(map[string]*Group),
+		joinIdx:    make(map[string]string),
+		vpnClients: make(map[string]*VPNClient),
 	}
 	if err := s.load(); err != nil {
 		return nil, err
@@ -114,12 +165,16 @@ func (s *LanRelayStore) load() error {
 	if st.Groups != nil {
 		s.groups = st.Groups
 	}
+	if st.VPNClients != nil {
+		s.vpnClients = st.VPNClients
+	}
 	for id, d := range s.devices {
 		if d.VirtualIP != "" {
 			s.ipToID[d.VirtualIP] = id
 		}
 	}
 	for gid, g := range s.groups {
+		g.Distance = normalizeDistance(g.Distance)
 		if g.Members == nil {
 			g.Members = make(map[string]GroupMember)
 		}
@@ -127,13 +182,21 @@ func (s *LanRelayStore) load() error {
 			s.joinIdx[strings.ToUpper(g.JoinCode)] = gid
 		}
 	}
+	for _, vc := range s.vpnClients {
+		if d, ok := s.devices[vc.DeviceID]; ok {
+			d.IsVPNBridge = true
+			d.VPNClientID = vc.ID
+			d.Blocked = !vc.Enabled
+		}
+	}
 	return nil
 }
 
 func (s *LanRelayStore) saveLocked() error {
 	st := persistedState{
-		Devices: s.devices,
-		Groups:  s.groups,
+		Devices:    s.devices,
+		Groups:     s.groups,
+		VPNClients: s.vpnClients,
 	}
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
@@ -509,6 +572,7 @@ func cloneGroup(g *Group) Group {
 		Name:     g.Name,
 		Owner:    g.Owner,
 		Mode:     g.Mode,
+		Distance: normalizeDistance(g.Distance),
 		JoinCode: g.JoinCode,
 		Members:  make(map[string]GroupMember, len(g.Members)),
 		Routes:   make([]VrfRoute, len(g.Routes)),
@@ -522,6 +586,10 @@ func cloneGroup(g *Group) Group {
 }
 
 func (s *LanRelayStore) CreateGroup(name, owner, mode string) (Group, error) {
+	return s.CreateGroupWithDistance(name, owner, mode, 10)
+}
+
+func (s *LanRelayStore) CreateGroupWithDistance(name, owner, mode string, distance int) (Group, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return Group{}, fmt.Errorf("group name is required")
@@ -546,6 +614,7 @@ func (s *LanRelayStore) CreateGroup(name, owner, mode string) (Group, error) {
 		Name:     name,
 		Owner:    strings.TrimSpace(owner),
 		Mode:     mode,
+		Distance: normalizeDistance(distance),
 		JoinCode: code,
 		Members:  make(map[string]GroupMember),
 		Routes:   []VrfRoute{},
@@ -589,13 +658,18 @@ type GroupMemberView struct {
 
 type GroupDetailed struct {
 	Group
-	MembersInfo []GroupMemberView `json:"members_info"`
+	MembersInfo     []GroupMemberView `json:"members_info"`
+	VPNClientsCount int               `json:"vpn_clients_count"`
 }
 
 func (s *LanRelayStore) ListGroupsDetailed(ownerFilter string, isOnline func(string) bool) []GroupDetailed {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	ownerFilter = strings.TrimSpace(ownerFilter)
+	vpnCounts := make(map[string]int)
+	for _, vc := range s.vpnClients {
+		vpnCounts[vc.GroupID]++
+	}
 	out := make([]GroupDetailed, 0, len(s.groups))
 	for _, g := range s.groups {
 		if ownerFilter != "" && g.Owner != ownerFilter {
@@ -627,11 +701,15 @@ func (s *LanRelayStore) ListGroupsDetailed(ownerFilter string, isOnline func(str
 			info = append(info, mv)
 		}
 		out = append(out, GroupDetailed{
-			Group:       cp,
-			MembersInfo: info,
+			Group:           cp,
+			MembersInfo:     info,
+			VPNClientsCount: vpnCounts[g.ID],
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
+		if out[i].Distance != out[j].Distance {
+			return out[i].Distance < out[j].Distance
+		}
 		return out[i].Created < out[j].Created
 	})
 	return out
@@ -655,6 +733,10 @@ func (s *LanRelayStore) CheckGroupOwner(groupID, owner string) error {
 }
 
 func (s *LanRelayStore) UpdateGroup(groupID, name, mode string) (Group, error) {
+	return s.UpdateGroupWithDistance(groupID, name, mode, false, 0)
+}
+
+func (s *LanRelayStore) UpdateGroupWithDistance(groupID, name, mode string, hasDistance bool, distance int) (Group, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	g, ok := s.groups[groupID]
@@ -672,6 +754,9 @@ func (s *LanRelayStore) UpdateGroup(groupID, name, mode string) (Group, error) {
 		}
 		g.Mode = mode
 	}
+	if hasDistance {
+		g.Distance = normalizeDistance(distance)
+	}
 	if err := s.saveLocked(); err != nil {
 		return Group{}, err
 	}
@@ -688,8 +773,276 @@ func (s *LanRelayStore) DeleteGroup(groupID string) error {
 	if g.JoinCode != "" {
 		delete(s.joinIdx, strings.ToUpper(g.JoinCode))
 	}
+	// Clean up any bridged VPN clients and synthetic devices belonging to this group
+	for vid, vc := range s.vpnClients {
+		if vc.GroupID == groupID {
+			if d, dok := s.devices[vc.DeviceID]; dok {
+				if d.VirtualIP != "" {
+					delete(s.ipToID, d.VirtualIP)
+				}
+				delete(s.devices, vc.DeviceID)
+			}
+			delete(s.vpnClients, vid)
+		}
+	}
 	delete(s.groups, groupID)
 	return s.saveLocked()
+}
+
+func isValidVPNUsername(u string) bool {
+	if len(u) < 3 || len(u) > 32 {
+		return false
+	}
+	for i := 0; i < len(u); i++ {
+		c := u[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func generateVPNPassword(n int) string {
+	const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+	b := make([]byte, n)
+	for i := 0; i < n; i++ {
+		idx, err := rand.Int(rand.Reader, big.NewInt(int64(len(chars))))
+		if err != nil {
+			b[i] = chars[i%len(chars)]
+			continue
+		}
+		b[i] = chars[idx.Int64()]
+	}
+	return string(b)
+}
+
+func vpnClientToView(vc *VPNClient, online bool) VPNClientView {
+	return VPNClientView{
+		ID:        vc.ID,
+		GroupID:   vc.GroupID,
+		DeviceID:  vc.DeviceID,
+		Name:      vc.Name,
+		Protocol:  vc.Protocol,
+		Username:  vc.Username,
+		Password:  vc.Password,
+		VirtualIP: vc.VirtualIP,
+		Enabled:   vc.Enabled,
+		Online:    online,
+		CreatedAt: vc.CreatedAt,
+	}
+}
+
+func (s *LanRelayStore) CreateVPNClient(groupID, name, protocol, username, password string) (VPNClientView, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return VPNClientView{}, fmt.Errorf("client name is required")
+	}
+	protocol = strings.ToLower(strings.TrimSpace(protocol))
+	if protocol == "" {
+		protocol = "both"
+	}
+	if protocol != "l2tp" && protocol != "pptp" && protocol != "both" {
+		return VPNClientView{}, fmt.Errorf("invalid protocol (allowed: l2tp, pptp, both)")
+	}
+	username = strings.TrimSpace(username)
+	if !isValidVPNUsername(username) {
+		return VPNClientView{}, fmt.Errorf("username must be 3-32 chars (A-Z, a-z, 0-9, ., _, -)")
+	}
+	password = strings.TrimSpace(password)
+	if password == "" {
+		password = generateVPNPassword(16)
+	}
+	if len(password) < 6 || len(password) > 64 {
+		return VPNClientView{}, fmt.Errorf("password must be 6-64 chars")
+	}
+	vid, err := randomHex(6)
+	if err != nil {
+		return VPNClientView{}, err
+	}
+	privB64, pubB64, err := GenerateX25519Keypair()
+	if err != nil {
+		return VPNClientView{}, fmt.Errorf("keygen failed: %w", err)
+	}
+	devID := "vpn-" + vid
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g, ok := s.groups[groupID]
+	if !ok {
+		return VPNClientView{}, fmt.Errorf("group not found")
+	}
+	for _, existing := range s.vpnClients {
+		if strings.EqualFold(existing.Username, username) {
+			return VPNClientView{}, fmt.Errorf("username already exists")
+		}
+	}
+	vip := s.allocateUniqueIPLocked()
+	if vip == "" {
+		return VPNClientView{}, fmt.Errorf("failed to allocate IP from pool")
+	}
+	now := time.Now().Unix()
+	vc := &VPNClient{
+		ID:         vid,
+		GroupID:    groupID,
+		DeviceID:   devID,
+		Name:       name,
+		Protocol:   protocol,
+		Username:   username,
+		Password:   password,
+		VirtualIP:  vip,
+		PrivKeyB64: privB64,
+		PubKeyB64:  pubB64,
+		Enabled:    true,
+		CreatedAt:  now,
+	}
+	s.vpnClients[vid] = vc
+	s.devices[devID] = &DeviceRecord{
+		DeviceID:    devID,
+		VirtualIP:   vip,
+		Hostname:    "VPN:" + name,
+		Version:     "vpn-" + protocol,
+		PubKey:      pubB64,
+		IsVPNBridge: true,
+		VPNClientID: vid,
+		Blocked:     false,
+		LastSeen:    now,
+	}
+	s.ipToID[vip] = devID
+	g.Members[devID] = GroupMember{
+		Role:     "member",
+		JoinedAt: now,
+		Approved: true,
+	}
+	if err := s.saveLocked(); err != nil {
+		return VPNClientView{}, err
+	}
+	return vpnClientToView(vc, false), nil
+}
+
+func (s *LanRelayStore) ListVPNClients(groupID string, isOnline func(string) bool) []VPNClientView {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]VPNClientView, 0)
+	for _, vc := range s.vpnClients {
+		if groupID != "" && vc.GroupID != groupID {
+			continue
+		}
+		online := false
+		if vc.Enabled && isOnline != nil {
+			online = isOnline(vc.DeviceID)
+		}
+		out = append(out, vpnClientToView(vc, online))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt < out[j].CreatedAt
+	})
+	return out
+}
+
+func (s *LanRelayStore) GetVPNClientGroupID(vid string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	vc, ok := s.vpnClients[vid]
+	if !ok {
+		return "", false
+	}
+	return vc.GroupID, true
+}
+
+func (s *LanRelayStore) ToggleVPNClient(vid string, enabled bool) (VPNClientView, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	vc, ok := s.vpnClients[vid]
+	if !ok {
+		return VPNClientView{}, fmt.Errorf("vpn client not found")
+	}
+	vc.Enabled = enabled
+	if d, dok := s.devices[vc.DeviceID]; dok {
+		d.Blocked = !enabled
+	}
+	if err := s.saveLocked(); err != nil {
+		return VPNClientView{}, err
+	}
+	return vpnClientToView(vc, false), nil
+}
+
+func (s *LanRelayStore) DeleteVPNClient(vid string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	vc, ok := s.vpnClients[vid]
+	if !ok {
+		return fmt.Errorf("vpn client not found")
+	}
+	if g, gok := s.groups[vc.GroupID]; gok {
+		delete(g.Members, vc.DeviceID)
+	}
+	if d, dok := s.devices[vc.DeviceID]; dok {
+		if d.VirtualIP != "" {
+			delete(s.ipToID, d.VirtualIP)
+		}
+		delete(s.devices, vc.DeviceID)
+	}
+	delete(s.vpnClients, vid)
+	return s.saveLocked()
+}
+
+func (s *LanRelayStore) GetVPNClientByIP(vip string) (VPNClient, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	devID, ok := s.ipToID[vip]
+	if !ok {
+		return VPNClient{}, false
+	}
+	d, ok := s.devices[devID]
+	if !ok || !d.IsVPNBridge || d.VPNClientID == "" {
+		return VPNClient{}, false
+	}
+	vc, ok := s.vpnClients[d.VPNClientID]
+	if !ok {
+		return VPNClient{}, false
+	}
+	return *vc, true
+}
+
+func (s *LanRelayStore) GetVPNClientByDeviceID(devID string) (VPNClient, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	d, ok := s.devices[devID]
+	if !ok || !d.IsVPNBridge || d.VPNClientID == "" {
+		return VPNClient{}, false
+	}
+	vc, ok := s.vpnClients[d.VPNClientID]
+	if !ok {
+		return VPNClient{}, false
+	}
+	return *vc, true
+}
+
+func (s *LanRelayStore) VPNClientCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.vpnClients)
+}
+
+func (s *LanRelayStore) RenderChapSecretsEntries() []ChapSecretEntry {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]ChapSecretEntry, 0, len(s.vpnClients))
+	for _, vc := range s.vpnClients {
+		if !vc.Enabled || vc.Username == "" || vc.Password == "" || vc.VirtualIP == "" {
+			continue
+		}
+		out = append(out, ChapSecretEntry{
+			Username:  vc.Username,
+			Password:  vc.Password,
+			VirtualIP: vc.VirtualIP,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Username < out[j].Username
+	})
+	return out
 }
 
 func (s *LanRelayStore) RegenerateJoinCode(groupID string) (Group, error) {
@@ -900,6 +1253,7 @@ type GroupView struct {
 	ID       string `json:"id"`
 	Name     string `json:"name"`
 	Mode     string `json:"mode"`
+	Distance int    `json:"distance"`
 	JoinCode string `json:"join_code"`
 	Role     string `json:"role"`
 }
@@ -907,6 +1261,7 @@ type GroupView struct {
 type ActiveVrfRouteView struct {
 	GroupID         string `json:"group_id"`
 	GroupName       string `json:"group_name"`
+	GroupDistance   int    `json:"group_distance"`
 	ID              string `json:"id"`
 	Kind            string `json:"kind"`
 	Target          string `json:"target"`
@@ -956,10 +1311,12 @@ func (s *LanRelayStore) BuildDeviceConfig(deviceID string, isOnline func(string)
 		if !inGroup || !myMember.Approved {
 			continue
 		}
+		gd := normalizeDistance(g.Distance)
 		view.Groups = append(view.Groups, GroupView{
 			ID:       g.ID,
 			Name:     g.Name,
 			Mode:     g.Mode,
+			Distance: gd,
 			JoinCode: g.JoinCode,
 			Role:     myMember.Role,
 		})
@@ -1002,6 +1359,7 @@ func (s *LanRelayStore) BuildDeviceConfig(deviceID string, isOnline func(string)
 			view.VrfRoutes = append(view.VrfRoutes, ActiveVrfRouteView{
 				GroupID:         g.ID,
 				GroupName:       g.Name,
+				GroupDistance:   gd,
 				ID:              rt.ID,
 				Kind:            rt.Kind,
 				Target:          rt.Target,
@@ -1041,7 +1399,19 @@ func (s *LanRelayStore) BuildDeviceConfig(deviceID string, isOnline func(string)
 		})
 	}
 	sort.Slice(view.Groups, func(i, j int) bool {
+		if view.Groups[i].Distance != view.Groups[j].Distance {
+			return view.Groups[i].Distance < view.Groups[j].Distance
+		}
 		return view.Groups[i].Name < view.Groups[j].Name
+	})
+	sort.Slice(view.VrfRoutes, func(i, j int) bool {
+		if view.VrfRoutes[i].GroupDistance != view.VrfRoutes[j].GroupDistance {
+			return view.VrfRoutes[i].GroupDistance < view.VrfRoutes[j].GroupDistance
+		}
+		if view.VrfRoutes[i].GroupName != view.VrfRoutes[j].GroupName {
+			return view.VrfRoutes[i].GroupName < view.VrfRoutes[j].GroupName
+		}
+		return view.VrfRoutes[i].ID < view.VrfRoutes[j].ID
 	})
 
 	return view, true
@@ -1057,20 +1427,39 @@ func (h *RelayHub) handleLanRelay(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 	switch {
+	case sub == "vpn-info" && r.Method == http.MethodGet:
+		if !requireAdmin() {
+			return
+		}
+		host := strings.TrimSpace(h.cfg.VPNHost)
+		if host == "" {
+			host = "relay.hostnet.space"
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"ok":                true,
+			"server_host":       host,
+			"l2tp_psk":          h.cfg.L2TPPSK,
+			"vpn_bridge_active": h.bridge != nil && h.bridge.IsActive(),
+			"protocols":         []string{"l2tp", "pptp", "both"},
+			"subnet":            "100.64.0.0/10",
+			"vpn_clients_count": h.store.VPNClientCount(),
+		})
+
 	case sub == "groups" && r.Method == http.MethodPost:
 		if !requireAdmin() {
 			return
 		}
 		var req struct {
-			Name  string `json:"name"`
-			Owner string `json:"owner"`
-			Mode  string `json:"mode"`
+			Name     string `json:"name"`
+			Owner    string `json:"owner"`
+			Mode     string `json:"mode"`
+			Distance int    `json:"distance"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid JSON"})
 			return
 		}
-		g, err := h.store.CreateGroup(req.Name, req.Owner, req.Mode)
+		g, err := h.store.CreateGroupWithDistance(req.Name, req.Owner, req.Mode, req.Distance)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": err.Error()})
 			return
@@ -1101,14 +1490,20 @@ func (h *RelayHub) handleLanRelay(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var req struct {
-			Name string `json:"name"`
-			Mode string `json:"mode"`
+			Name     string `json:"name"`
+			Mode     string `json:"mode"`
+			Distance *int   `json:"distance"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid JSON"})
 			return
 		}
-		g, err := h.store.UpdateGroup(gid, req.Name, req.Mode)
+		hasDist := req.Distance != nil
+		distVal := 0
+		if hasDist {
+			distVal = *req.Distance
+		}
+		g, err := h.store.UpdateGroupWithDistance(gid, req.Name, req.Mode, hasDist, distVal)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": err.Error()})
 			return
@@ -1132,6 +1527,126 @@ func (h *RelayHub) handleLanRelay(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotFound, map[string]interface{}{"ok": false, "error": err.Error()})
 			return
 		}
+		h.notifyVPNChanged()
+		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
+
+	case strings.HasPrefix(sub, "groups/") && strings.HasSuffix(sub, "/vpn-clients") && r.Method == http.MethodGet:
+		if !requireAdmin() {
+			return
+		}
+		gid := strings.TrimSuffix(strings.TrimPrefix(sub, "groups/"), "/vpn-clients")
+		if gid == "" || strings.Contains(gid, "/") {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid group_id"})
+			return
+		}
+		if err := h.store.CheckGroupOwner(gid, r.URL.Query().Get("owner")); err != nil {
+			code := http.StatusNotFound
+			if err.Error() == "forbidden" {
+				code = http.StatusForbidden
+			}
+			writeJSON(w, code, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"ok":          true,
+			"vpn_clients": h.store.ListVPNClients(gid, h.IsRoomOnline),
+		})
+
+	case strings.HasPrefix(sub, "groups/") && strings.HasSuffix(sub, "/vpn-clients") && r.Method == http.MethodPost:
+		if !requireAdmin() {
+			return
+		}
+		gid := strings.TrimSuffix(strings.TrimPrefix(sub, "groups/"), "/vpn-clients")
+		if gid == "" || strings.Contains(gid, "/") {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid group_id"})
+			return
+		}
+		if err := h.store.CheckGroupOwner(gid, r.URL.Query().Get("owner")); err != nil {
+			code := http.StatusNotFound
+			if err.Error() == "forbidden" {
+				code = http.StatusForbidden
+			}
+			writeJSON(w, code, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		var req struct {
+			Name     string `json:"name"`
+			Protocol string `json:"protocol"`
+			Username string `json:"username"`
+			Password string `json:"password"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid JSON"})
+			return
+		}
+		vc, err := h.store.CreateVPNClient(gid, req.Name, req.Protocol, req.Username, req.Password)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		h.notifyVPNChanged()
+		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "vpn_client": vc})
+
+	case strings.HasPrefix(sub, "vpn-clients/") && strings.HasSuffix(sub, "/toggle") && r.Method == http.MethodPost:
+		if !requireAdmin() {
+			return
+		}
+		vid := strings.TrimSuffix(strings.TrimPrefix(sub, "vpn-clients/"), "/toggle")
+		if vid == "" || strings.Contains(vid, "/") {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid vpn client id"})
+			return
+		}
+		gid, exists := h.store.GetVPNClientGroupID(vid)
+		if !exists {
+			writeJSON(w, http.StatusNotFound, map[string]interface{}{"ok": false, "error": "vpn client not found"})
+			return
+		}
+		if err := h.store.CheckGroupOwner(gid, r.URL.Query().Get("owner")); err != nil {
+			code := http.StatusNotFound
+			if err.Error() == "forbidden" {
+				code = http.StatusForbidden
+			}
+			writeJSON(w, code, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		var req struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1024)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid JSON"})
+			return
+		}
+		vc, err := h.store.ToggleVPNClient(vid, req.Enabled)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		h.notifyVPNChanged()
+		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "vpn_client": vc})
+
+	case strings.HasPrefix(sub, "vpn-clients/") && !strings.Contains(strings.TrimPrefix(sub, "vpn-clients/"), "/") && r.Method == http.MethodDelete:
+		if !requireAdmin() {
+			return
+		}
+		vid := strings.TrimPrefix(sub, "vpn-clients/")
+		gid, exists := h.store.GetVPNClientGroupID(vid)
+		if !exists {
+			writeJSON(w, http.StatusNotFound, map[string]interface{}{"ok": false, "error": "vpn client not found"})
+			return
+		}
+		if err := h.store.CheckGroupOwner(gid, r.URL.Query().Get("owner")); err != nil {
+			code := http.StatusNotFound
+			if err.Error() == "forbidden" {
+				code = http.StatusForbidden
+			}
+			writeJSON(w, code, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		if err := h.store.DeleteVPNClient(vid); err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		h.notifyVPNChanged()
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
 
 	case strings.HasPrefix(sub, "groups/") && strings.HasSuffix(sub, "/regenerate-code") && r.Method == http.MethodPost:
