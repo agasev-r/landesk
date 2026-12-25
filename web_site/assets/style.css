@@ -922,6 +922,15 @@ table.sheet-table .id-cell {
     box-shadow: 0 10px 24px rgba(2, 132, 199, 0.34);
 }
 
+.ld-btn-relay {
+    background: linear-gradient(135deg, #0d9488 0%, #0f766e 100%);
+    color: #fff;
+    box-shadow: 0 8px 20px rgba(13, 148, 136, 0.24);
+}
+.ld-btn-relay:hover {
+    box-shadow: 0 10px 24px rgba(13, 148, 136, 0.34);
+}
+
 .ld-btn-and {
     background: #0f172a;
     color: #fff;
@@ -1046,6 +1055,9 @@ table.sheet-table .id-cell {
     color: #e53935;
     font-size: 21px;
 }
+.ld-row-val.teal {
+    color: #0f766e;
+}
 
 .ld-win-chips {
     display: flex;
@@ -1091,7 +1103,7 @@ table.sheet-table .id-cell {
 
 .ld-platforms {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(4, 1fr);
     gap: 18px;
 }
 
@@ -1124,6 +1136,7 @@ table.sheet-table .id-cell {
 }
 .ld-icon-box.green { background: #dcfce7; color: #16a34a; }
 .ld-icon-box.blue  { background: #e0f2fe; color: #0284c7; }
+.ld-icon-box.teal  { background: #ccfbf1; color: #0f766e; }
 .ld-icon-box.slate { background: #f1f5f9; color: #334155; }
 
 .ld-plat-card h3 {
@@ -1211,6 +1224,17 @@ table.sheet-table .id-cell {
     align-items: center;
     justify-content: center;
     margin-bottom: 12px;
+}
+.ld-step-badge.teal {
+    background: #0f766e;
+}
+.ld-relay-cta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    margin-top: 22px;
 }
 .ld-step-card h3 {
     margin: 0 0 6px;

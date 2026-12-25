@@ -42,15 +42,16 @@ $latestMtime = max($exeMtime, $clientExeMtime, $apkMtime, $relayExeMtime);
 $latestDate = $latestMtime > 0 ? date('d.m.Y', $latestMtime) : '';
 
 $T = $lang === 'en' ? [
-    'title' => 'LanDesk — Remote Desktop',
+    'title' => 'LanDesk — Remote Desktop & LanRelay',
     'nav_features' => 'Features',
+    'nav_lanrelay' => 'LanRelay',
     'nav_guide' => 'How it works',
     'nav_contacts' => 'Contacts',
     'nav_account' => 'Account',
-    'eyebrow' => 'v2.1.0 · Windows · Android · Web',
+    'eyebrow' => 'v2.1.0 · Windows · Android · Web · LanRelay',
     'h1_a' => 'Instant remote access',
     'h1_b' => 'by 9-digit ID or IP',
-    'hero_sub' => 'Fast and lightweight remote desktop for Windows PCs, Android smartphones, and your web browser. Protected with end-to-end encryption — ready in seconds.',
+    'hero_sub' => 'Fast remote desktop and private virtual networks (LanRelay) for Windows PCs, servers, Android smartphones, and your browser. Protected with end-to-end encryption — ready in seconds.',
     'dl_client_t' => 'LanDesk Client (Windows)',
     'dl_client_s' => 'LanDeskClient.exe · Client only + Settings',
     'dl_win_t' => 'LanDesk (Full)',
@@ -68,12 +69,17 @@ $T = $lang === 'en' ? [
     'online' => 'Online',
     'chip_both' => 'PIN + custom password',
     'chip_rot' => 'Auto PIN rotation',
+    'chip_lr' => 'LanRelay VPN',
     'plat_h' => 'One tool across all your devices',
-    'plat_p' => 'Connect from office, home, or on the go — desktop, mobile, or right inside the browser.',
+    'plat_p' => 'Connect from office, home, or on the go — desktop, private network, mobile, or right inside the browser.',
     'p1_h' => 'Windows Desktop',
     'p1_p' => 'Choose the lightweight LanDesk Client (no admin panel, with Settings) for clients, or full LanDesk (with Address Book & Admin panel). Both support Quick Start and 1-click Install.',
     'p1_l_client' => 'Get LanDeskClient.exe (Client) →',
     'p1_l' => 'Get LanDesk.exe (Full) →',
+    'p_lr_h' => 'LanRelay — Private Networks',
+    'p_lr_p' => 'Dedicated virtual LAN client with a permanent 100.64.x.y IP, VRF routing, and built-in firewall. Works on regular PCs, AD domain workstations, and as a 24/7 Windows Server service.',
+    'p_lr_l_dl' => 'Get LanRelay.exe →',
+    'p_lr_l_web' => 'Manage networks in Account →',
     'p2_h' => 'Android Mobile',
     'p2_p' => 'Control Windows computers by touch or virtual trackpad, switch monitors & quality, and share your phone screen with support.',
     'p2_l' => 'Get LanDesk.apk →',
@@ -81,7 +87,7 @@ $T = $lang === 'en' ? [
     'p3_p' => 'View live online status, manage encrypted contacts & groups, share groups with teammates, and connect directly in the browser.',
     'p3_l' => 'Open Account →',
     'feat_h' => 'Everything you need for daily support',
-    'feat_p' => 'Clean interface without bloat, built for fast remote help and IT teams.',
+    'feat_p' => 'Clean interface without bloat, built for fast remote help, private networks, and IT teams.',
     'f1_h' => '9-digit ID & direct IP',
     'f1_p' => 'Reach any computer over the internet using a 9-digit ID, or connect directly by local IP inside your office LAN.',
     'f2_h' => 'Dual password protection',
@@ -94,6 +100,23 @@ $T = $lang === 'en' ? [
     'f5_p' => 'Give clients the dedicated LanDesk Client without the admin panel (with full Settings), or switch modes in the full app. View-Only mode lets you inspect screens safely.',
     'f6_h' => 'End-to-End Encryption',
     'f6_p' => 'Every screen frame, keystroke, and clipboard message is encrypted device-to-device with X25519 + AES-256-GCM.',
+    'f7_h' => 'LanRelay Private Networks (100.64.0.0/10)',
+    'f7_p' => 'Every PC gets a hardware-bound permanent IP and stays isolated by default. Join groups with an LD-XXXX-XXXX invite code in Mesh or Admin-Only mode — inside LanDesk or standalone LanRelay.exe.',
+    'f8_h' => 'VRF Routing & Exit Node',
+    'f8_p' => 'Route specific domains (FQDN), office subnets, or full internet traffic through a Gateway PC with automatic backup failover, configured centrally in your web account.',
+    'f9_h' => 'Firewall, AD Domain & Windows Server',
+    'f9_p' => 'Built-in per-network firewall (Open / Strict / Stealth plus port and IP rules). Universal install for regular PCs, AD domain users, and 24/7 Windows Server services with session picker.',
+    'lr_h' => 'LanRelay — Private virtual LAN without port forwarding',
+    'lr_p' => 'Every device receives an isolated permanent IP (100.64.x.y) and cannot see or ping other devices until explicitly joined into a group by invite code.',
+    'lr1_t' => 'Permanent 100.64.x.y IP',
+    'lr1_d' => 'Launch LanDesk or standalone LanRelay.exe — your private IP is bound to hardware and stays identical even after reinstalling Windows.',
+    'lr2_t' => 'Create a network in Account',
+    'lr2_d' => 'Open the LanRelay tab in your web account, create a Mesh (all see all) or Admin-Only group, and copy the LD-XXXX-XXXX invite code.',
+    'lr3_t' => 'Connect PCs, AD domain or servers',
+    'lr3_d' => 'Paste the invite code and turn on the tunnel. Install per-user, for all AD domain users, or as a 24/7 Windows Server service.',
+    'lr4_t' => 'VRF routes & firewall',
+    'lr4_d' => 'Configure FQDN domain routes, office subnets, or Exit Node with failover in your account, and restrict incoming ports in the built-in client firewall.',
+    'lr_cta_web' => 'Manage networks in Account →',
     'guide_h' => 'Start in under a minute',
     'guide_p' => 'No complicated setup or router configuration required.',
     's1_t' => 'Launch LanDesk',
@@ -111,15 +134,16 @@ $T = $lang === 'en' ? [
     'email' => 'Email',
     'privacy' => 'Privacy Policy',
 ] : [
-    'title' => 'LanDesk — Віддалений робочий стіл',
+    'title' => 'LanDesk — Віддалений робочий стіл і LanRelay',
     'nav_features' => 'Можливості',
+    'nav_lanrelay' => 'LanRelay',
     'nav_guide' => 'Як працює',
     'nav_contacts' => 'Контакти',
     'nav_account' => 'Акаунт',
-    'eyebrow' => 'v2.1.0 · Windows · Android · Web',
+    'eyebrow' => 'v2.1.0 · Windows · Android · Web · LanRelay',
     'h1_a' => 'Швидкий віддалений доступ',
     'h1_b' => 'за 9-значним ID або IP',
-    'hero_sub' => 'Легкий та надійний додаток для перегляду й керування комп’ютерами Windows, смартфонами Android і прямо з браузера. Захищений наскрізним шифруванням.',
+    'hero_sub' => 'Легкий додаток для віддаленого керування та приватних віртуальних мереж (LanRelay) для ПК Windows, серверів, смартфонів Android і браузера. Захищений наскрізним шифруванням.',
     'dl_client_t' => 'LanDesk Client (Для клієнтів)',
     'dl_client_s' => 'LanDeskClient.exe · Без адмін-панелі + Налаштування',
     'dl_win_t' => 'LanDesk (Повна)',
@@ -137,12 +161,17 @@ $T = $lang === 'en' ? [
     'online' => 'Онлайн',
     'chip_both' => 'PIN + постійний пароль',
     'chip_rot' => 'Автозміна PIN',
+    'chip_lr' => 'LanRelay VPN',
     'plat_h' => 'Одна система для всіх ваших пристроїв',
-    'plat_p' => 'Підключайтеся з офісу, дому чи в дорозі — з комп’ютера, телефону або прямо у браузері.',
+    'plat_p' => 'Підключайтеся з офісу, дому чи в дорозі — з комп’ютера, приватної мережі, телефону або прямо у браузері.',
     'p1_h' => 'Windows (ПК та ноутбуки)',
     'p1_p' => 'Обирайте легку клієнтську версію LanDesk Client (без адмін-панелі, з налаштуваннями) або повний LanDesk (із книгою контактів та панеллю адміна).',
     'p1_l_client' => 'Завантажити LanDeskClient.exe (Клієнт) →',
     'p1_l' => 'Завантажити LanDesk.exe (Повна) →',
+    'p_lr_h' => 'LanRelay — Приватні мережі',
+    'p_lr_p' => 'Окрема програма для віртуальної мережі з постійним IP 100.64.x.y, VRF-маршрутами та фаєрволом. Підходить для ПК, домену AD та як служба Windows Server 24/7.',
+    'p_lr_l_dl' => 'Завантажити LanRelay.exe →',
+    'p_lr_l_web' => 'Відкрити мережі в акаунті →',
     'p2_h' => 'Android (телефони)',
     'p2_p' => 'Керуйте комп’ютерами дотиком або трекпадом, перемикайте монітори та якість, діліться екраном телефону для підтримки.',
     'p2_l' => 'Завантажити LanDesk.apk →',
@@ -150,7 +179,7 @@ $T = $lang === 'en' ? [
     'p3_p' => 'Живий онлайн-статус пристроїв, групи та спільний доступ із колегами, а також підключення прямо через браузер.',
     'p3_l' => 'Відкрити акаунт →',
     'feat_h' => 'Усе потрібне для щоденної підтримки',
-    'feat_p' => 'Акуратний інтерфейс без зайвих налаштувань — для швидкої допомоги та IT-команд.',
+    'feat_p' => 'Акуратний інтерфейс без зайвих налаштувань — для швидкої допомоги, приватних мереж та IT-команд.',
     'f1_h' => '9-значний ID та локальний IP',
     'f1_p' => 'Підключайтеся через інтернет за 9-значним ID або напряму за локальним IP у мережі офісу чи дому.',
     'f2_h' => 'Подвійний захист паролем',
@@ -163,6 +192,23 @@ $T = $lang === 'en' ? [
     'f5_p' => 'Окрема програма LanDesk Client без адмін-панелі (з налаштуваннями) для клієнтів та режим безпечного перегляду без керування.',
     'f6_h' => 'Наскрізне шифрування',
     'f6_p' => 'Кожен кадр екрана, натискання клавіш і буфер обміну шифруються між пристроями за стандартом X25519 + AES-256-GCM.',
+    'f7_h' => 'Приватні мережі LanRelay (100.64.0.0/10)',
+    'f7_p' => 'Кожен ПК отримує постійний IP із прив’язкою до заліза та ізольований за замовчуванням. Додавайте в групу за кодом LD-XXXX-XXXX (Mesh або лише для адміна) — у LanDesk чи окремому LanRelay.exe.',
+    'f8_h' => 'Маршрутизація VRF та Exit Node',
+    'f8_p' => 'Спрямовуйте потрібні домени (FQDN), офісні підмережі або весь інтернет-трафік через ПК-шлюз із резервним перемиканням — керування з веб-кабінету.',
+    'f9_h' => 'Фаєрвол, Домен AD та Windows Server',
+    'f9_p' => 'Вбудований фаєрвол для кожної мережі (Відкрито / Строгий / Стелс + правила портів та IP). Універсальне встановлення для ПК, домену AD та служби Windows Server 24/7 з вибором сесії.',
+    'lr_h' => 'LanRelay — приватна мережа без прокидання портів',
+    'lr_p' => 'Кожен пристрій отримує ізольований постійний IP (100.64.x.y) і не бачить та не пінгує інші ПК, доки ви не додасте його в групу за кодом запрошення.',
+    'lr1_t' => 'Постійний IP 100.64.x.y',
+    'lr1_d' => 'Запустіть LanDesk або окремий LanRelay.exe — приватний IP прив’язується до заліза й не змінюється навіть після перевстановлення Windows.',
+    'lr2_t' => 'Створіть мережу в акаунті',
+    'lr2_d' => 'У вкладці LanRelay веб-кабінету створіть групу Mesh (усі бачать усіх) або Admin-Only та скопіюйте код запрошення LD-XXXX-XXXX.',
+    'lr3_t' => 'Підключіть ПК, домен або сервер',
+    'lr3_d' => 'Вставте код запрошення та увімкніть тунель. Ставиться для користувача, для всіх користувачів домену AD або як служба Windows Server 24/7.',
+    'lr4_t' => 'VRF-маршрути та фаєрвол',
+    'lr4_d' => 'Налаштуйте в кабінеті маршрути за доменами (FQDN), офісні підмережі або Exit Node з резервуванням, а вбудований фаєрвол клієнта захистить порти.',
+    'lr_cta_web' => 'Керувати мережами в акаунті →',
     'guide_h' => 'Початок роботи за 1 хвилину',
     'guide_p' => 'Без складних налаштувань та прокидання портів на роутері.',
     's1_t' => 'Запустіть LanDesk',
@@ -203,6 +249,7 @@ $T = $lang === 'en' ? [
         </a>
         <nav class="ld-nav">
             <a class="ld-nav-link" href="#features"><?= ld_h($T['nav_features']) ?></a>
+            <a class="ld-nav-link" href="#lanrelay"><?= ld_h($T['nav_lanrelay']) ?></a>
             <a class="ld-nav-link" href="#guide"><?= ld_h($T['nav_guide']) ?></a>
             <a class="ld-nav-link" href="#contacts"><?= ld_h($T['nav_contacts']) ?></a>
             <a class="btn btn-secondary btn-sm" href="account.php" style="margin-left:4px;"><?= ld_h($T['nav_account']) ?></a>
@@ -264,7 +311,7 @@ $T = $lang === 'en' ? [
                 <?php endif; ?>
 
                 <?php if ($relayExeExists): ?>
-                    <a class="ld-btn-dl ld-btn-client" href="downloads/LanRelay.exe" download>
+                    <a class="ld-btn-dl ld-btn-relay" href="downloads/LanRelay.exe" download>
                         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                             <circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
                         </svg>
@@ -320,6 +367,10 @@ $T = $lang === 'en' ? [
                     <span class="ld-row-key">IP</span>
                     <span class="ld-row-val">192.168.1.50</span>
                 </div>
+                <div class="ld-data-row">
+                    <span class="ld-row-key">VPN</span>
+                    <span class="ld-row-val teal">100.64.42.18</span>
+                </div>
                 <div class="ld-data-row" style="margin-bottom:0;">
                     <span class="ld-row-key">PIN</span>
                     <span class="ld-row-val">7 4 1 9</span>
@@ -328,6 +379,7 @@ $T = $lang === 'en' ? [
                 <div class="ld-win-chips">
                     <span class="ld-chip ok">✓ <?= ld_h($T['chip_both']) ?></span>
                     <span class="ld-chip">↻ <?= ld_h($T['chip_rot']) ?></span>
+                    <span class="ld-chip">🌐 <?= ld_h($T['chip_lr']) ?></span>
                 </div>
             </div>
         </div>
@@ -356,6 +408,19 @@ $T = $lang === 'en' ? [
                         <?php endif; ?>
                     </div>
                 <?php endif; ?>
+            </div>
+            <div class="ld-plat-card">
+                <span class="ld-icon-box teal">
+                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+                </span>
+                <h3><?= ld_h($T['p_lr_h']) ?></h3>
+                <p><?= ld_h($T['p_lr_p']) ?></p>
+                <div class="ld-plat-links">
+                    <?php if ($relayExeExists): ?>
+                        <a class="ld-plat-link" style="color:#0f766e;" href="downloads/LanRelay.exe" download><?= ld_h($T['p_lr_l_dl']) ?></a>
+                    <?php endif; ?>
+                    <a class="ld-plat-link" style="color:#0284c7;" href="account.php?tab=lanrelay"><?= ld_h($T['p_lr_l_web']) ?></a>
+                </div>
             </div>
             <div class="ld-plat-card">
                 <span class="ld-icon-box green">
@@ -415,6 +480,65 @@ $T = $lang === 'en' ? [
                 <h3><?= ld_h($T['f6_h']) ?></h3>
                 <p><?= ld_h($T['f6_p']) ?></p>
             </div>
+            <div class="ld-feat-card">
+                <span class="ld-icon-box teal"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg></span>
+                <h3><?= ld_h($T['f7_h']) ?></h3>
+                <p><?= ld_h($T['f7_p']) ?></p>
+            </div>
+            <div class="ld-feat-card">
+                <span class="ld-icon-box blue"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="18" r="3"/><circle cx="18" cy="6" r="3"/><path d="M8.6 16.4 15.4 7.6"/><path d="M12 6h6v6"/><path d="M6 12v3"/></svg></span>
+                <h3><?= ld_h($T['f8_h']) ?></h3>
+                <p><?= ld_h($T['f8_p']) ?></p>
+            </div>
+            <div class="ld-feat-card">
+                <span class="ld-icon-box green"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg></span>
+                <h3><?= ld_h($T['f9_h']) ?></h3>
+                <p><?= ld_h($T['f9_p']) ?></p>
+            </div>
+        </div>
+    </section>
+
+    <!-- LANRELAY GUIDE -->
+    <section id="lanrelay" class="ld-section">
+        <div class="ld-sec-head">
+            <h2><?= ld_h($T['lr_h']) ?></h2>
+            <p><?= ld_h($T['lr_p']) ?></p>
+        </div>
+        <div class="ld-steps-grid">
+            <div class="ld-step-card">
+                <span class="ld-step-badge teal">1</span>
+                <h3><?= ld_h($T['lr1_t']) ?></h3>
+                <p><?= ld_h($T['lr1_d']) ?></p>
+            </div>
+            <div class="ld-step-card">
+                <span class="ld-step-badge teal">2</span>
+                <h3><?= ld_h($T['lr2_t']) ?></h3>
+                <p><?= ld_h($T['lr2_d']) ?></p>
+            </div>
+            <div class="ld-step-card">
+                <span class="ld-step-badge teal">3</span>
+                <h3><?= ld_h($T['lr3_t']) ?></h3>
+                <p><?= ld_h($T['lr3_d']) ?></p>
+            </div>
+            <div class="ld-step-card">
+                <span class="ld-step-badge teal">4</span>
+                <h3><?= ld_h($T['lr4_t']) ?></h3>
+                <p><?= ld_h($T['lr4_d']) ?></p>
+            </div>
+        </div>
+        <div class="ld-relay-cta">
+            <?php if ($relayExeExists): ?>
+                <a class="ld-btn-dl ld-btn-relay" href="downloads/LanRelay.exe" download>
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
+                    </svg>
+                    <span>
+                        <?= ld_h($T['dl_lr_t']) ?>
+                        <small><?= ld_h($T['dl_lr_s']) ?> (<?= ld_h($relayExeSizeMb) ?> MB)</small>
+                    </span>
+                </a>
+            <?php endif; ?>
+            <a class="ld-btn-ghost" href="account.php?tab=lanrelay"><?= ld_h($T['lr_cta_web']) ?></a>
         </div>
     </section>
 
