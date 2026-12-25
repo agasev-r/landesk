@@ -1195,7 +1195,7 @@ func TestVPNClientDefaultGatewayAndTransitLookup(t *testing.T) {
 		t.Fatalf("join gLow failed: %v", err)
 	}
 
-	// Create VPN clients in both groups -> must default to IsGateway=true
+	// Create VPN clients in both groups -> must default to IsGateway=false
 	vcHigh, err := store.CreateVPNClient(gHigh.ID, "MikroTik-Office", "l2tp", "mt_office", "StrongPass1!")
 	if err != nil {
 		t.Fatalf("CreateVPNClient vcHigh failed: %v", err)
@@ -1206,13 +1206,13 @@ func TestVPNClientDefaultGatewayAndTransitLookup(t *testing.T) {
 	}
 
 	devHigh, ok := store.GetDevice(vcHigh.DeviceID)
-	if !ok || !devHigh.IsGateway || !devHigh.IsVPNBridge {
-		t.Fatalf("expected vcHigh device to be gateway+bridge, got %+v (ok=%v)", devHigh, ok)
+	if !ok || devHigh.IsGateway || !devHigh.IsVPNBridge {
+		t.Fatalf("expected vcHigh device to be bridge and NOT gateway by default, got %+v (ok=%v)", devHigh, ok)
 	}
 
-	// Force is_gateway=false in persisted JSON and verify load() restores IsGateway=true
+	// Force is_gateway=true in persisted JSON and verify load() resets inbound VPN clients to IsGateway=false
 	store.mu.Lock()
-	store.devices[vcHigh.DeviceID].IsGateway = false
+	store.devices[vcHigh.DeviceID].IsGateway = true
 	if err := store.saveLocked(); err != nil {
 		store.mu.Unlock()
 		t.Fatalf("saveLocked failed: %v", err)
@@ -1224,47 +1224,82 @@ func TestVPNClientDefaultGatewayAndTransitLookup(t *testing.T) {
 		t.Fatalf("reload store failed: %v", err)
 	}
 	reDevHigh, ok := reloaded.GetDevice(vcHigh.DeviceID)
-	if !ok || !reDevHigh.IsGateway {
-		t.Fatalf("expected reloaded VPN device to have IsGateway=true, got %+v", reDevHigh)
+	if !ok || reDevHigh.IsGateway {
+		t.Fatalf("expected reloaded inbound VPN client device to have IsGateway=false, got %+v", reDevHigh)
 	}
 
-	// BuildDeviceConfig exposes IsGateway=true for VPN clients in Peers
+	// BuildDeviceConfig exposes IsGateway=false for inbound VPN clients in Peers
 	cfg, ok := reloaded.BuildDeviceConfig(peer.DeviceID, func(id string) bool { return true })
 	if !ok {
 		t.Fatal("BuildDeviceConfig failed")
 	}
-	foundHighGW := false
 	for _, p := range cfg.Peers {
-		if p.DeviceID == vcHigh.DeviceID {
-			foundHighGW = p.IsGateway
+		if p.DeviceID == vcHigh.DeviceID && p.IsGateway {
+			t.Fatalf("expected vcHigh inbound VPN client NOT to expose IsGateway=true: %+v", p)
 		}
 	}
-	if !foundHighGW {
-		t.Fatalf("expected vcHigh peer to expose IsGateway=true in BuildDeviceConfig: %+v", cfg.Peers)
+
+	// Outbound server VPNUplink MUST remain IsGateway=true (including after reload)
+	ul, err := reloaded.CreateVPNUplink(gHigh.ID, CreateVPNUplinkReq{
+		Name:       "Office-Server-VPN",
+		Protocol:   "pptp",
+		ServerHost: "203.0.113.40",
+		Username:   "upl_user",
+		Password:   "upl_pass",
+	})
+	if err != nil {
+		t.Fatalf("CreateVPNUplink failed: %v", err)
+	}
+	reloaded2, err := NewLanRelayStore(dir)
+	if err != nil {
+		t.Fatalf("second reload failed: %v", err)
+	}
+	ulDev, ok := reloaded2.GetDevice(ul.DeviceID)
+	if !ok || !ulDev.IsGateway || !ulDev.IsVPNUplink {
+		t.Fatalf("expected outbound uplink device to stay IsGateway=true, got %+v", ulDev)
+	}
+	cfg2, ok := reloaded2.BuildDeviceConfig(peer.DeviceID, func(id string) bool { return true })
+	if !ok {
+		t.Fatal("BuildDeviceConfig 2 failed")
+	}
+	foundUlGW := false
+	for _, p := range cfg2.Peers {
+		if p.DeviceID == ul.DeviceID {
+			foundUlGW = p.IsGateway
+		}
+	}
+	if !foundUlGW {
+		t.Fatalf("expected outbound uplink to expose IsGateway=true in BuildDeviceConfig: %+v", cfg2.Peers)
 	}
 
 	// Add subnet route on gHigh pointing to vcHigh for 192.168.88.0/24
-	if _, err := reloaded.ReplaceRoutes(gHigh.ID, []VrfRoute{
+	if _, err := reloaded2.ReplaceRoutes(gHigh.ID, []VrfRoute{
 		{ID: "rt1", Kind: "subnet", Target: "192.168.88.0/24", PrimaryDeviceID: vcHigh.DeviceID, Enabled: true},
 	}); err != nil {
 		t.Fatalf("ReplaceRoutes failed: %v", err)
 	}
 	onlineAll := func(vip string) bool { return true }
 
-	// Subnet match selects vcHigh over lower-distance fallback vcLow
-	chosen, ok := reloaded.FindGatewayVPNClientForPeer(peer.DeviceID, "192.168.88.10", onlineAll)
+	// Non-gateway inbound VPN clients are NOT picked by FindGatewayVPNClientForPeer
+	if chosen, ok := reloaded2.FindGatewayVPNClientForPeer(peer.DeviceID, "192.168.88.10", onlineAll); ok {
+		t.Fatalf("expected non-gateway inbound VPN client NOT to be selected, got %+v", chosen)
+	}
+
+	// Explicitly marking IsGateway=true in memory still routes cleanly by subnet and distance
+	reloaded2.mu.Lock()
+	reloaded2.devices[vcHigh.DeviceID].IsGateway = true
+	reloaded2.devices[vcLow.DeviceID].IsGateway = true
+	reloaded2.mu.Unlock()
+
+	chosen, ok := reloaded2.FindGatewayVPNClientForPeer(peer.DeviceID, "192.168.88.10", onlineAll)
 	if !ok || chosen.ID != vcHigh.ID {
 		t.Fatalf("expected subnet match vcHigh (%s), got %+v (ok=%v)", vcHigh.ID, chosen, ok)
 	}
-
-	// Non-matching IP falls back to lowest-distance online gateway VPN client (vcLow)
-	chosen, ok = reloaded.FindGatewayVPNClientForPeer(peer.DeviceID, "8.8.8.8", onlineAll)
+	chosen, ok = reloaded2.FindGatewayVPNClientForPeer(peer.DeviceID, "8.8.8.8", onlineAll)
 	if !ok || chosen.ID != vcLow.ID {
 		t.Fatalf("expected distance-ordered fallback vcLow (%s), got %+v (ok=%v)", vcLow.ID, chosen, ok)
 	}
-
-	// When vcLow is offline, falls back to vcHigh
-	chosen, ok = reloaded.FindGatewayVPNClientForPeer(peer.DeviceID, "8.8.8.8", func(vip string) bool {
+	chosen, ok = reloaded2.FindGatewayVPNClientForPeer(peer.DeviceID, "8.8.8.8", func(vip string) bool {
 		return vip == vcHigh.VirtualIP
 	})
 	if !ok || chosen.ID != vcHigh.ID {
@@ -1325,8 +1360,8 @@ func TestWireGuardVPNClientCreateAndSyncConfig(t *testing.T) {
 		t.Fatalf("expected empty password for wireguard, got %q", vc.Password)
 	}
 	dev, ok := store.GetDevice(vc.DeviceID)
-	if !ok || !dev.IsGateway || !dev.IsVPNBridge {
-		t.Fatalf("expected WG device to be gateway+bridge, got %+v", dev)
+	if !ok || dev.IsGateway || !dev.IsVPNBridge {
+		t.Fatalf("expected inbound WG client device to be bridge and NOT gateway by default, got %+v", dev)
 	}
 
 	// Must NOT appear in PPP chap-secrets

@@ -204,8 +204,11 @@ func (s *LanRelayStore) load() error {
 	}
 	for _, vc := range s.vpnClients {
 		if d, ok := s.devices[vc.DeviceID]; ok {
+			if d.IsGateway {
+				s.dirty = true
+			}
 			d.IsVPNBridge = true
-			d.IsGateway = true
+			d.IsGateway = false
 			d.VPNClientID = vc.ID
 			d.Blocked = !vc.Enabled
 		}
@@ -1013,7 +1016,7 @@ func (s *LanRelayStore) CreateVPNClient(groupID, name, protocol, username, passw
 		Hostname:    "VPN:" + name,
 		Version:     "vpn-" + protocol,
 		PubKey:      pubB64,
-		IsGateway:   true,
+		IsGateway:   false,
 		IsVPNBridge: true,
 		VPNClientID: vid,
 		Blocked:     false,
