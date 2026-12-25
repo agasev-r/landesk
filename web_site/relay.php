@@ -177,6 +177,12 @@ if (!ld_is_installed()) {
 }
 
 $cfg = ld_config();
+if (ld_external_relay_base($cfg) !== '') {
+    json_response(410, [
+        'ok' => false,
+        'error' => 'Версія LanDesk застаріла. Завантажте нову версію з https://desk.hostnet.space',
+    ]);
+}
 $RELAY_SECRET = (string)($cfg['relay_secret'] ?? '');
 $STORAGE_DIR = (string)($cfg['relay_storage'] ?? (LANDESK_STORAGE . '/relay_queue'));
 $ROOM_TTL_SEC = (int)($cfg['room_ttl_sec'] ?? 45);

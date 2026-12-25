@@ -1612,6 +1612,15 @@ def test_web_site_external_relay_proxy_online_block_and_web_relay(tmp_path: Path
         )
         assert opener.open(req_cl, timeout=5.0).status == 200
         assert state["closed"] == [state["sid"]]
+
+        # Legacy PHP relay.php must reject old clients with 410 Gone when external_relay_url is configured
+        try:
+            urllib.request.urlopen(f"{base}/relay.php?action=ping", timeout=5.0)
+            raise AssertionError("Expected 410 Gone from legacy relay.php")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 410
+            err_body = json.loads(exc.read().decode("utf-8"))
+            assert err_body["ok"] is False and "desk.hostnet.space" in err_body["error"]
     finally:
         proc.terminate()
         try:
