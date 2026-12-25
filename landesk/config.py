@@ -273,7 +273,9 @@ class AppConfig:
     cloud_email: str = ""
     lanrelay_enabled: bool = False
     lanrelay_auto_connect: bool = True
-    lanrelay_is_gateway: bool = False
+    lanrelay_is_gateway: bool = True
+    lanrelay_exit_mode: str = "auto"  # "auto" | "off" | "<peer_ip>"
+    lanrelay_local_routes: List[dict] = field(default_factory=list)
     lanrelay_udp_host: str = "relay.hostnet.space"
     lanrelay_udp_port: int = 5981
     lanrelay_fw_enabled: bool = True
@@ -388,6 +390,9 @@ class AppConfig:
             cfg.lanrelay_fw_default_in = "allow"
         if not isinstance(cfg.lanrelay_fw_rules, list):
             cfg.lanrelay_fw_rules = []
+        if not isinstance(cfg.lanrelay_local_routes, list):
+            cfg.lanrelay_local_routes = []
+        cfg.lanrelay_exit_mode = str(cfg.lanrelay_exit_mode or "auto").strip() or "auto"
         cfg.lanrelay_auto_connect = bool(cfg.lanrelay_auto_connect)
         cfg.skip_startup_prompt = bool(cfg.skip_startup_prompt)
         relay_url_clean = (cfg.relay_url or "").strip()

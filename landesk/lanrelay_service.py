@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 from . import DEFAULT_RELAY_URL
 from .autostart import is_autostart_enabled, set_autostart
@@ -73,7 +73,7 @@ def ensure_runtime_prefs_acl() -> None:
     prefs_path.parent.mkdir(parents=True, exist_ok=True)
     if not prefs_path.exists():
         cfg_path = get_lanrelay_service_data_dir() / "config.json"
-        initial: Dict = {"is_gateway": False}
+        initial: Dict = {"is_gateway": True, "auto_connect": True, "tunnel_enabled": True, "exit_mode": "auto", "local_routes": []}
         if cfg_path.is_file():
             try:
                 cfg = AppConfig.load(cfg_path, use_hardware_id=True)
@@ -81,6 +81,8 @@ def ensure_runtime_prefs_acl() -> None:
                     "is_gateway": bool(cfg.lanrelay_is_gateway),
                     "auto_connect": bool(cfg.lanrelay_auto_connect),
                     "tunnel_enabled": bool(cfg.lanrelay_auto_connect),
+                    "exit_mode": str(cfg.lanrelay_exit_mode or "auto"),
+                    "local_routes": list(cfg.lanrelay_local_routes),
                     "firewall": {
                         "enabled": bool(cfg.lanrelay_fw_enabled),
                         "default_in": str(cfg.lanrelay_fw_default_in),
@@ -112,10 +114,12 @@ def write_lanrelay_runtime_prefs(
     is_gateway: Optional[bool] = None,
     tunnel_enabled: Optional[bool] = None,
     auto_connect: Optional[bool] = None,
+    exit_mode: Optional[str] = None,
+    local_routes: Optional[List[Dict]] = None,
     firewall: Optional[Dict] = None,
     prefs_path: Optional[Path] = None,
 ) -> bool:
-    """Атомарно обновляет runtime_prefs.json для передачи изменений Exit Node / VPN / Firewall в LanRelayService без UAC."""
+    """Атомарно обновляет runtime_prefs.json для передачи изменений Exit Node / VPN / Маршрутов / Firewall в LanRelayService без UAC."""
     target = Path(prefs_path) if prefs_path is not None else get_lanrelay_runtime_prefs_path()
     try:
         data: Dict = {}
@@ -132,6 +136,10 @@ def write_lanrelay_runtime_prefs(
             data["tunnel_enabled"] = bool(tunnel_enabled)
         if auto_connect is not None:
             data["auto_connect"] = bool(auto_connect)
+        if exit_mode is not None:
+            data["exit_mode"] = str(exit_mode or "auto").strip() or "auto"
+        if local_routes is not None and isinstance(local_routes, list):
+            data["local_routes"] = [dict(r) for r in local_routes if isinstance(r, dict)]
         if firewall is not None and isinstance(firewall, dict):
             data["firewall"] = {
                 "enabled": bool(firewall.get("enabled", True)),
@@ -298,6 +306,8 @@ def sync_user_config_to_service_dir(
             svc_cfg.lanrelay_udp_port = src_cfg.lanrelay_udp_port
             svc_cfg.lanrelay_is_gateway = bool(src_cfg.lanrelay_is_gateway)
             svc_cfg.lanrelay_auto_connect = bool(src_cfg.lanrelay_auto_connect)
+            svc_cfg.lanrelay_exit_mode = str(src_cfg.lanrelay_exit_mode or "auto")
+            svc_cfg.lanrelay_local_routes = list(src_cfg.lanrelay_local_routes)
             svc_cfg.lanrelay_fw_enabled = bool(src_cfg.lanrelay_fw_enabled)
             svc_cfg.lanrelay_fw_default_in = src_cfg.lanrelay_fw_default_in
             svc_cfg.lanrelay_fw_allow_icmp = bool(src_cfg.lanrelay_fw_allow_icmp)
@@ -579,6 +589,8 @@ def run_lanrelay_service() -> int:
         udp_port=cfg.lanrelay_udp_port,
         is_gateway=cfg.lanrelay_is_gateway,
         firewall=fw,
+        exit_mode=cfg.lanrelay_exit_mode,
+        local_routes=cfg.lanrelay_local_routes,
         key_file=svc_dir / "lanrelay_key.enc",
         on_update=_on_update,
         is_service_owner=True,
@@ -607,6 +619,16 @@ def run_lanrelay_service() -> int:
                             if ac_val != bool(cfg.lanrelay_auto_connect):
                                 cfg.lanrelay_auto_connect = ac_val
                                 changed_cfg = True
+                        new_em = prefs.get("exit_mode") if "exit_mode" in prefs else None
+                        new_lr = prefs.get("local_routes") if "local_routes" in prefs and isinstance(prefs.get("local_routes"), list) else None
+                        if new_em is not None or new_lr is not None:
+                            if new_em is not None and str(new_em) != str(cfg.lanrelay_exit_mode):
+                                cfg.lanrelay_exit_mode = str(new_em)
+                                changed_cfg = True
+                            if new_lr is not None and list(new_lr) != list(cfg.lanrelay_local_routes):
+                                cfg.lanrelay_local_routes = [dict(r) for r in new_lr if isinstance(r, dict)]
+                                changed_cfg = True
+                            agent.set_routing_prefs(exit_mode=new_em, local_routes=new_lr)
                         if "tunnel_enabled" in prefs:
                             want_on = bool(prefs["tunnel_enabled"])
                             cur_state = agent.snapshot().tunnel_state

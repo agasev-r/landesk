@@ -422,6 +422,8 @@ class MainWindow(ctk.CTk):
             udp_port=self.config.lanrelay_udp_port,
             is_gateway=self.config.lanrelay_is_gateway,
             firewall=lr_fw,
+            exit_mode=self.config.lanrelay_exit_mode,
+            local_routes=self.config.lanrelay_local_routes,
             delegate_to_service=True,
             on_update=lambda snap: self._enqueue_ui(lambda s=snap: self._on_lanrelay_updated(s)),
         )

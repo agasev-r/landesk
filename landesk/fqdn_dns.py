@@ -148,7 +148,28 @@ class VrfRouterTable:
         self._domain_routes: List[Dict] = []
         self._subnet_routes: List[Tuple[ipaddress.IPv4Network, Dict]] = []
         self._exit_route: Optional[Dict] = None
+        self._exit_mode: str = "auto"  # "auto" | "off" | "<peer_ip>"
         self._online_by_ip: Dict[str, bool] = {}
+
+    def set_exit_mode(self, mode: str) -> None:
+        m = str(mode or "auto").strip()
+        if not m:
+            m = "auto"
+        with self._lock:
+            self._exit_mode = m
+
+    def get_exit_mode(self) -> str:
+        with self._lock:
+            return self._exit_mode
+
+    def _resolve_active_exit_locked(self) -> Tuple[str, bool]:
+        if self._exit_mode == "off":
+            return "", False
+        if self._exit_mode == "auto":
+            if self._exit_route is None:
+                return "", False
+            return self._pick_next_hop(self._exit_route)
+        return self._exit_mode, False
 
     def update(
         self,
@@ -245,18 +266,17 @@ class VrfRouterTable:
                             "next_hop": nh,
                             "failover": failover,
                         }
-            # 3. Fallback to Exit Node if configured
-            if self._exit_route is not None:
-                nh, failover = self._pick_next_hop(self._exit_route)
-                if nh:
-                    return {
-                        "action": "tunnel",
-                        "kind": "exit",
-                        "domain": d,
-                        "target": "0.0.0.0/0",
-                        "next_hop": nh,
-                        "failover": failover,
-                    }
+            # 3. Fallback to Exit Node if configured / forced locally
+            nh, failover = self._resolve_active_exit_locked()
+            if nh:
+                return {
+                    "action": "tunnel",
+                    "kind": "exit",
+                    "domain": d,
+                    "target": "0.0.0.0/0",
+                    "next_hop": nh,
+                    "failover": failover,
+                }
         return {"action": "direct", "domain": d}
 
     def resolve_ip_route(self, ip_str: str) -> Dict:
@@ -278,17 +298,16 @@ class VrfRouterTable:
                             "next_hop": nh,
                             "failover": failover,
                         }
-            if self._exit_route is not None:
-                nh, failover = self._pick_next_hop(self._exit_route)
-                if nh:
-                    return {
-                        "action": "tunnel",
-                        "kind": "exit",
-                        "ip": ip_str,
-                        "target": "0.0.0.0/0",
-                        "next_hop": nh,
-                        "failover": failover,
-                    }
+            nh, failover = self._resolve_active_exit_locked()
+            if nh:
+                return {
+                    "action": "tunnel",
+                    "kind": "exit",
+                    "ip": ip_str,
+                    "target": "0.0.0.0/0",
+                    "next_hop": nh,
+                    "failover": failover,
+                }
         return {"action": "direct", "ip": ip_str}
 
     def get_bypass_domains(self) -> List[str]:

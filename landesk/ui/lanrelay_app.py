@@ -38,6 +38,7 @@ from ..wts_sessions import is_user_admin
 from . import theme
 from .about_dialog import AboutDialog
 from .firewall_panel import FirewallPanel
+from .routes_panel import RoutesPanel
 
 try:
     import pystray
@@ -185,6 +186,8 @@ class LanRelayWindow(ctk.CTk):
             udp_port=self.config.lanrelay_udp_port,
             is_gateway=self.config.lanrelay_is_gateway,
             firewall=fw,
+            exit_mode=self.config.lanrelay_exit_mode,
+            local_routes=self.config.lanrelay_local_routes,
             delegate_to_service=True,
             on_update=lambda s: self._enqueue_ui(lambda sn=s: self._render_snapshot(sn)),
         )
@@ -308,10 +311,10 @@ class LanRelayWindow(ctk.CTk):
         self.auto_conn_var = ctk.BooleanVar(value=bool(self.config.lanrelay_auto_connect))
         ctk.CTkCheckBox(opt_row2, text=t("lr_auto_connect_chk"), variable=self.auto_conn_var, checkbox_width=14, checkbox_height=14, font=theme.font_body(10), text_color=theme.TEXT_SECONDARY, command=self._on_auto_connect_toggle).pack(side="left")
 
-        # Вкладки: Мережі / Фаєрвол
+        # Вкладки: Мережі / Маршрути / Фаєрвол
         self.tab_seg = ctk.CTkSegmentedButton(
             wrap,
-            values=[t("lr_tab_networks"), t("lr_tab_firewall")],
+            values=[t("lr_tab_networks"), t("lr_tab_routes"), t("lr_tab_firewall")],
             height=28,
             font=theme.font_body(11, bold=True),
             **theme.segmented_style(),
@@ -339,18 +342,35 @@ class LanRelayWindow(ctk.CTk):
         self.vrf_box = ctk.CTkFrame(self.scroll, fg_color="transparent")
         self.vrf_box.pack(fill="x", pady=(0, 4))
 
+        self.routes_panel = RoutesPanel(
+            wrap,
+            exit_mode=self.config.lanrelay_exit_mode,
+            local_routes=self.config.lanrelay_local_routes,
+            on_changed=self._on_routes_changed,
+        )
         self.firewall_panel = FirewallPanel(wrap, self.agent.firewall, on_changed=self._on_fw_changed)
         self.bypass_lbl = ctk.CTkLabel(wrap, text="", font=theme.font_body(9), text_color=theme.SUCCESS)
         self.bypass_lbl.pack(anchor="w", pady=(4, 0))
 
     def _on_tab_change(self, val: str) -> None:
+        self.networks_tab.pack_forget()
+        self.routes_panel.pack_forget()
+        self.firewall_panel.pack_forget()
         if val == t("lr_tab_firewall"):
-            self.networks_tab.pack_forget()
             self.firewall_panel.refresh()
             self.firewall_panel.pack(fill="both", expand=True, before=self.bypass_lbl)
+        elif val == t("lr_tab_routes"):
+            self.routes_panel.refresh(self.agent.snapshot())
+            self.routes_panel.pack(fill="both", expand=True, before=self.bypass_lbl)
         else:
-            self.firewall_panel.pack_forget()
             self.networks_tab.pack(fill="both", expand=True, before=self.bypass_lbl)
+
+    def _on_routes_changed(self, exit_mode: str, local_routes: List[Dict]) -> None:
+        self.config.lanrelay_exit_mode = exit_mode
+        self.config.lanrelay_local_routes = list(local_routes)
+        self.config.save(self._config_path)
+        write_lanrelay_runtime_prefs(exit_mode=exit_mode, local_routes=local_routes)
+        self.agent.set_routing_prefs(exit_mode=exit_mode, local_routes=local_routes)
 
     def _on_fw_changed(self, fw: LanRelayFirewall) -> None:
         data = fw.to_dict()
@@ -554,6 +574,8 @@ class LanRelayWindow(ctk.CTk):
             rc = ctk.CTkFrame(self.vrf_box, fg_color=theme.BG_CARD, corner_radius=7, border_width=1, border_color=theme.BORDER_SUBTLE)
             rc.pack(fill="x", pady=(0, 3))
             ctk.CTkLabel(rc, text=f"{rt.get('kind')}: {rt.get('target')} → {rt.get('primary_ip') or rt.get('primary_device_id')}", font=theme.font_mono(10)).pack(anchor="w", padx=10, pady=4)
+        if hasattr(self, "routes_panel") and self.routes_panel.winfo_ismapped():
+            self.routes_panel.refresh(snap)
 
     def _setup_tray(self) -> None:
         if pystray is None:

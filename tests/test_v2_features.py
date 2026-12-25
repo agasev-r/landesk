@@ -3269,6 +3269,65 @@ def test_nat_quic_reject_udp_fragmentation_and_fast_retransmit():
     assert tf.cwnd == 2.0
 
 
+def test_lanrelay_routes_panel_and_exit_modes(tmp_path):
+    import json
+    import customtkinter as ctk
+    from landesk import lanrelay_service
+    from landesk.fqdn_dns import VrfRouterTable
+    from landesk.lanrelay import LanRelaySnapshot
+    from landesk.ui.routes_panel import RoutesPanel
+
+    # 1. Defaults: every PC can act as gateway by default, exit mode is auto
+    defaults = AppConfig()
+    assert defaults.lanrelay_is_gateway is True
+    assert defaults.lanrelay_exit_mode == "auto"
+    assert defaults.lanrelay_local_routes == []
+
+    # 2. VrfRouterTable exit_mode: auto / off / forced peer IP
+    router = VrfRouterTable(self_device_id="414866528")
+    routes = [{"kind": "exit", "target": "0.0.0.0/0", "primary_device_id": "679587108", "primary_ip": "100.121.175.133"}]
+    peers = [
+        {"hostname": "PC-API-02", "virtual_ip": "100.121.175.133", "online": True},
+        {"hostname": "Office-GW", "virtual_ip": "100.90.1.5", "online": True},
+    ]
+    router.update(routes, peers=peers)
+    assert router.resolve_ip_route("1.1.1.1")["next_hop"] == "100.121.175.133"
+    router.set_exit_mode("off")
+    assert router.resolve_ip_route("1.1.1.1")["action"] == "direct"
+    router.set_exit_mode("100.90.1.5")
+    dec = router.resolve_ip_route("1.1.1.1")
+    assert dec["action"] == "tunnel" and dec["next_hop"] == "100.90.1.5"
+    router.set_exit_mode("auto")
+    assert router.resolve_ip_route("1.1.1.1")["next_hop"] == "100.121.175.133"
+
+    # 3. Runtime prefs round-trip for exit_mode & local_routes
+    prefs_path = tmp_path / "runtime_prefs.json"
+    lr = [{"kind": "subnet", "target": "192.168.10.0/24", "primary_ip": "100.90.1.5", "local": True}]
+    assert lanrelay_service.write_lanrelay_runtime_prefs(exit_mode="100.90.1.5", local_routes=lr, prefs_path=prefs_path) is True
+    data = json.loads(prefs_path.read_text(encoding="utf-8"))
+    assert data["exit_mode"] == "100.90.1.5"
+    assert data["local_routes"] == lr
+
+    # 4. RoutesPanel UI smoke: add local subnet route, switch exit mode, delete local route
+    root = ctk.CTk()
+    root.withdraw()
+    changes = []
+    try:
+        panel = RoutesPanel(root, exit_mode="auto", local_routes=[], on_changed=lambda em, lrs: changes.append((em, lrs)))
+        snap = LanRelaySnapshot(virtual_ip="100.115.41.211", peers=peers, vrf_routes=routes)
+        panel.refresh(snap)
+        panel.target_entry.insert(0, "192.168.10.1/24")
+        panel._add_route()
+        assert len(changes) == 1
+        assert changes[-1][1] == [{"kind": "subnet", "target": "192.168.10.0/24", "primary_ip": "100.121.175.133", "local": True}]
+        panel._on_exit_selected("Office-GW (100.90.1.5)")
+        assert changes[-1][0] == "100.90.1.5"
+        panel._delete_local_route("subnet", "192.168.10.0/24")
+        assert changes[-1][1] == []
+    finally:
+        root.destroy()
+
+
 
 
 

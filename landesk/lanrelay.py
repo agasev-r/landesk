@@ -259,8 +259,10 @@ class LanRelayAgent:
         secret_box: SecretBox,
         udp_host: str = "relay.hostnet.space",
         udp_port: int = 5981,
-        is_gateway: bool = False,
+        is_gateway: bool = True,
         firewall: Optional[LanRelayFirewall] = None,
+        exit_mode: str = "auto",
+        local_routes: Optional[List[Dict]] = None,
         key_file: Optional[Path] = None,
         on_update: Optional[Callable[[LanRelaySnapshot], None]] = None,
         is_service_owner: bool = False,
@@ -276,8 +278,12 @@ class LanRelayAgent:
         self.on_update = on_update
         self._is_service_owner = bool(is_service_owner)
         self._delegate_to_service = bool(delegate_to_service)
+        self._exit_mode: str = str(exit_mode or "auto").strip() or "auto"
+        self._local_routes: List[Dict] = [dict(r) for r in (local_routes or []) if isinstance(r, dict)]
+        self._cloud_vrf_routes: List[Dict] = []
 
         self.router = VrfRouterTable(self_device_id=self.device_id)
+        self.router.set_exit_mode(self._exit_mode)
         self._lock = threading.RLock()
         self._snap = LanRelaySnapshot()
         self._stop = threading.Event()
@@ -400,6 +406,48 @@ class LanRelayAgent:
             self._emit()
         threading.Thread(target=self.refresh_now, daemon=True).start()
 
+    def _merged_routes(self, cloud_routes: List[Dict]) -> List[Dict]:
+        merged = [dict(r) for r in (cloud_routes or [])]
+        for lr in self._local_routes:
+            item = dict(lr)
+            item["local"] = True
+            merged.append(item)
+        return merged
+
+    def set_routing_prefs(
+        self,
+        *,
+        exit_mode: Optional[str] = None,
+        local_routes: Optional[List[Dict]] = None,
+    ) -> None:
+        with self._lock:
+            if exit_mode is not None:
+                self._exit_mode = str(exit_mode or "auto").strip() or "auto"
+                self.router.set_exit_mode(self._exit_mode)
+            if local_routes is not None:
+                self._local_routes = [dict(r) for r in local_routes if isinstance(r, dict)]
+            merged = self._merged_routes(self._cloud_vrf_routes)
+            peers = list(self._snap.peers)
+            bypass = list(self._snap.bypass_domains)
+            self._snap.vrf_routes = merged
+            is_active = self._snap.tunnel_state == "active"
+        self.router.update(merged, bypass_domains=bypass, peers=peers)
+        if self._delegated_to_service():
+            try:
+                from .lanrelay_service import write_lanrelay_runtime_prefs
+
+                write_lanrelay_runtime_prefs(exit_mode=self._exit_mode, local_routes=self._local_routes)
+            except Exception:
+                pass
+            self._emit()
+            return
+        if is_active:
+            try:
+                self._reconcile_subnet_routes()
+            except Exception:
+                pass
+        self._emit()
+
     def refresh_now(self) -> LanRelaySnapshot:
         if self._delegated_to_service():
             try:
@@ -410,15 +458,18 @@ class LanRelayAgent:
                     groups = svc.get("groups") or []
                     peers = svc.get("peers") or []
                     vrf_routes = svc.get("vrf_routes") or []
+                    cloud_only = [r for r in vrf_routes if not r.get("local")]
                     bypass = svc.get("bypass_domains") or list(DEFAULT_BYPASS_DOMAINS)
                     vip = str(svc.get("virtual_ip") or "")
-                    self.router.update(vrf_routes, bypass_domains=bypass, peers=peers)
+                    merged = self._merged_routes(cloud_only)
+                    self.router.update(merged, bypass_domains=bypass, peers=peers)
                     with self._lock:
                         if vip:
                             self._snap.virtual_ip = vip
+                        self._cloud_vrf_routes = cloud_only
                         self._snap.groups = groups
                         self._snap.peers = peers
-                        self._snap.vrf_routes = vrf_routes
+                        self._snap.vrf_routes = merged
                         self._snap.bypass_domains = bypass
                         self._snap.tunnel_state = str(svc.get("tunnel_state") or "active")
                         self._snap.nat_status = str(svc.get("nat_status") or "")
@@ -435,13 +486,15 @@ class LanRelayAgent:
                 vrf_routes = cfg.get("vrf_routes") or []
                 bypass = cfg.get("bypass_domains") or list(DEFAULT_BYPASS_DOMAINS)
                 vip = str(cfg.get("virtual_ip") or "")
-                self.router.update(vrf_routes, bypass_domains=bypass, peers=peers)
+                merged = self._merged_routes(vrf_routes)
+                self.router.update(merged, bypass_domains=bypass, peers=peers)
                 with self._lock:
                     if vip:
                         self._snap.virtual_ip = vip
+                    self._cloud_vrf_routes = list(vrf_routes)
                     self._snap.groups = groups
                     self._snap.peers = peers
-                    self._snap.vrf_routes = vrf_routes
+                    self._snap.vrf_routes = merged
                     self._snap.bypass_domains = bypass
                 self._emit()
             except Exception as exc:
@@ -467,7 +520,8 @@ class LanRelayAgent:
             if cfg.get("virtual_ip"):
                 vip = str(cfg["virtual_ip"])
 
-            self.router.update(vrf_routes, bypass_domains=bypass, peers=peers)
+            merged = self._merged_routes(vrf_routes)
+            self.router.update(merged, bypass_domains=bypass, peers=peers)
             pub_map: Dict[str, str] = {}
             for p in peers:
                 p_ip = str(p.get("virtual_ip") or "").strip()
@@ -477,9 +531,10 @@ class LanRelayAgent:
 
             with self._lock:
                 self._snap.virtual_ip = vip
+                self._cloud_vrf_routes = list(vrf_routes)
                 self._snap.groups = groups
                 self._snap.peers = peers
-                self._snap.vrf_routes = vrf_routes
+                self._snap.vrf_routes = merged
                 self._snap.bypass_domains = bypass
                 self._peer_pub_by_ip = pub_map
                 if self._snap.tunnel_state == "error":
@@ -577,7 +632,8 @@ class LanRelayAgent:
             my_vip = self._snap.virtual_ip
             udp_addr = self._udp_addr
 
-        # 1. Subnet routes (VRF)
+        # 1. Subnet routes (VRF + local) — add desired and prune removed routes
+        desired_subnets: List[Tuple[str, str]] = []
         for rt in routes:
             kind = str(rt.get("kind") or "").lower()
             target = str(rt.get("target") or "").strip()
@@ -588,9 +644,16 @@ class LanRelayAgent:
             if not nh or nh == my_vip:
                 continue
             gw = "0.0.0.0" if self._tun_if else nh
-            if (target, gw) not in self._applied_routes:
+            pair = (target, gw)
+            if pair not in desired_subnets:
+                desired_subnets.append(pair)
+            if pair not in self._applied_routes:
                 if apply_route(target, gw, if_index=self._tun_if):
-                    self._applied_routes.append((target, gw))
+                    self._applied_routes.append(pair)
+        for old_cidr, old_gw in list(self._applied_routes):
+            if "/" in old_cidr and not old_cidr.endswith("/32") and (old_cidr, old_gw) not in desired_subnets:
+                remove_route(old_cidr, old_gw, if_index=self._tun_if)
+                self._applied_routes.remove((old_cidr, old_gw))
 
         # 2. Exit Node (0.0.0.0/1 + 128.0.0.0/1) with mandatory anti-loop /32 bypass routes
         exit_dec = self.router.resolve_ip_route("1.1.1.1")
