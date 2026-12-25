@@ -70,6 +70,7 @@ type VPNBridge struct {
 	activePPPIface map[string]string
 	activeWGIP     map[string]bool
 	chapMu         sync.Mutex
+	uplinks        *uplinkManager
 
 	transitMu    sync.RWMutex
 	transitOwner map[transitKey]transitEntry
@@ -112,6 +113,7 @@ func NewVPNBridge(store *LanRelayStore, udpPlane *UDPPlane, chapSecretsPath stri
 			log.Printf("vpn-bridge: wireguard init warning: %v", err)
 		}
 	}
+	b.initUplinkManager()
 	return b, nil
 }
 
@@ -347,6 +349,7 @@ func (b *VPNBridge) IsActive() bool {
 }
 
 func (b *VPNBridge) Close() error {
+	b.closeUplinks()
 	b.mu.Lock()
 	f := b.tunFile
 	b.tunFile = nil
@@ -518,6 +521,10 @@ func (b *VPNBridge) Serve(ctx context.Context) {
 	if err := b.SyncWireGuard(); err != nil {
 		log.Printf("vpn-bridge: initial wireguard sync warning: %v", err)
 	}
+	if err := b.SyncUplinks(); err != nil {
+		log.Printf("vpn-bridge: initial uplink sync warning: %v", err)
+	}
+	go b.RunUplinkHealthLoop(ctx)
 	b.refreshPPPRoutes()
 	b.refreshWGHandshakes()
 
@@ -589,6 +596,10 @@ func (b *VPNBridge) Serve(ctx context.Context) {
 			continue
 		}
 		if !b.store.CanCommunicate(vc.VirtualIP, dstIP) {
+			continue
+		}
+		if dstDev.IsVPNUplink {
+			_ = b.WriteToVPNUplink(dstDev.VPNUplinkID, pkt)
 			continue
 		}
 		if dstDev.IsVPNBridge {

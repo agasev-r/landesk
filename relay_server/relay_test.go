@@ -1366,3 +1366,101 @@ func TestWireGuardVPNClientCreateAndSyncConfig(t *testing.T) {
 		t.Fatalf("disabled WG client must be excluded from RenderWireGuardPeers: %+v", peers)
 	}
 }
+
+func TestVPNUplinkCRUDValidationAndWGConfParser(t *testing.T) {
+	_, wgPriv, err := GenerateX25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, wgSrvPub, err := GenerateX25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sampleConf := "[Interface]\nPrivateKey = " + wgPriv + "\nAddress = 10.77.88.2/32, fd00::2/128\nMTU = 1360\n\n[Peer]\nPublicKey = " + wgSrvPub + "\nEndpoint = 203.0.113.10:51820\nAllowedIPs = 0.0.0.0/0\n"
+	parsed, err := ParseWireGuardConf(sampleConf)
+	if err != nil {
+		t.Fatalf("ParseWireGuardConf failed: %v", err)
+	}
+	if parsed.PrivKey != wgPriv || parsed.ServerPub != wgSrvPub || parsed.Address != "10.77.88.2/32" || parsed.MTU != 1360 || parsed.Endpoint != "203.0.113.10:51820" {
+		t.Fatalf("unexpected parsed WG conf: %+v", parsed)
+	}
+
+	dir := t.TempDir()
+	store, err := NewLanRelayStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminTok := "adm-secret-uplink-test"
+	hub := NewRelayHub(Config{RelayToken: "cli", AdminToken: adminTok, RoomTTLSec: 45, SessionTTLSec: 120}, store)
+	uplinkChanged := 0
+	hub.SetOnUplinksChanged(func() { uplinkChanged++ })
+	mux := http.NewServeMux()
+	hub.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	g, err := store.CreateGroup("UplinkNet", "roman", "mesh")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// SSRF / internal IP rejection
+	if code, _ := doReq(t, http.MethodPost, srv.URL+"/lanrelay/groups/"+g.ID+"/vpn-uplinks?owner=roman", adminTok, []byte(`{"name":"BadLoop","protocol":"pptp","server_host":"127.0.0.1","username":"u","password":"p"}`)); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for loopback host, got %d", code)
+	}
+	if code, _ := doReq(t, http.MethodPost, srv.URL+"/lanrelay/groups/"+g.ID+"/vpn-uplinks?owner=roman", adminTok, []byte(`{"name":"BadCGNAT","protocol":"l2tp","server_host":"100.64.0.5","username":"u","password":"p"}`)); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for 100.64.0.5, got %d", code)
+	}
+	if code, _ := doReq(t, http.MethodPost, srv.URL+"/lanrelay/groups/"+g.ID+"/vpn-uplinks?owner=roman", adminTok, []byte(`{"name":"BadInj","protocol":"pptp","server_host":"203.0.113.5","username":"u\"bad","password":"p"}`)); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for quote injection, got %d", code)
+	}
+
+	// Create valid WireGuard uplink from .conf
+	bodyWG, _ := json.Marshal(map[string]interface{}{"name": "ExtWG", "protocol": "wireguard", "wg_config": sampleConf})
+	code, raw := doReq(t, http.MethodPost, srv.URL+"/lanrelay/groups/"+g.ID+"/vpn-uplinks?owner=roman", adminTok, bodyWG)
+	if code != http.StatusOK {
+		t.Fatalf("create WG uplink failed: %d %s", code, string(raw))
+	}
+	var createResp struct {
+		OK        bool          `json:"ok"`
+		VPNUplink VPNUplinkView `json:"vpn_uplink"`
+	}
+	if err := json.Unmarshal(raw, &createResp); err != nil || !createResp.OK {
+		t.Fatalf("bad create response: %s", string(raw))
+	}
+	if strings.Contains(string(raw), wgPriv) {
+		t.Fatal("API response must NOT leak raw WireGuard private key!")
+	}
+	ul := createResp.VPNUplink
+	dev, ok := store.GetDevice(ul.DeviceID)
+	if !ok || !dev.IsGateway || !dev.IsVPNUplink || !dev.IsVPNBridge {
+		t.Fatalf("expected uplink device to be gateway+bridge+uplink, got %+v", dev)
+	}
+
+	// Create PPTP + L2TP uplinks
+	if c, b := doReq(t, http.MethodPost, srv.URL+"/lanrelay/groups/"+g.ID+"/vpn-uplinks?owner=roman", adminTok, []byte(`{"name":"ExtPPTP","protocol":"pptp","server_host":"203.0.113.20","username":"user1","password":"pass1","require_mppe":true}`)); c != http.StatusOK {
+		t.Fatalf("create PPTP uplink failed: %d %s", c, string(b))
+	}
+	if c, b := doReq(t, http.MethodPost, srv.URL+"/lanrelay/groups/"+g.ID+"/vpn-uplinks?owner=roman", adminTok, []byte(`{"name":"ExtL2TP","protocol":"l2tp","server_host":"203.0.113.30","username":"user2","password":"pass2","ipsec_psk":"MyPsk123"}`)); c != http.StatusOK {
+		t.Fatalf("create L2TP uplink failed: %d %s", c, string(b))
+	}
+
+	// Wrong owner forbidden
+	if c, _ := doReq(t, http.MethodGet, srv.URL+"/lanrelay/groups/"+g.ID+"/vpn-uplinks?owner=other", adminTok, nil); c != http.StatusForbidden {
+		t.Fatalf("expected 403 for wrong owner, got %d", c)
+	}
+
+	// Toggle off & delete
+	if c, _ := doReq(t, http.MethodPost, srv.URL+"/lanrelay/vpn-uplinks/"+ul.ID+"/toggle?owner=roman", adminTok, []byte(`{"enabled":false}`)); c != http.StatusOK {
+		t.Fatalf("toggle off failed: %d", c)
+	}
+	if c, _ := doReq(t, http.MethodDelete, srv.URL+"/lanrelay/vpn-uplinks/"+ul.ID+"?owner=roman", adminTok, nil); c != http.StatusOK {
+		t.Fatalf("delete failed: %d", c)
+	}
+	if uplinkChanged < 5 {
+		t.Fatalf("expected onUplinksChanged >= 5, got %d", uplinkChanged)
+	}
+	if _, exists := store.GetDeviceByVirtualIP(ul.VirtualIP); exists {
+		t.Fatal("deleted uplink virtual IP should be freed")
+	}
+}

@@ -535,6 +535,44 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $vid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['vpn_id'] ?? '')) ?? '';
                         $lrCall('DELETE', "/lanrelay/vpn-clients/{$vid}?{$ownerQs}");
                         $flash = $uk ? 'VPN-клієнт видалено.' : 'VPN client deleted.';
+                    } elseif ($act === 'lr_uplink_add') {
+                        $gid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['group_id'] ?? '')) ?? '';
+                        $uName = trim((string)($_POST['uplink_name'] ?? ''));
+                        $uProto = strtolower(trim((string)($_POST['uplink_protocol'] ?? 'wireguard')));
+                        if (!in_array($uProto, ['wireguard', 'pptp', 'l2tp'], true)) {
+                            $uProto = 'wireguard';
+                        }
+                        $payload = [
+                            'name' => $uName,
+                            'protocol' => $uProto,
+                            'wg_config' => trim((string)($_POST['wg_config'] ?? '')),
+                            'wg_priv_key' => trim((string)($_POST['wg_priv_key'] ?? '')),
+                            'wg_server_pub' => trim((string)($_POST['wg_server_pub'] ?? '')),
+                            'wg_preshared' => trim((string)($_POST['wg_preshared'] ?? '')),
+                            'wg_endpoint' => trim((string)($_POST['wg_endpoint'] ?? '')),
+                            'wg_address' => trim((string)($_POST['wg_address'] ?? '')),
+                            'server_host' => trim((string)($_POST['server_host'] ?? '')),
+                            'username' => trim((string)($_POST['uplink_username'] ?? '')),
+                            'password' => trim((string)($_POST['uplink_password'] ?? '')),
+                            'ipsec_psk' => trim((string)($_POST['ipsec_psk'] ?? '')),
+                            'require_mppe' => !empty($_POST['require_mppe']),
+                        ];
+                        $res = $lrCall('POST', "/lanrelay/groups/{$gid}/vpn-uplinks?{$ownerQs}", $payload);
+                        $uvip = (string)($res['vpn_uplink']['virtual_ip'] ?? '');
+                        $flash = $uk
+                            ? "Зовнішній VPN-аплинк «{$uName}» додано" . ($uvip !== '' ? " (IP: {$uvip})." : '.')
+                            : "Outbound VPN uplink \"{$uName}\" added" . ($uvip !== '' ? " (IP: {$uvip})." : '.');
+                    } elseif ($act === 'lr_uplink_toggle') {
+                        $uid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['uplink_id'] ?? '')) ?? '';
+                        $enabled = ((int)($_POST['enabled'] ?? 0)) === 1;
+                        $lrCall('POST', "/lanrelay/vpn-uplinks/{$uid}/toggle?{$ownerQs}", ['enabled' => $enabled]);
+                        $flash = $enabled
+                            ? ($uk ? 'VPN-аплинк увімкнено.' : 'VPN uplink enabled.')
+                            : ($uk ? 'VPN-аплинк вимкнено.' : 'VPN uplink disabled.');
+                    } elseif ($act === 'lr_uplink_delete') {
+                        $uid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['uplink_id'] ?? '')) ?? '';
+                        $lrCall('DELETE', "/lanrelay/vpn-uplinks/{$uid}?{$ownerQs}");
+                        $flash = $uk ? 'VPN-аплинк видалено.' : 'VPN uplink deleted.';
                     } elseif ($act === 'lr_delete_group') {
                         $gid = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($_POST['group_id'] ?? '')) ?? '';
                         $lrCall('DELETE', "/lanrelay/groups/{$gid}?{$ownerQs}");
@@ -633,6 +671,7 @@ $lanRelayGroups = [];
 $lanRelayError = '';
 $vpnInfo = null;
 $vpnClientsByGroup = [];
+$vpnUplinksByGroup = [];
 $csrfToken = (string)($_SESSION['ld_user_csrf'] ?? '');
 
 if ($curUser !== null && $tab === 'lanrelay') {
@@ -675,6 +714,13 @@ if ($curUser !== null && $tab === 'lanrelay') {
                 $vcJson = json_decode($vcResp['body'], true);
                 if (is_array($vcJson) && !empty($vcJson['ok']) && isset($vcJson['vpn_clients']) && is_array($vcJson['vpn_clients'])) {
                     $vpnClientsByGroup[$lgRowId] = $vcJson['vpn_clients'];
+                }
+            }
+            $ulResp = ld_external_relay_http($extBase, $extTok, 'GET', "/lanrelay/groups/{$lgRowId}/vpn-uplinks?{$ownerQsGet}", null, 2.5);
+            if ($ulResp['status'] === 200 && $ulResp['body'] !== '') {
+                $ulJson = json_decode($ulResp['body'], true);
+                if (is_array($ulJson) && !empty($ulJson['ok']) && isset($ulJson['vpn_uplinks']) && is_array($ulJson['vpn_uplinks'])) {
+                    $vpnUplinksByGroup[$lgRowId] = $ulJson['vpn_uplinks'];
                 }
             }
         }
@@ -1443,6 +1489,7 @@ $captcha = ld_captcha_create($cfg);
                         $lgMembers = isset($lg['members_info']) && is_array($lg['members_info']) ? $lg['members_info'] : [];
                         $lgRoutes = isset($lg['routes']) && is_array($lg['routes']) ? $lg['routes'] : [];
                         $lgVpnClients = $vpnClientsByGroup[$lgId] ?? [];
+                        $lgVpnUplinks = $vpnUplinksByGroup[$lgId] ?? [];
                         $memberLabelMap = [];
                         foreach ($lgMembers as $mv) {
                             $mid = (string)($mv['device_id'] ?? '');
@@ -1777,9 +1824,149 @@ $captcha = ld_captcha_create($cfg);
                             </div>
                             <button type="submit" class="btn btn-primary btn-sm" style="height:34px;">+ <?= $uk ? 'Додати VPN' : 'Add VPN' ?></button>
                         </form>
+
+                        <h3 style="margin:18px 0 8px;font-size:13.5px;">🌐 <?= $uk ? 'Підключення сервера до зовнішнього VPN (Uplink)' : 'Server Outbound VPN Uplinks' ?> (<?= count($lgVpnUplinks) ?>)</h3>
+                        <p style="margin:0 0 8px;font-size:12px;color:var(--text-sec);">
+                            <?= $uk
+                                ? 'Сервер підключається як клієнт до вашого зовнішнього WireGuard / PPTP / L2TP+IPsec сервера і додає його у цю групу як шлюз (UPLINK:назва). Весь трафік ізольований всередині VRF групи.'
+                                : 'Connects the server as a client to your external WireGuard / PPTP / L2TP+IPsec server and exposes it as a gateway (UPLINK:name) inside this group. All traffic stays strictly isolated inside this group VRF.' ?>
+                        </p>
+                        <div class="sheet-wrap" style="margin-bottom:8px;">
+                            <table class="sheet-table">
+                                <thead>
+                                <tr>
+                                    <th><?= $uk ? 'Статус' : 'Status' ?></th>
+                                    <th><?= $uk ? 'Назва' : 'Name' ?></th>
+                                    <th><?= $uk ? 'Протокол' : 'Protocol' ?></th>
+                                    <th>Virtual IP</th>
+                                    <th><?= $uk ? 'Сервер / Endpoint' : 'Server / Endpoint' ?></th>
+                                    <th><?= $uk ? 'IP тунелю' : 'Tunnel IP' ?></th>
+                                    <th><?= $uk ? 'Дії' : 'Actions' ?></th>
+                                </tr>
+                                </thead>
+                                <tbody>
+                                <?php if (empty($lgVpnUplinks)): ?>
+                                    <tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:12px;">
+                                        <?= $uk ? 'Зовнішніх VPN-підключень ще немає.' : 'No outbound VPN uplinks yet.' ?>
+                                    </td></tr>
+                                <?php else: ?>
+                                    <?php foreach ($lgVpnUplinks as $ul):
+                                        $ulId = (string)($ul['id'] ?? '');
+                                        $ulEn = !empty($ul['enabled']);
+                                        $ulOn = !empty($ul['online']);
+                                        $ulProto = strtoupper((string)($ul['protocol'] ?? 'wireguard'));
+                                        $ulErr = (string)($ul['last_error'] ?? '');
+                                    ?>
+                                        <tr>
+                                            <td>
+                                                <?php if (!$ulEn): ?>
+                                                    <span class="pill pill-blocked">⛔ <?= $uk ? 'Вимк.' : 'Disabled' ?></span>
+                                                <?php elseif ($ulOn): ?>
+                                                    <span class="pill pill-online">● <?= $uk ? 'Онлайн' : 'Online' ?></span>
+                                                <?php else: ?>
+                                                    <span class="pill pill-offline" title="<?= ld_h($ulErr) ?>">○ <?= $uk ? 'Офлайн' : 'Offline' ?></span>
+                                                <?php endif; ?>
+                                            </td>
+                                            <td style="font-weight:600;"><?= ld_h((string)($ul['name'] ?? '')) ?></td>
+                                            <td><span class="pill pill-shared"><?= ld_h($ulProto === 'WIREGUARD' ? 'WireGuard' : $ulProto) ?></span></td>
+                                            <td class="mono" style="font-weight:700;color:var(--accent);"><?= ld_h((string)($ul['virtual_ip'] ?? '')) ?></td>
+                                            <td class="mono"><?= ld_h((string)($ul['target'] ?? '')) ?></td>
+                                            <td class="mono"><?= ld_h((string)($ul['ext_ip'] ?? $ul['wg_address'] ?? '—')) ?></td>
+                                            <td>
+                                                <div class="sheet-actions">
+                                                    <form method="post" style="display:inline;margin:0;">
+                                                        <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                                                        <input type="hidden" name="act" value="lr_uplink_toggle">
+                                                        <input type="hidden" name="uplink_id" value="<?= ld_h($ulId) ?>">
+                                                        <input type="hidden" name="enabled" value="<?= $ulEn ? '0' : '1' ?>">
+                                                        <button type="submit" class="btn btn-xs <?= $ulEn ? 'btn-secondary' : 'btn-success' ?>"><?= $ulEn ? ($uk ? 'Вимк.' : 'Disable') : ($uk ? 'Увімк.' : 'Enable') ?></button>
+                                                    </form>
+                                                    <form method="post" style="display:inline;margin:0;" onsubmit="return confirm('<?= $uk ? 'Видалити зовнішній VPN-аплинк?' : 'Delete outbound VPN uplink?' ?>');">
+                                                        <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                                                        <input type="hidden" name="act" value="lr_uplink_delete">
+                                                        <input type="hidden" name="uplink_id" value="<?= ld_h($ulId) ?>">
+                                                        <button type="submit" class="btn btn-danger btn-xs">✕</button>
+                                                    </form>
+                                                </div>
+                                            </td>
+                                        </tr>
+                                    <?php endforeach; ?>
+                                <?php endif; ?>
+                                </tbody>
+                            </table>
+                        </div>
+                        <form method="post" class="inline-panel" style="padding:10px 12px;display:flex;flex-direction:column;gap:8px;">
+                            <input type="hidden" name="csrf" value="<?= ld_h($csrfToken) ?>">
+                            <input type="hidden" name="act" value="lr_uplink_add">
+                            <input type="hidden" name="group_id" value="<?= ld_h($lgId) ?>">
+                            <div style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;">
+                                <div class="form-group" style="margin:0;min-width:150px;flex:1;">
+                                    <label><?= $uk ? 'Назва шлюзу' : 'Gateway name' ?></label>
+                                    <input type="text" name="uplink_name" placeholder="<?= $uk ? 'Напр. Офіс-WG / Київ-L2TP' : 'e.g. Office-WG / Branch-L2TP' ?>" required style="padding:5px 8px;font-size:12.5px;">
+                                </div>
+                                <div class="form-group" style="margin:0;min-width:170px;">
+                                    <label><?= $uk ? 'Протокол' : 'Protocol' ?></label>
+                                    <select name="uplink_protocol" onchange="ldUplinkProtoChanged(this)" style="padding:5px 8px;font-size:12.5px;">
+                                        <option value="wireguard">WireGuard (.conf)</option>
+                                        <option value="l2tp">L2TP / L2TP+IPsec</option>
+                                        <option value="pptp">PPTP</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <div class="ld-upl-wg" style="display:flex;flex-direction:column;gap:6px;">
+                                <div class="form-group" style="margin:0;">
+                                    <label><?= $uk ? 'Вставте вміст WireGuard .conf (або заповніть поля нижче)' : 'Paste WireGuard .conf (or fill fields below)' ?></label>
+                                    <textarea name="wg_config" rows="4" class="mono" placeholder="[Interface]&#10;PrivateKey = ...&#10;Address = 10.66.66.2/32&#10;&#10;[Peer]&#10;PublicKey = ...&#10;Endpoint = vpn.example.com:51820" style="padding:6px 8px;font-size:11.5px;width:100%;"></textarea>
+                                </div>
+                                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                                    <input type="text" name="wg_priv_key" class="mono" placeholder="PrivateKey (opt.)" style="padding:5px 8px;font-size:12px;flex:1;min-width:140px;">
+                                    <input type="text" name="wg_address" class="mono" placeholder="Address (10.x.x.2/32)" style="padding:5px 8px;font-size:12px;min-width:140px;">
+                                    <input type="text" name="wg_server_pub" class="mono" placeholder="Server PublicKey (opt.)" style="padding:5px 8px;font-size:12px;flex:1;min-width:140px;">
+                                    <input type="text" name="wg_endpoint" class="mono" placeholder="Endpoint (host:51820)" style="padding:5px 8px;font-size:12px;min-width:160px;">
+                                    <input type="text" name="wg_preshared" class="mono" placeholder="PresharedKey (opt.)" style="padding:5px 8px;font-size:12px;min-width:140px;">
+                                </div>
+                            </div>
+                            <div class="ld-upl-ppp" style="display:none;gap:8px;flex-wrap:wrap;align-items:flex-end;">
+                                <div class="form-group" style="margin:0;min-width:160px;flex:1;">
+                                    <label><?= $uk ? 'Сервер (IP або домен)' : 'Server (IP or domain)' ?></label>
+                                    <input type="text" name="server_host" class="mono" placeholder="vpn.example.com" style="padding:5px 8px;font-size:12.5px;">
+                                </div>
+                                <div class="form-group ld-upl-psk" style="margin:0;min-width:140px;">
+                                    <label>IPsec PSK (opt.)</label>
+                                    <input type="text" name="ipsec_psk" class="mono" placeholder="<?= $uk ? 'порожньо = без IPsec' : 'empty = no IPsec' ?>" style="padding:5px 8px;font-size:12.5px;">
+                                </div>
+                                <div class="form-group" style="margin:0;min-width:125px;">
+                                    <label><?= $uk ? 'Логін' : 'Username' ?></label>
+                                    <input type="text" name="uplink_username" class="mono" style="padding:5px 8px;font-size:12.5px;">
+                                </div>
+                                <div class="form-group" style="margin:0;min-width:125px;">
+                                    <label><?= $uk ? 'Пароль' : 'Password' ?></label>
+                                    <input type="password" name="uplink_password" class="mono" style="padding:5px 8px;font-size:12.5px;">
+                                </div>
+                                <label class="ld-upl-mppe" style="display:none;align-items:center;gap:5px;font-size:12px;padding-bottom:6px;">
+                                    <input type="checkbox" name="require_mppe" value="1" checked> MPPE-128
+                                </label>
+                            </div>
+                            <div style="display:flex;justify-content:flex-end;">
+                                <button type="submit" class="btn btn-primary btn-sm" style="height:34px;">+ <?= $uk ? 'Підключити VPN' : 'Connect VPN' ?></button>
+                            </div>
+                        </form>
                     </div>
                 <?php endforeach; ?>
                 <script>
+                function ldUplinkProtoChanged(sel) {
+                    var form = sel.closest('form');
+                    if (!form) return;
+                    var p = sel.value;
+                    var wg = form.querySelector('.ld-upl-wg');
+                    var ppp = form.querySelector('.ld-upl-ppp');
+                    var psk = form.querySelector('.ld-upl-psk');
+                    var mppe = form.querySelector('.ld-upl-mppe');
+                    if (wg) wg.style.display = (p === 'wireguard') ? 'flex' : 'none';
+                    if (ppp) ppp.style.display = (p === 'wireguard') ? 'none' : 'flex';
+                    if (psk) psk.style.display = (p === 'l2tp') ? '' : 'none';
+                    if (mppe) mppe.style.display = (p === 'pptp') ? 'flex' : 'none';
+                }
                 function ldCopyBtn(btn) {
                     var val = btn.getAttribute('data-copy') || '';
                     if (navigator.clipboard && val) navigator.clipboard.writeText(val);

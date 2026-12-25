@@ -35,7 +35,9 @@ type DeviceRecord struct {
 	PubKey      string `json:"pub_key,omitempty"`
 	IsGateway   bool   `json:"is_gateway,omitempty"`
 	IsVPNBridge bool   `json:"is_vpn_bridge,omitempty"`
+	IsVPNUplink bool   `json:"is_vpn_uplink,omitempty"`
 	VPNClientID string `json:"vpn_client_id,omitempty"`
+	VPNUplinkID string `json:"vpn_uplink_id,omitempty"`
 	UDPEndpoint string `json:"udp_endpoint,omitempty"`
 	UDPSeenAt   int64  `json:"udp_seen_at,omitempty"`
 	Blocked     bool   `json:"blocked"`
@@ -118,6 +120,7 @@ type persistedState struct {
 	Devices    map[string]*DeviceRecord `json:"devices"`
 	Groups     map[string]*Group        `json:"groups"`
 	VPNClients map[string]*VPNClient    `json:"vpn_clients,omitempty"`
+	VPNUplinks map[string]*VPNUplink    `json:"vpn_uplinks,omitempty"`
 }
 
 type LanRelayStore struct {
@@ -128,6 +131,7 @@ type LanRelayStore struct {
 	groups     map[string]*Group
 	joinIdx    map[string]string
 	vpnClients map[string]*VPNClient
+	vpnUplinks map[string]*VPNUplink
 	dirty      bool
 }
 
@@ -152,6 +156,7 @@ func NewLanRelayStore(dataDir string) (*LanRelayStore, error) {
 		groups:     make(map[string]*Group),
 		joinIdx:    make(map[string]string),
 		vpnClients: make(map[string]*VPNClient),
+		vpnUplinks: make(map[string]*VPNUplink),
 	}
 	if err := s.load(); err != nil {
 		return nil, err
@@ -180,6 +185,9 @@ func (s *LanRelayStore) load() error {
 	if st.VPNClients != nil {
 		s.vpnClients = st.VPNClients
 	}
+	if st.VPNUplinks != nil {
+		s.vpnUplinks = st.VPNUplinks
+	}
 	for id, d := range s.devices {
 		if d.VirtualIP != "" {
 			s.ipToID[d.VirtualIP] = id
@@ -202,6 +210,15 @@ func (s *LanRelayStore) load() error {
 			d.Blocked = !vc.Enabled
 		}
 	}
+	for _, ul := range s.vpnUplinks {
+		if d, ok := s.devices[ul.DeviceID]; ok {
+			d.IsVPNBridge = true
+			d.IsVPNUplink = true
+			d.IsGateway = true
+			d.VPNUplinkID = ul.ID
+			d.Blocked = !ul.Enabled
+		}
+	}
 	return nil
 }
 
@@ -210,6 +227,7 @@ func (s *LanRelayStore) saveLocked() error {
 		Devices:    s.devices,
 		Groups:     s.groups,
 		VPNClients: s.vpnClients,
+		VPNUplinks: s.vpnUplinks,
 	}
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
@@ -844,6 +862,18 @@ func (s *LanRelayStore) DeleteGroup(groupID string) error {
 				delete(s.devices, vc.DeviceID)
 			}
 			delete(s.vpnClients, vid)
+		}
+	}
+	// Clean up any outbound VPN uplinks belonging to this group
+	for uid, ul := range s.vpnUplinks {
+		if ul.GroupID == groupID {
+			if d, dok := s.devices[ul.DeviceID]; dok {
+				if d.VirtualIP != "" {
+					delete(s.ipToID, d.VirtualIP)
+				}
+				delete(s.devices, ul.DeviceID)
+			}
+			delete(s.vpnUplinks, uid)
 		}
 	}
 	delete(s.groups, groupID)
@@ -1811,6 +1841,125 @@ func (h *RelayHub) handleLanRelay(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.notifyVPNChanged()
+		h.notifyUplinksChanged()
+		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
+
+	case strings.HasPrefix(sub, "groups/") && strings.HasSuffix(sub, "/vpn-uplinks") && r.Method == http.MethodGet:
+		if !requireAdmin() {
+			return
+		}
+		gid := strings.TrimSuffix(strings.TrimPrefix(sub, "groups/"), "/vpn-uplinks")
+		if gid == "" || strings.Contains(gid, "/") {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid group_id"})
+			return
+		}
+		if err := h.store.CheckGroupOwner(gid, r.URL.Query().Get("owner")); err != nil {
+			code := http.StatusNotFound
+			if err.Error() == "forbidden" {
+				code = http.StatusForbidden
+			}
+			writeJSON(w, code, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		var stFn func(string) (bool, string, string)
+		if h.bridge != nil {
+			stFn = h.bridge.GetUplinkStatus
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"ok":          true,
+			"vpn_uplinks": h.store.ListVPNUplinks(gid, stFn),
+		})
+
+	case strings.HasPrefix(sub, "groups/") && strings.HasSuffix(sub, "/vpn-uplinks") && r.Method == http.MethodPost:
+		if !requireAdmin() {
+			return
+		}
+		gid := strings.TrimSuffix(strings.TrimPrefix(sub, "groups/"), "/vpn-uplinks")
+		if gid == "" || strings.Contains(gid, "/") {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid group_id"})
+			return
+		}
+		if err := h.store.CheckGroupOwner(gid, r.URL.Query().Get("owner")); err != nil {
+			code := http.StatusNotFound
+			if err.Error() == "forbidden" {
+				code = http.StatusForbidden
+			}
+			writeJSON(w, code, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		var req CreateVPNUplinkReq
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16384)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid JSON"})
+			return
+		}
+		ul, err := h.store.CreateVPNUplink(gid, req)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		h.notifyUplinksChanged()
+		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "vpn_uplink": ul})
+
+	case strings.HasPrefix(sub, "vpn-uplinks/") && strings.HasSuffix(sub, "/toggle") && r.Method == http.MethodPost:
+		if !requireAdmin() {
+			return
+		}
+		uid := strings.TrimSuffix(strings.TrimPrefix(sub, "vpn-uplinks/"), "/toggle")
+		if uid == "" || strings.Contains(uid, "/") {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid uplink id"})
+			return
+		}
+		ulBefore, exists := h.store.GetVPNUplinkByID(uid)
+		if !exists {
+			writeJSON(w, http.StatusNotFound, map[string]interface{}{"ok": false, "error": "vpn uplink not found"})
+			return
+		}
+		if err := h.store.CheckGroupOwner(ulBefore.GroupID, r.URL.Query().Get("owner")); err != nil {
+			code := http.StatusNotFound
+			if err.Error() == "forbidden" {
+				code = http.StatusForbidden
+			}
+			writeJSON(w, code, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		var req struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1024)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid JSON"})
+			return
+		}
+		ul, err := h.store.ToggleVPNUplink(uid, req.Enabled)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		h.notifyUplinksChanged()
+		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "vpn_uplink": ul})
+
+	case strings.HasPrefix(sub, "vpn-uplinks/") && !strings.Contains(strings.TrimPrefix(sub, "vpn-uplinks/"), "/") && r.Method == http.MethodDelete:
+		if !requireAdmin() {
+			return
+		}
+		uid := strings.TrimPrefix(sub, "vpn-uplinks/")
+		ulBefore, exists := h.store.GetVPNUplinkByID(uid)
+		if !exists {
+			writeJSON(w, http.StatusNotFound, map[string]interface{}{"ok": false, "error": "vpn uplink not found"})
+			return
+		}
+		if err := h.store.CheckGroupOwner(ulBefore.GroupID, r.URL.Query().Get("owner")); err != nil {
+			code := http.StatusNotFound
+			if err.Error() == "forbidden" {
+				code = http.StatusForbidden
+			}
+			writeJSON(w, code, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		if err := h.store.DeleteVPNUplink(uid); err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		h.notifyUplinksChanged()
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
 
 	case strings.HasPrefix(sub, "groups/") && strings.HasSuffix(sub, "/vpn-clients") && r.Method == http.MethodGet:

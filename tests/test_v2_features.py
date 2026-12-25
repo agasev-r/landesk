@@ -4158,6 +4158,9 @@ def test_account_php_has_wireguard_ui_and_mikrotik_export():
     assert "vpn_info" not in src or "wg_public_key" in src
     assert "wg_public_key" in src
     assert "wg_private_key" in src
+    assert "lr_uplink_add" in src
+    assert "vpn-uplinks" in src
+    assert "ldUplinkProtoChanged" in src
 
 
 

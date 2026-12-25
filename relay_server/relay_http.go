@@ -103,8 +103,9 @@ type RelayHub struct {
 	cfg          Config
 	store        *LanRelayStore
 	telemetry    *Telemetry
-	bridge       *VPNBridge
-	onVPNChanged func()
+	bridge           *VPNBridge
+	onVPNChanged     func()
+	onUplinksChanged func()
 
 	mu       sync.RWMutex
 	rooms    map[string]*RoomState
@@ -123,9 +124,19 @@ func (h *RelayHub) SetOnVPNChanged(fn func()) {
 	h.onVPNChanged = fn
 }
 
+func (h *RelayHub) SetOnUplinksChanged(fn func()) {
+	h.onUplinksChanged = fn
+}
+
 func (h *RelayHub) notifyVPNChanged() {
 	if h.onVPNChanged != nil {
 		h.onVPNChanged()
+	}
+}
+
+func (h *RelayHub) notifyUplinksChanged() {
+	if h.onUplinksChanged != nil {
+		h.onUplinksChanged()
 	}
 }
 
@@ -245,6 +256,9 @@ func (h *RelayHub) IsRoomOnline(roomID string) bool {
 	}
 	// Standalone LanRelay.exe, Android LanRelay.apk, and PPP VPN clients stay online via keys/UDP/PPP route table.
 	if dev, dok := h.store.GetDevice(roomID); dok {
+		if dev.IsVPNUplink {
+			return h.bridge != nil && h.bridge.IsUplinkOnline(dev.VPNUplinkID)
+		}
 		if dev.IsVPNBridge && h.bridge != nil && h.bridge.IsIPOnlineOnPPP(dev.VirtualIP) {
 			return true
 		}

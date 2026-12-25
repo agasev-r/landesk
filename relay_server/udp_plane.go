@@ -173,6 +173,26 @@ func (u *UDPPlane) HandlePacket(pkt []byte, remote *net.UDPAddr) {
 		if !ok || dstDev.Blocked {
 			return
 		}
+		if dstDev.IsVPNUplink {
+			if u.bridge == nil || !hasSrc || srcDev.PubKey == "" {
+				return
+			}
+			ul, uok := u.store.GetVPNUplinkByDeviceID(dstDev.DeviceID)
+			if !uok || !ul.Enabled || ul.PrivKeyB64 == "" {
+				return
+			}
+			plain, err := BridgeDecrypt(ul.PrivKeyB64, srcDev.PubKey, pkt[13:])
+			if err != nil {
+				return
+			}
+			if err := u.bridge.WriteToVPNUplink(ul.ID, plain); err == nil && u.telemetry != nil {
+				u.telemetry.RecordUDPOut(len(pkt))
+				u.telemetry.RecordDeviceTraffic(srcDev.DeviceID, 0, uint64(len(pkt)), 1)
+				u.telemetry.RecordDeviceTraffic(dstDev.DeviceID, uint64(len(plain)), 0, 1)
+				u.telemetry.RecordUDPFlow(srcDev.DeviceID, dstDev.DeviceID, srcIP, dstIP, uint64(len(pkt)))
+			}
+			return
+		}
 		if dstDev.IsVPNBridge {
 			if u.bridge == nil || !hasSrc || srcDev.PubKey == "" {
 				return

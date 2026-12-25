@@ -115,6 +115,11 @@ func main() {
 					log.Printf("vpn-bridge wireguard sync error: %v", err)
 				}
 			})
+			hub.SetOnUplinksChanged(func() {
+				if err := bridge.SyncUplinks(); err != nil {
+					log.Printf("vpn-bridge uplink sync error: %v", err)
+				}
+			})
 			go bridge.Serve(ctx)
 			defer bridge.Close()
 		}
