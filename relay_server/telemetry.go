@@ -1,0 +1,327 @@
+package main
+
+import (
+	"context"
+	"runtime"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type HostMetrics struct {
+	CPUCores    int
+	CPUIdle     uint64
+	CPUTotal    uint64
+	Load1       float64
+	Load5       float64
+	Load15      float64
+	MemTotalMB  uint64
+	MemUsedMB   uint64
+	MemAvailMB  uint64
+	SwapTotalMB uint64
+	SwapUsedMB  uint64
+	DiskTotalGB float64
+	DiskUsedGB  float64
+	DiskPercent float64
+	NICRxBytes  uint64
+	NICTxBytes  uint64
+}
+
+type SystemSnapshot struct {
+	CPUCores    int     `json:"cpu_cores"`
+	CPUPercent  float64 `json:"cpu_percent"`
+	Load1M      float64 `json:"load_1m"`
+	Load5M      float64 `json:"load_5m"`
+	Load15M     float64 `json:"load_15m"`
+	MemTotalMB  uint64  `json:"mem_total_mb"`
+	MemUsedMB   uint64  `json:"mem_used_mb"`
+	MemAvailMB  uint64  `json:"mem_avail_mb"`
+	MemPercent  float64 `json:"mem_percent"`
+	SwapTotalMB uint64  `json:"swap_total_mb"`
+	SwapUsedMB  uint64  `json:"swap_used_mb"`
+	DiskTotalGB float64 `json:"disk_total_gb"`
+	DiskUsedGB  float64 `json:"disk_used_gb"`
+	DiskPercent float64 `json:"disk_percent"`
+	GoHeapMB    float64 `json:"go_heap_mb"`
+	Goroutines  int     `json:"goroutines"`
+	UptimeSec   int64   `json:"uptime_sec"`
+}
+
+type TrafficSnapshot struct {
+	HTTPBytesIn   uint64  `json:"http_bytes_in"`
+	HTTPBytesOut  uint64  `json:"http_bytes_out"`
+	UDPBytesIn    uint64  `json:"udp_bytes_in"`
+	UDPBytesOut   uint64  `json:"udp_bytes_out"`
+	UDPPacketsIn  uint64  `json:"udp_packets_in"`
+	UDPPacketsOut uint64  `json:"udp_packets_out"`
+	UDPDroppedACL uint64  `json:"udp_dropped_acl"`
+	RelayRxBps    float64 `json:"relay_rx_bps"`
+	RelayTxBps    float64 `json:"relay_tx_bps"`
+	NICRxBps      float64 `json:"nic_rx_bps"`
+	NICTxBps      float64 `json:"nic_tx_bps"`
+	NICRxBytes    uint64  `json:"nic_rx_bytes"`
+	NICTxBytes    uint64  `json:"nic_tx_bytes"`
+}
+
+type DeviceTrafficSnapshot struct {
+	DeviceID  string `json:"device_id"`
+	Hostname  string `json:"hostname,omitempty"`
+	VirtualIP string `json:"virtual_ip,omitempty"`
+	RxBytes   uint64 `json:"rx_bytes"`
+	TxBytes   uint64 `json:"tx_bytes"`
+	Packets   uint64 `json:"packets"`
+}
+
+type devTrafficRec struct {
+	rx      uint64
+	tx      uint64
+	packets uint64
+}
+
+type Telemetry struct {
+	startTime     time.Time
+	httpBytesIn   uint64
+	httpBytesOut  uint64
+	udpBytesIn    uint64
+	udpBytesOut   uint64
+	udpPacketsIn  uint64
+	udpPacketsOut uint64
+	udpDroppedACL uint64
+
+	devMu      sync.RWMutex
+	devTraffic map[string]*devTrafficRec
+
+	rateMu      sync.RWMutex
+	lastSample  time.Time
+	lastIdle    uint64
+	lastTotal   uint64
+	lastRelayRx uint64
+	lastRelayTx uint64
+	lastNICRx   uint64
+	lastNICTx   uint64
+	cpuPercent  float64
+	relayRxBps  float64
+	relayTxBps  float64
+	nicRxBps    float64
+	nicTxBps    float64
+}
+
+func NewTelemetry() *Telemetry {
+	t := &Telemetry{
+		startTime:  time.Now(),
+		devTraffic: make(map[string]*devTrafficRec),
+	}
+	t.sampleOnce()
+	return t
+}
+
+func (t *Telemetry) RecordHTTPIn(n int, deviceID string) {
+	if t == nil || n <= 0 {
+		return
+	}
+	atomic.AddUint64(&t.httpBytesIn, uint64(n))
+	if deviceID != "" {
+		t.RecordDeviceTraffic(deviceID, uint64(n), 0, 1)
+	}
+}
+
+func (t *Telemetry) RecordHTTPOut(n int, deviceID string) {
+	if t == nil || n <= 0 {
+		return
+	}
+	atomic.AddUint64(&t.httpBytesOut, uint64(n))
+	if deviceID != "" {
+		t.RecordDeviceTraffic(deviceID, 0, uint64(n), 1)
+	}
+}
+
+func (t *Telemetry) RecordUDPIn(n int) {
+	if t == nil || n <= 0 {
+		return
+	}
+	atomic.AddUint64(&t.udpBytesIn, uint64(n))
+	atomic.AddUint64(&t.udpPacketsIn, 1)
+}
+
+func (t *Telemetry) RecordUDPOut(n int) {
+	if t == nil || n <= 0 {
+		return
+	}
+	atomic.AddUint64(&t.udpBytesOut, uint64(n))
+	atomic.AddUint64(&t.udpPacketsOut, 1)
+}
+
+func (t *Telemetry) RecordUDPDropACL() {
+	if t == nil {
+		return
+	}
+	atomic.AddUint64(&t.udpDroppedACL, 1)
+}
+
+func (t *Telemetry) RecordDeviceTraffic(deviceID string, rx, tx, pkts uint64) {
+	if t == nil || deviceID == "" {
+		return
+	}
+	t.devMu.Lock()
+	rec, ok := t.devTraffic[deviceID]
+	if !ok {
+		rec = &devTrafficRec{}
+		t.devTraffic[deviceID] = rec
+	}
+	rec.rx += rx
+	rec.tx += tx
+	rec.packets += pkts
+	t.devMu.Unlock()
+}
+
+func (t *Telemetry) RunSampler(ctx context.Context) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			t.sampleOnce()
+		}
+	}
+}
+
+func (t *Telemetry) sampleOnce() {
+	now := time.Now()
+	hm := readHostMetrics()
+	relayRx := atomic.LoadUint64(&t.httpBytesIn) + atomic.LoadUint64(&t.udpBytesIn)
+	relayTx := atomic.LoadUint64(&t.httpBytesOut) + atomic.LoadUint64(&t.udpBytesOut)
+
+	t.rateMu.Lock()
+	defer t.rateMu.Unlock()
+	if !t.lastSample.IsZero() {
+		dt := now.Sub(t.lastSample).Seconds()
+		if dt > 0.1 {
+			if hm.CPUTotal > t.lastTotal {
+				dTot := float64(hm.CPUTotal - t.lastTotal)
+				var dIdle float64
+				if hm.CPUIdle >= t.lastIdle {
+					dIdle = float64(hm.CPUIdle - t.lastIdle)
+				}
+				pct := ((dTot - dIdle) / dTot) * 100.0
+				if pct < 0 {
+					pct = 0
+				}
+				if pct > 100 {
+					pct = 100
+				}
+				t.cpuPercent = round1(pct)
+			}
+			if relayRx >= t.lastRelayRx {
+				t.relayRxBps = float64(relayRx-t.lastRelayRx) / dt
+			}
+			if relayTx >= t.lastRelayTx {
+				t.relayTxBps = float64(relayTx-t.lastRelayTx) / dt
+			}
+			if hm.NICRxBytes >= t.lastNICRx {
+				t.nicRxBps = float64(hm.NICRxBytes-t.lastNICRx) / dt
+			}
+			if hm.NICTxBytes >= t.lastNICTx {
+				t.nicTxBps = float64(hm.NICTxBytes-t.lastNICTx) / dt
+			}
+		}
+	}
+	t.lastSample = now
+	t.lastIdle = hm.CPUIdle
+	t.lastTotal = hm.CPUTotal
+	t.lastRelayRx = relayRx
+	t.lastRelayTx = relayTx
+	t.lastNICRx = hm.NICRxBytes
+	t.lastNICTx = hm.NICTxBytes
+}
+
+func (t *Telemetry) Snapshot(store *LanRelayStore) (SystemSnapshot, TrafficSnapshot, []DeviceTrafficSnapshot) {
+	hm := readHostMetrics()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+
+	t.rateMu.RLock()
+	cpuPct := t.cpuPercent
+	relayRxBps := t.relayRxBps
+	relayTxBps := t.relayTxBps
+	nicRxBps := t.nicRxBps
+	nicTxBps := t.nicTxBps
+	t.rateMu.RUnlock()
+
+	memPct := 0.0
+	if hm.MemTotalMB > 0 {
+		memPct = round1(float64(hm.MemUsedMB) / float64(hm.MemTotalMB) * 100.0)
+	}
+	sysSnap := SystemSnapshot{
+		CPUCores:    hm.CPUCores,
+		CPUPercent:  cpuPct,
+		Load1M:      round2(hm.Load1),
+		Load5M:      round2(hm.Load5),
+		Load15M:     round2(hm.Load15),
+		MemTotalMB:  hm.MemTotalMB,
+		MemUsedMB:   hm.MemUsedMB,
+		MemAvailMB:  hm.MemAvailMB,
+		MemPercent:  memPct,
+		SwapTotalMB: hm.SwapTotalMB,
+		SwapUsedMB:  hm.SwapUsedMB,
+		DiskTotalGB: round1(hm.DiskTotalGB),
+		DiskUsedGB:  round1(hm.DiskUsedGB),
+		DiskPercent: round1(hm.DiskPercent),
+		GoHeapMB:    round1(float64(ms.HeapAlloc) / (1024.0 * 1024.0)),
+		Goroutines:  runtime.NumGoroutine(),
+		UptimeSec:   int64(time.Since(t.startTime).Seconds()),
+	}
+
+	trafSnap := TrafficSnapshot{
+		HTTPBytesIn:   atomic.LoadUint64(&t.httpBytesIn),
+		HTTPBytesOut:  atomic.LoadUint64(&t.httpBytesOut),
+		UDPBytesIn:    atomic.LoadUint64(&t.udpBytesIn),
+		UDPBytesOut:   atomic.LoadUint64(&t.udpBytesOut),
+		UDPPacketsIn:  atomic.LoadUint64(&t.udpPacketsIn),
+		UDPPacketsOut: atomic.LoadUint64(&t.udpPacketsOut),
+		UDPDroppedACL: atomic.LoadUint64(&t.udpDroppedACL),
+		RelayRxBps:    round1(relayRxBps),
+		RelayTxBps:    round1(relayTxBps),
+		NICRxBps:      round1(nicRxBps),
+		NICTxBps:      round1(nicTxBps),
+		NICRxBytes:    hm.NICRxBytes,
+		NICTxBytes:    hm.NICTxBytes,
+	}
+
+	t.devMu.RLock()
+	top := make([]DeviceTrafficSnapshot, 0, len(t.devTraffic))
+	for id, rec := range t.devTraffic {
+		item := DeviceTrafficSnapshot{
+			DeviceID: id,
+			RxBytes:  rec.rx,
+			TxBytes:  rec.tx,
+			Packets:  rec.packets,
+		}
+		if store != nil {
+			if d, ok := store.GetDevice(id); ok {
+				item.Hostname = d.Hostname
+				item.VirtualIP = d.VirtualIP
+			}
+		}
+		top = append(top, item)
+	}
+	t.devMu.RUnlock()
+
+	sort.Slice(top, func(i, j int) bool {
+		return (top[i].RxBytes + top[i].TxBytes) > (top[j].RxBytes + top[j].TxBytes)
+	})
+	if len(top) > 10 {
+		top = top[:10]
+	}
+	return sysSnap, trafSnap, top
+}
+
+func round1(v float64) float64 {
+	return float64(int64(v*10+0.5)) / 10.0
+}
+
+func round2(v float64) float64 {
+	return float64(int64(v*100+0.5)) / 100.0
+}

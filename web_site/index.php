@@ -33,7 +33,12 @@ $apkSizeMb = $apkExists ? number_format(filesize($apkPath) / (1024 * 1024), 1) :
 $apkDate = $apkExists ? date('d.m.Y', filemtime($apkPath)) : '';
 $apkMtime = $apkExists ? (int)filemtime($apkPath) : 0;
 
-$latestMtime = max($exeMtime, $clientExeMtime, $apkMtime);
+$relayExePath = __DIR__ . '/downloads/LanRelay.exe';
+$relayExeExists = is_file($relayExePath);
+$relayExeSizeMb = $relayExeExists ? number_format(filesize($relayExePath) / (1024 * 1024), 1) : '';
+$relayExeMtime = $relayExeExists ? (int)filemtime($relayExePath) : 0;
+
+$latestMtime = max($exeMtime, $clientExeMtime, $apkMtime, $relayExeMtime);
 $latestDate = $latestMtime > 0 ? date('d.m.Y', $latestMtime) : '';
 
 $T = $lang === 'en' ? [
@@ -52,6 +57,8 @@ $T = $lang === 'en' ? [
     'dl_win_s' => 'LanDesk.exe · Admin + Client',
     'dl_and_t' => 'Download for Android',
     'dl_and_s' => 'LanDesk.apk · Android 8.0+',
+    'dl_lr_t' => 'LanRelay (Network)',
+    'dl_lr_s' => 'LanRelay.exe · PC / Domain / Service',
     'open_web' => 'Open Web Address Book →',
     'updated' => 'Updated',
     'no_exe' => 'LanDesk.exe coming soon',
@@ -119,6 +126,8 @@ $T = $lang === 'en' ? [
     'dl_win_s' => 'LanDesk.exe · Адмін + Клієнт',
     'dl_and_t' => 'Завантажити для Android',
     'dl_and_s' => 'LanDesk.apk · Android 8.0+',
+    'dl_lr_t' => 'LanRelay (мережа)',
+    'dl_lr_s' => 'LanRelay.exe · ПК / Домен / Сервер',
     'open_web' => 'Відкрити веб-довідник →',
     'updated' => 'Оновлено',
     'no_exe' => 'LanDesk.exe скоро буде доступний',
@@ -250,6 +259,18 @@ $T = $lang === 'en' ? [
                         <span>
                             <?= ld_h($T['dl_and_t']) ?>
                             <small><?= ld_h($T['dl_and_s']) ?> (<?= ld_h($apkSizeMb) ?> MB)</small>
+                        </span>
+                    </a>
+                <?php endif; ?>
+
+                <?php if ($relayExeExists): ?>
+                    <a class="ld-btn-dl ld-btn-client" href="downloads/LanRelay.exe" download>
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
+                        </svg>
+                        <span>
+                            <?= ld_h($T['dl_lr_t']) ?>
+                            <small><?= ld_h($T['dl_lr_s']) ?> (<?= ld_h($relayExeSizeMb) ?> MB)</small>
                         </span>
                     </a>
                 <?php endif; ?>

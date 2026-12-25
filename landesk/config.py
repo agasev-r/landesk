@@ -8,9 +8,9 @@ import json
 import os
 import secrets
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 from cryptography.fernet import Fernet, InvalidToken
 
@@ -275,6 +275,10 @@ class AppConfig:
     lanrelay_is_gateway: bool = False
     lanrelay_udp_host: str = "relay.hostnet.space"
     lanrelay_udp_port: int = 5981
+    lanrelay_fw_enabled: bool = True
+    lanrelay_fw_default_in: str = "allow"
+    lanrelay_fw_allow_icmp: bool = True
+    lanrelay_fw_rules: List[dict] = field(default_factory=list)
 
     def get_custom_password(self, box: SecretBox) -> str:
         if not self.custom_password_enc:
@@ -378,6 +382,10 @@ class AppConfig:
             cfg.last_window_mode = "normal"
         if cfg.ui_mode not in ("user", "admin"):
             cfg.ui_mode = "user"
+        if cfg.lanrelay_fw_default_in not in ("allow", "deny"):
+            cfg.lanrelay_fw_default_in = "allow"
+        if not isinstance(cfg.lanrelay_fw_rules, list):
+            cfg.lanrelay_fw_rules = []
         relay_url_clean = (cfg.relay_url or "").strip()
         if not relay_url_clean or relay_url_clean.lower() in (
             "https://desk.hostnet.space/relay.php",

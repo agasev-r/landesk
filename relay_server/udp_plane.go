@@ -19,9 +19,14 @@ const (
 )
 
 type UDPPlane struct {
-	conn  *net.UDPConn
-	store *LanRelayStore
-	hub   *RelayHub
+	conn      *net.UDPConn
+	store     *LanRelayStore
+	hub       *RelayHub
+	telemetry *Telemetry
+}
+
+func (u *UDPPlane) SetTelemetry(t *Telemetry) {
+	u.telemetry = t
 }
 
 func NewUDPPlane(listenAddr string, store *LanRelayStore, hub *RelayHub) (*UDPPlane, error) {
@@ -116,11 +121,18 @@ func (u *UDPPlane) HandlePacket(pkt []byte, remote *net.UDPAddr) {
 		if len(pkt) < 14 {
 			return
 		}
+		if u.telemetry != nil {
+			u.telemetry.RecordUDPIn(len(pkt))
+		}
 		srcIP := ipv4BytesToString(pkt[5:9])
 		dstIP := ipv4BytesToString(pkt[9:13])
 		if !u.store.CanCommunicate(srcIP, dstIP) {
+			if u.telemetry != nil {
+				u.telemetry.RecordUDPDropACL()
+			}
 			return
 		}
+		srcDev, hasSrc := u.store.GetDeviceByVirtualIP(srcIP)
 		dstDev, ok := u.store.GetDeviceByVirtualIP(dstIP)
 		if !ok || dstDev.UDPEndpoint == "" {
 			return
@@ -129,7 +141,13 @@ func (u *UDPPlane) HandlePacket(pkt []byte, remote *net.UDPAddr) {
 		if err != nil {
 			return
 		}
-		_, _ = u.conn.WriteToUDP(pkt, dstAddr)
+		if n, err := u.conn.WriteToUDP(pkt, dstAddr); err == nil && u.telemetry != nil {
+			u.telemetry.RecordUDPOut(n)
+			if hasSrc {
+				u.telemetry.RecordDeviceTraffic(srcDev.DeviceID, 0, uint64(n), 1)
+			}
+			u.telemetry.RecordDeviceTraffic(dstDev.DeviceID, uint64(n), 0, 1)
+		}
 
 	case udpTypePunchReq:
 		// LDR1 + 0x04 + 9B src_id + 9B dst_id

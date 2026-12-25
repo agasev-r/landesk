@@ -96,12 +96,17 @@ func (s *RelaySession) closeLocked() {
 }
 
 type RelayHub struct {
-	cfg   Config
-	store *LanRelayStore
+	cfg       Config
+	store     *LanRelayStore
+	telemetry *Telemetry
 
 	mu       sync.RWMutex
 	rooms    map[string]*RoomState
 	sessions map[string]*RelaySession
+}
+
+func (h *RelayHub) SetTelemetry(t *Telemetry) {
+	h.telemetry = t
 }
 
 func NewRelayHub(cfg Config, store *LanRelayStore) *RelayHub {
@@ -579,8 +584,12 @@ func (h *RelayHub) handlePush(w http.ResponseWriter, r *http.Request) {
 	pipe.Chunks = append(pipe.Chunks, body)
 	pipe.signalLocked()
 	sess.LastActivity = time.Now()
+	roomID := sess.RoomID
 	sess.mu.Unlock()
 
+	if h.telemetry != nil {
+		h.telemetry.RecordHTTPIn(len(body), roomID)
+	}
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -630,6 +639,7 @@ func (h *RelayHub) handlePull(w http.ResponseWriter, r *http.Request) {
 			chunks := pipe.Chunks
 			pipe.Chunks = nil
 			sess.LastActivity = time.Now()
+			roomID := sess.RoomID
 			sess.mu.Unlock()
 
 			total := 0
@@ -639,6 +649,9 @@ func (h *RelayHub) handlePull(w http.ResponseWriter, r *http.Request) {
 			payload := make([]byte, 0, total)
 			for _, c := range chunks {
 				payload = append(payload, c...)
+			}
+			if h.telemetry != nil {
+				h.telemetry.RecordHTTPOut(len(payload), roomID)
 			}
 			w.Header().Set("Content-Type", "application/octet-stream")
 			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
@@ -791,17 +804,24 @@ func (h *RelayHub) handleAdminStats(w http.ResponseWriter, r *http.Request) {
 	h.mu.RUnlock()
 
 	devCount, grpCount, blkCount := h.store.Counts()
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"ok":             true,
-		"service":        relayServiceStr,
-		"version":        relayVersionStr,
-		"rooms_cached":   rooms,
-		"online_devices": online,
+	resp := map[string]interface{}{
+		"ok":              true,
+		"service":         relayServiceStr,
+		"version":         relayVersionStr,
+		"rooms_cached":    rooms,
+		"online_devices":  online,
 		"active_sessions": sessions,
-		"total_devices":  devCount,
-		"groups":         grpCount,
-		"blocked":        blkCount,
-	})
+		"total_devices":   devCount,
+		"groups":          grpCount,
+		"blocked":         blkCount,
+	}
+	if h.telemetry != nil {
+		sysSnap, trafSnap, topDevs := h.telemetry.Snapshot(h.store)
+		resp["system"] = sysSnap
+		resp["traffic"] = trafSnap
+		resp["top_devices"] = topDevs
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (h *RelayHub) handleAdminDevices(w http.ResponseWriter, r *http.Request) {

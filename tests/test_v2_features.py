@@ -2267,6 +2267,43 @@ def test_admin_panel_lanrelay_ip_networks_and_vrf_e2e(tmp_path: Path):
                         "active_sessions": 2,
                         "groups": len(groups_state),
                         "blocked": 0,
+                        "system": {
+                            "cpu_cores": 2,
+                            "cpu_percent": 18.5,
+                            "load_1m": 0.25,
+                            "load_5m": 0.12,
+                            "load_15m": 0.08,
+                            "mem_total_mb": 2048,
+                            "mem_used_mb": 340,
+                            "mem_avail_mb": 1708,
+                            "mem_percent": 16.6,
+                            "swap_total_mb": 2048,
+                            "swap_used_mb": 0,
+                            "disk_total_gb": 35.0,
+                            "disk_used_gb": 6.2,
+                            "disk_percent": 17.7,
+                            "go_heap_mb": 1.4,
+                            "goroutines": 12,
+                            "uptime_sec": 90061,
+                        },
+                        "traffic": {
+                            "http_bytes_in": 1048576,
+                            "http_bytes_out": 2097152,
+                            "udp_bytes_in": 512000,
+                            "udp_bytes_out": 640000,
+                            "udp_packets_in": 450,
+                            "udp_packets_out": 420,
+                            "udp_dropped_acl": 3,
+                            "relay_rx_bps": 20480.0,
+                            "relay_tx_bps": 40960.0,
+                            "nic_rx_bps": 51200.0,
+                            "nic_tx_bps": 102400.0,
+                            "nic_rx_bytes": 104857600,
+                            "nic_tx_bytes": 52428800,
+                        },
+                        "top_devices": [
+                            {"device_id": "111222333", "hostname": "SRV-CORE", "virtual_ip": "100.64.10.5", "rx_bytes": 1048576, "tx_bytes": 524288, "packets": 120}
+                        ],
                     },
                 )
             if parsed.path == "/lanrelay/groups":
@@ -2414,11 +2451,16 @@ def test_admin_panel_lanrelay_ip_networks_and_vrf_e2e(tmp_path: Path):
         assert "100.64.10.5" in html
         csrf = re.search(r'name="csrf"\s+value="([^"]+)"', html).group(1)
 
-        # Open LanRelay tab & verify server status + IP pool
+        # Open LanRelay tab & verify server status, telemetry + traffic dashboard + IP pool
         lr_html = _get(op, f"{adm_url}?tab=lanrelay")
         assert "SRV-CORE" in lr_html
         assert "100.64.10.5" in lr_html
         assert "5981" in lr_html
+        assert "18.5%" in lr_html
+        assert "340 / 2048 MB" in lr_html
+        assert "1d 1h 1m" in lr_html
+        assert "ACL drop: 3" in lr_html
+        assert "Топ трафіку пристроїв" in lr_html
 
         # Manual IP reassignment
         lr_html = _post(op, {"csrf": csrf, "act": "admin_lr_set_ip", "device_id": "111222333", "virtual_ip": "100.64.88.99"})
@@ -2526,6 +2568,90 @@ def test_admin_panel_lanrelay_ip_networks_and_vrf_e2e(tmp_path: Path):
         mock_srv.shutdown()
         mock_srv.server_close()
         mock_thread.join(timeout=1.5)
+
+
+def test_lanrelay_firewall_presets_rules_and_stateful_replies():
+    """Перевіряє stateful фаєрвол LanRelay: пресети, порти/CIDR, ICMP та зворотній трафік."""
+    import socket as _sock
+    import struct as _struct
+    from landesk.lanrelay_fw import FirewallRule, LanRelayFirewall
+
+    def _make_tcp_pkt(src: str, dst: str, sport: int, dport: int, flags: int = 0x02) -> bytes:
+        ip_hdr = _struct.pack("!BBHHHBBH4s4s", 0x45, 0, 40, 0, 0, 64, 6, 0, _sock.inet_aton(src), _sock.inet_aton(dst))
+        tcp_hdr = _struct.pack("!HHIIBBHHH", sport, dport, 1, 0, 0x50, flags, 8192, 0, 0)
+        return ip_hdr + tcp_hdr
+
+    def _make_icmp_pkt(src: str, dst: str) -> bytes:
+        return _struct.pack("!BBHHHBBH4s4s", 0x45, 0, 28, 0, 0, 64, 1, 0, _sock.inet_aton(src), _sock.inet_aton(dst)) + b"\x08\x00\x00\x00\x00\x01\x00\x01"
+
+    fw = LanRelayFirewall()
+    # Open preset allows incoming TCP and ICMP
+    assert fw.check_packet(_make_tcp_pkt("100.64.1.2", "100.64.1.1", 50000, 3389), "in") is True
+    assert fw.check_packet(_make_icmp_pkt("100.64.1.2", "100.64.1.1"), "in") is True
+
+    # Strict preset denies unsolicited incoming TCP, allows ICMP
+    fw.apply_preset("strict")
+    assert fw.check_packet(_make_tcp_pkt("100.64.1.2", "100.64.1.1", 50001, 3389), "in") is False
+    assert fw.check_packet(_make_icmp_pkt("100.64.1.2", "100.64.1.1"), "in") is True
+
+    # Stateful reply: outbound SYN from us -> incoming SYN+ACK (0x12) allowed even in strict mode!
+    assert fw.check_packet(_make_tcp_pkt("100.64.1.1", "100.64.9.9", 54321, 443, flags=0x02), "out") is True
+    assert fw.check_packet(_make_tcp_pkt("100.64.9.9", "100.64.1.1", 443, 54321, flags=0x12), "in") is True
+
+    # Custom allow rule with port range & CIDR peer
+    fw.add_rule(FirewallRule(action="allow", direction="in", protocol="tcp", ports="3389,8000-8010", peer="100.64.2.0/24", comment="Admin RDP"))
+    assert fw.check_packet(_make_tcp_pkt("100.64.2.55", "100.64.1.1", 51000, 3389), "in") is True
+    assert fw.check_packet(_make_tcp_pkt("100.64.2.55", "100.64.1.1", 51000, 8005), "in") is True
+    assert fw.check_packet(_make_tcp_pkt("100.64.3.55", "100.64.1.1", 51000, 3389), "in") is False
+
+    # Stealth preset blocks ICMP as well
+    fw.apply_preset("stealth")
+    assert fw.check_packet(_make_icmp_pkt("100.64.1.2", "100.64.1.1"), "in") is False
+
+    # Serialization round-trip
+    fw2 = LanRelayFirewall.from_dict(fw.to_dict())
+    assert fw2.default_in == "deny" and fw2.allow_icmp is False and len(fw2.rules) == 1
+    st = fw.stats()
+    assert st["blocked_in"] >= 3 and len(st["recent_blocked"]) >= 3
+
+
+def test_lanrelay_standalone_window_and_service_paths(tmp_path: Path):
+    """Smoke-тест окремої програми LanRelayWindow (Мережі + Фаєрвол) та універсальних шляхів."""
+    from landesk.lanrelay import LanRelaySnapshot
+    from landesk.lanrelay_service import (
+        get_lanrelay_all_users_dir,
+        get_lanrelay_install_dir,
+        get_lanrelay_service_data_dir,
+    )
+    from landesk.ui.lanrelay_app import LanRelayInstallDialog, LanRelayWindow
+    from landesk.i18n import t
+
+    assert "LanRelay" in str(get_lanrelay_install_dir())
+    assert "Program Files" in str(get_lanrelay_all_users_dir())
+    assert "ProgramData" in str(get_lanrelay_service_data_dir())
+
+    win = LanRelayWindow(data_dir=tmp_path / "lr_standalone", enable_tray=False)
+    try:
+        win.withdraw()
+        snap = LanRelaySnapshot(
+            virtual_ip="100.64.77.88",
+            tunnel_state="stopped",
+            groups=[{"id": "g1", "name": "Office", "mode": "mesh"}],
+            peers=[{"device_id": "111222333", "hostname": "GW", "virtual_ip": "100.64.77.1", "online": True, "group_ids": ["g1"]}],
+            vrf_routes=[{"kind": "domain", "target": "erp.local", "primary_ip": "100.64.77.1"}],
+            bypass_domains=["*.hostnet.space"],
+        )
+        win._render_snapshot(snap)
+        assert win.ip_lbl.cget("text") == "100.64.77.88"
+        win._on_tab_change(t("lr_tab_firewall"))
+        win.update()
+        win._on_tab_change(t("lr_tab_networks"))
+        idlg = LanRelayInstallDialog(win)
+        win.update()
+        idlg.destroy()
+    finally:
+        win.quit_app()
+
 
 
 

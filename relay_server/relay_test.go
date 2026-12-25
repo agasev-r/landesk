@@ -568,3 +568,62 @@ func TestAdminDeleteDevices(t *testing.T) {
 		t.Fatal("500000003 should still exist")
 	}
 }
+
+func TestAdminStatsTelemetryAndTraffic(t *testing.T) {
+	srv, hub, store, token := newTestServer(t)
+	tel := NewTelemetry()
+	hub.SetTelemetry(tel)
+
+	// HTTP traffic
+	doReq(t, http.MethodGet, srv.URL+"/relay.php?action=host_poll&room=600000001&wait=0&hostname=T-HOST", token, nil)
+	_, cbody := doReq(t, http.MethodPost, srv.URL+"/relay.php?action=client_connect&room=600000001", token, nil)
+	var cr struct {
+		SID string `json:"sid"`
+	}
+	_ = json.Unmarshal(cbody, &cr)
+	doReq(t, http.MethodPost, srv.URL+"/relay.php?action=push&sid="+cr.SID+"&dir=c2s", token, []byte("0123456789"))
+	doReq(t, http.MethodGet, srv.URL+"/relay.php?action=pull&sid="+cr.SID+"&dir=c2s&wait=0", token, nil)
+
+	// UDP traffic + ACL drop
+	udp, err := NewUDPPlane("127.0.0.1:0", store, hub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	udp.SetTelemetry(tel)
+	d1, _ := store.UpsertDevice("600000002", "UDP-A", "10.0.0.1", "1.1.1.1", "3.0")
+	d2, _ := store.UpsertDevice("600000003", "UDP-B", "10.0.0.2", "1.1.1.2", "3.0")
+	pkt := make([]byte, 0, 20)
+	pkt = append(pkt, []byte(udpMagic)...)
+	pkt = append(pkt, udpTypeRelay)
+	pkt = append(pkt, net.ParseIP(d1.VirtualIP).To4()...)
+	pkt = append(pkt, net.ParseIP(d2.VirtualIP).To4()...)
+	pkt = append(pkt, []byte("abcdefg")...)
+	udp.HandlePacket(pkt, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 12345})
+
+	st, body := doReq(t, http.MethodGet, srv.URL+"/admin/stats", token, nil)
+	if st != http.StatusOK {
+		t.Fatalf("admin stats failed: %d %s", st, body)
+	}
+	var resp struct {
+		OK         bool                    `json:"ok"`
+		System     SystemSnapshot          `json:"system"`
+		Traffic    TrafficSnapshot         `json:"traffic"`
+		TopDevices []DeviceTrafficSnapshot `json:"top_devices"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil || !resp.OK {
+		t.Fatalf("bad stats JSON: err=%v body=%s", err, body)
+	}
+	if resp.System.CPUCores < 1 || resp.System.Goroutines < 1 {
+		t.Fatalf("unexpected system stats: %+v", resp.System)
+	}
+	if resp.Traffic.HTTPBytesIn != 10 || resp.Traffic.HTTPBytesOut != 10 {
+		t.Fatalf("unexpected HTTP traffic: %+v", resp.Traffic)
+	}
+	if resp.Traffic.UDPPacketsIn != 1 || resp.Traffic.UDPDroppedACL != 1 {
+		t.Fatalf("unexpected UDP traffic/drop: %+v", resp.Traffic)
+	}
+	if len(resp.TopDevices) == 0 || resp.TopDevices[0].DeviceID != "600000001" {
+		t.Fatalf("unexpected top_devices: %+v", resp.TopDevices)
+	}
+}

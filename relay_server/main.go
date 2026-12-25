@@ -64,16 +64,20 @@ func main() {
 		log.Fatalf("failed to init lanrelay store: %v", err)
 	}
 	hub := NewRelayHub(cfg, store)
+	telemetry := NewTelemetry()
+	hub.SetTelemetry(telemetry)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	go telemetry.RunSampler(ctx)
 	go hub.RunGC(ctx)
 
 	udpPlane, err := NewUDPPlane(cfg.ListenUDP, store, hub)
 	if err != nil {
 		log.Fatalf("failed to start UDP plane on %s: %v", cfg.ListenUDP, err)
 	}
+	udpPlane.SetTelemetry(telemetry)
 	go udpPlane.Serve(ctx)
 	defer udpPlane.Close()
 

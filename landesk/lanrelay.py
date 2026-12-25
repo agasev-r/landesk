@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from .config import SecretBox, get_data_dir
 from .fqdn_dns import DEFAULT_BYPASS_DOMAINS, FqdnDnsProxy, VrfRouterTable
+from .lanrelay_fw import LanRelayFirewall
 from .network import get_primary_local_ip
 from .relay import _create_ssl_context
 from .wintun_drv import (
@@ -225,6 +226,7 @@ class LanRelaySnapshot:
     vrf_routes: List[Dict] = field(default_factory=list)
     bypass_domains: List[str] = field(default_factory=lambda: list(DEFAULT_BYPASS_DOMAINS))
     udp_endpoint: str = ""
+    fw_stats: Dict = field(default_factory=dict)
 
 
 class LanRelayAgent:
@@ -239,6 +241,7 @@ class LanRelayAgent:
         udp_host: str = "relay.hostnet.space",
         udp_port: int = 5981,
         is_gateway: bool = False,
+        firewall: Optional[LanRelayFirewall] = None,
         on_update: Optional[Callable[[LanRelaySnapshot], None]] = None,
     ) -> None:
         self.device_id = "".join(ch for ch in device_id if ch.isdigit())
@@ -247,6 +250,7 @@ class LanRelayAgent:
         self.udp_host = udp_host or "relay.hostnet.space"
         self.udp_port = int(udp_port or 5981)
         self.is_gateway = bool(is_gateway)
+        self.firewall: LanRelayFirewall = firewall if firewall is not None else LanRelayFirewall()
         self.on_update = on_update
 
         self.router = VrfRouterTable(self_device_id=self.device_id)
@@ -275,6 +279,7 @@ class LanRelayAgent:
                 vrf_routes=list(self._snap.vrf_routes),
                 bypass_domains=list(self._snap.bypass_domains),
                 udp_endpoint=self._snap.udp_endpoint,
+                fw_stats=self.firewall.stats(),
             )
 
     def _emit(self) -> None:
@@ -510,6 +515,8 @@ class LanRelayAgent:
             pkt = self._adapter.read_packet(timeout_ms=200)
             if not pkt or len(pkt) < 20 or (pkt[0] >> 4) != 4:
                 continue
+            if not self.firewall.check_packet(pkt, "out"):
+                continue
             src_ip = socket.inet_ntoa(pkt[12:16])
             dst_ip = socket.inet_ntoa(pkt[16:20])
             # Resolve next-hop for subnet/exit traffic outside 100.64.0.0/10
@@ -560,6 +567,8 @@ class LanRelayAgent:
                 continue
             try:
                 plain = self.crypto.decrypt_from_peer(peer_pub, data[13:])
+                if not self.firewall.check_packet(plain, "in"):
+                    continue
                 self._adapter.write_packet(plain)
             except Exception:
                 pass

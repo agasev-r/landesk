@@ -13,6 +13,7 @@ from ..i18n import t
 from ..input_ctrl import set_clipboard_text
 from ..lanrelay import LanRelayError, LanRelaySnapshot
 from . import theme
+from .firewall_panel import FirewallPanel
 
 if TYPE_CHECKING:
     from .main_window import MainWindow
@@ -114,8 +115,23 @@ class LanRelayDialog(ctk.CTkToplevel):
         self.err_lbl = ctk.CTkLabel(ip_card, text="", font=theme.font_body(10), text_color=theme.DANGER, wraplength=540, justify="left")
         self.err_lbl.pack(anchor="w", padx=12, pady=(0, 6))
 
+        # Вкладки: Мережі та маршрути / Фаєрвол
+        self.tab_seg = ctk.CTkSegmentedButton(
+            wrap,
+            values=[t("lr_tab_networks"), t("lr_tab_firewall")],
+            height=28,
+            font=theme.font_body(11, bold=True),
+            **theme.segmented_style(),
+            command=self._on_tab_change,
+        )
+        self.tab_seg.set(t("lr_tab_networks"))
+        self.tab_seg.pack(fill="x", pady=(0, 8))
+
+        self.networks_tab = ctk.CTkFrame(wrap, fg_color="transparent")
+        self.networks_tab.pack(fill="both", expand=True)
+
         # Карточка Join-кода
-        join_card = ctk.CTkFrame(wrap, fg_color=theme.BG_CARD, corner_radius=10, border_width=1, border_color=theme.BORDER_SUBTLE)
+        join_card = ctk.CTkFrame(self.networks_tab, fg_color=theme.BG_CARD, corner_radius=10, border_width=1, border_color=theme.BORDER_SUBTLE)
         join_card.pack(fill="x", pady=(0, 8))
         ctk.CTkLabel(join_card, text=t("lr_join_heading"), font=theme.font_body(9, bold=True), text_color=theme.TEXT_SECONDARY).pack(anchor="w", padx=12, pady=(8, 4))
         jrow = ctk.CTkFrame(join_card, fg_color="transparent")
@@ -137,7 +153,7 @@ class LanRelayDialog(ctk.CTkToplevel):
         ).pack(side="right")
 
         # Прокручувана зона груп, пиров и VRF
-        self.scroll = ctk.CTkScrollableFrame(wrap, fg_color="transparent")
+        self.scroll = ctk.CTkScrollableFrame(self.networks_tab, fg_color="transparent")
         self.scroll.pack(fill="both", expand=True)
 
         self.groups_lbl = ctk.CTkLabel(self.scroll, text=t("lr_groups_heading"), font=theme.font_body(10, bold=True), text_color=theme.TEXT_SECONDARY)
@@ -150,8 +166,27 @@ class LanRelayDialog(ctk.CTkToplevel):
         self.vrf_box = ctk.CTkFrame(self.scroll, fg_color="transparent")
         self.vrf_box.pack(fill="x", pady=(0, 6))
 
+        self.firewall_panel = FirewallPanel(wrap, self._agent.firewall, on_changed=self._on_fw_changed)
+
         self.bypass_lbl = ctk.CTkLabel(wrap, text="", font=theme.font_body(10), text_color=theme.SUCCESS)
         self.bypass_lbl.pack(anchor="w", pady=(4, 0))
+
+    def _on_tab_change(self, val: str) -> None:
+        if val == t("lr_tab_firewall"):
+            self.networks_tab.pack_forget()
+            self.firewall_panel.refresh()
+            self.firewall_panel.pack(fill="both", expand=True, before=self.bypass_lbl)
+        else:
+            self.firewall_panel.pack_forget()
+            self.networks_tab.pack(fill="both", expand=True, before=self.bypass_lbl)
+
+    def _on_fw_changed(self, fw) -> None:
+        data = fw.to_dict()
+        self._app.config.lanrelay_fw_enabled = bool(data["enabled"])
+        self._app.config.lanrelay_fw_default_in = str(data["default_in"])
+        self._app.config.lanrelay_fw_allow_icmp = bool(data["allow_icmp"])
+        self._app.config.lanrelay_fw_rules = list(data["rules"])
+        self._app.config.save()
 
     def _copy_ip(self) -> None:
         vip = self._agent.snapshot().virtual_ip

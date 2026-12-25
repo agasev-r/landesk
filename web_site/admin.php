@@ -856,7 +856,36 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                 <input type="text" name="external_relay_url" class="mono" value="<?= ld_h((string)($cfg['external_relay_url'] ?? $extBase)) ?>" placeholder="https://relay.hostnet.space" style="flex:1;min-width:220px;padding:5px 9px;font-size:12.5px;">
                 <button type="submit" class="btn btn-secondary btn-xs" style="height:30px;">Зберегти URL</button>
             </form>
-            <?php if ($relayStats !== null): ?>
+            <?php if ($relayStats !== null):
+                $ldFmtBytes = static function (int $bytes): string {
+                    if ($bytes >= 1099511627776) return number_format($bytes / 1099511627776, 2) . ' TB';
+                    if ($bytes >= 1073741824) return number_format($bytes / 1073741824, 2) . ' GB';
+                    if ($bytes >= 1048576) return number_format($bytes / 1048576, 2) . ' MB';
+                    if ($bytes >= 1024) return number_format($bytes / 1024, 1) . ' KB';
+                    return $bytes . ' B';
+                };
+                $ldFmtBps = static function (float $bps): string {
+                    if ($bps >= 1048576) return number_format($bps / 1048576, 2) . ' MB/s';
+                    if ($bps >= 1024) return number_format($bps / 1024, 1) . ' KB/s';
+                    return (int)round($bps) . ' B/s';
+                };
+                $ldFmtUptime = static function (int $sec): string {
+                    $d = intdiv($sec, 86400);
+                    $h = intdiv($sec % 86400, 3600);
+                    $m = intdiv($sec % 3600, 60);
+                    if ($d > 0) return "{$d}d {$h}h {$m}m";
+                    if ($h > 0) return "{$h}h {$m}m";
+                    return "{$m}m " . ($sec % 60) . 's';
+                };
+                $barColor = static function (float $pct): string {
+                    if ($pct >= 85) return '#dc2626';
+                    if ($pct >= 65) return '#d97706';
+                    return '#16a34a';
+                };
+                $sys = isset($relayStats['system']) && is_array($relayStats['system']) ? $relayStats['system'] : null;
+                $trf = isset($relayStats['traffic']) && is_array($relayStats['traffic']) ? $relayStats['traffic'] : null;
+                $topDevs = isset($relayStats['top_devices']) && is_array($relayStats['top_devices']) ? $relayStats['top_devices'] : [];
+            ?>
                 <div class="grid-4" style="margin-top:8px;">
                     <div class="stat-card">
                         <div class="stat-label">Онлайн на Relay</div>
@@ -875,6 +904,107 @@ $relayUrlDisplay = ld_base_url() . '/relay.php';
                         <div class="stat-value blocked"><?= (int)($relayStats['blocked'] ?? 0) ?></div>
                     </div>
                 </div>
+
+                <?php if ($sys !== null):
+                    $cpuPct = min(100.0, max(0.0, (float)($sys['cpu_percent'] ?? 0)));
+                    $memPct = min(100.0, max(0.0, (float)($sys['mem_percent'] ?? 0)));
+                    $diskPct = min(100.0, max(0.0, (float)($sys['disk_percent'] ?? 0)));
+                ?>
+                    <div class="grid-3" style="margin-top:12px;">
+                        <div class="stat-card" style="text-align:left;">
+                            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+                                <strong style="font-size:12.5px;">CPU (<?= (int)($sys['cpu_cores'] ?? 0) ?> vCPU)</strong>
+                                <span class="mono" style="font-weight:700;font-size:13px;"><?= number_format($cpuPct, 1) ?>%</span>
+                            </div>
+                            <div style="height:8px;background:#e2e8f0;border-radius:999px;overflow:hidden;margin-bottom:6px;">
+                                <div style="height:100%;width:<?= $cpuPct ?>%;background:<?= $barColor($cpuPct) ?>;"></div>
+                            </div>
+                            <div style="font-size:11.5px;color:var(--text-sec);" class="mono">
+                                Load: <?= number_format((float)($sys['load_1m'] ?? 0), 2) ?> / <?= number_format((float)($sys['load_5m'] ?? 0), 2) ?> / <?= number_format((float)($sys['load_15m'] ?? 0), 2) ?>
+                            </div>
+                        </div>
+                        <div class="stat-card" style="text-align:left;">
+                            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+                                <strong style="font-size:12.5px;">RAM / Swap</strong>
+                                <span class="mono" style="font-weight:700;font-size:13px;"><?= (int)($sys['mem_used_mb'] ?? 0) ?> / <?= (int)($sys['mem_total_mb'] ?? 0) ?> MB (<?= number_format($memPct, 1) ?>%)</span>
+                            </div>
+                            <div style="height:8px;background:#e2e8f0;border-radius:999px;overflow:hidden;margin-bottom:6px;">
+                                <div style="height:100%;width:<?= $memPct ?>%;background:<?= $barColor($memPct) ?>;"></div>
+                            </div>
+                            <div style="font-size:11.5px;color:var(--text-sec);" class="mono">
+                                Swap: <?= (int)($sys['swap_used_mb'] ?? 0) ?>/<?= (int)($sys['swap_total_mb'] ?? 0) ?> MB • Go: <?= number_format((float)($sys['go_heap_mb'] ?? 0), 1) ?> MB (<?= (int)($sys['goroutines'] ?? 0) ?> gor.)
+                            </div>
+                        </div>
+                        <div class="stat-card" style="text-align:left;">
+                            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+                                <strong style="font-size:12.5px;">Диск / Uptime</strong>
+                                <span class="mono" style="font-weight:700;font-size:13px;"><?= number_format((float)($sys['disk_used_gb'] ?? 0), 1) ?> / <?= number_format((float)($sys['disk_total_gb'] ?? 0), 1) ?> GB (<?= number_format($diskPct, 1) ?>%)</span>
+                            </div>
+                            <div style="height:8px;background:#e2e8f0;border-radius:999px;overflow:hidden;margin-bottom:6px;">
+                                <div style="height:100%;width:<?= $diskPct ?>%;background:<?= $barColor($diskPct) ?>;"></div>
+                            </div>
+                            <div style="font-size:11.5px;color:var(--text-sec);" class="mono">
+                                Uptime: <?= ld_h($ldFmtUptime((int)($sys['uptime_sec'] ?? 0))) ?>
+                            </div>
+                        </div>
+                    </div>
+                <?php endif; ?>
+
+                <?php if ($trf !== null): ?>
+                    <div class="grid-4" style="margin-top:10px;">
+                        <div class="stat-card" style="text-align:left;">
+                            <div class="stat-label">Швидкість Relay</div>
+                            <div class="mono" style="font-size:12.5px;font-weight:700;color:#16a34a;">↓ <?= ld_h($ldFmtBps((float)($trf['relay_rx_bps'] ?? 0))) ?></div>
+                            <div class="mono" style="font-size:12.5px;font-weight:700;color:#2563eb;">↑ <?= ld_h($ldFmtBps((float)($trf['relay_tx_bps'] ?? 0))) ?></div>
+                        </div>
+                        <div class="stat-card" style="text-align:left;">
+                            <div class="stat-label">Швидкість NIC (VPS)</div>
+                            <div class="mono" style="font-size:12.5px;font-weight:700;color:#16a34a;">↓ <?= ld_h($ldFmtBps((float)($trf['nic_rx_bps'] ?? 0))) ?></div>
+                            <div class="mono" style="font-size:12.5px;font-weight:700;color:#2563eb;">↑ <?= ld_h($ldFmtBps((float)($trf['nic_tx_bps'] ?? 0))) ?></div>
+                            <div class="mono" style="font-size:10.5px;color:var(--text-muted);">Σ <?= ld_h($ldFmtBytes((int)($trf['nic_rx_bytes'] ?? 0))) ?> / <?= ld_h($ldFmtBytes((int)($trf['nic_tx_bytes'] ?? 0))) ?></div>
+                        </div>
+                        <div class="stat-card" style="text-align:left;">
+                            <div class="stat-label">HTTP Relay (сесії)</div>
+                            <div class="mono" style="font-size:12.5px;font-weight:700;">↓ <?= ld_h($ldFmtBytes((int)($trf['http_bytes_in'] ?? 0))) ?></div>
+                            <div class="mono" style="font-size:12.5px;font-weight:700;">↑ <?= ld_h($ldFmtBytes((int)($trf['http_bytes_out'] ?? 0))) ?></div>
+                        </div>
+                        <div class="stat-card" style="text-align:left;">
+                            <div class="stat-label">UDP LanRelay</div>
+                            <div class="mono" style="font-size:12.5px;font-weight:700;">↓ <?= ld_h($ldFmtBytes((int)($trf['udp_bytes_in'] ?? 0))) ?> / ↑ <?= ld_h($ldFmtBytes((int)($trf['udp_bytes_out'] ?? 0))) ?></div>
+                            <div class="mono" style="font-size:11px;color:var(--text-sec);">pkt: <?= (int)($trf['udp_packets_in'] ?? 0) ?>/<?= (int)($trf['udp_packets_out'] ?? 0) ?> • ACL drop: <?= (int)($trf['udp_dropped_acl'] ?? 0) ?></div>
+                        </div>
+                    </div>
+                <?php endif; ?>
+
+                <?php if (!empty($topDevs)): ?>
+                    <h4 style="margin:14px 0 6px;font-size:13px;">📊 Топ трафіку пристроїв</h4>
+                    <div class="sheet-wrap">
+                        <table class="sheet-table">
+                            <thead>
+                            <tr>
+                                <th>ID</th>
+                                <th>ПК</th>
+                                <th>LanRelay IP</th>
+                                <th>Отримано ↓</th>
+                                <th>Надіслано ↑</th>
+                                <th>Пакетів</th>
+                            </tr>
+                            </thead>
+                            <tbody>
+                            <?php foreach ($topDevs as $td): ?>
+                                <tr>
+                                    <td class="id-cell"><?= ld_h(ld_format_id((string)($td['device_id'] ?? ''))) ?></td>
+                                    <td style="font-weight:600;"><?= ld_h((string)(($td['hostname'] ?? '') !== '' ? $td['hostname'] : '—')) ?></td>
+                                    <td class="mono" style="color:var(--accent);font-weight:600;"><?= ld_h((string)(($td['virtual_ip'] ?? '') !== '' ? $td['virtual_ip'] : '—')) ?></td>
+                                    <td class="mono"><?= ld_h($ldFmtBytes((int)($td['rx_bytes'] ?? 0))) ?></td>
+                                    <td class="mono"><?= ld_h($ldFmtBytes((int)($td['tx_bytes'] ?? 0))) ?></td>
+                                    <td class="mono"><?= (int)($td['packets'] ?? 0) ?></td>
+                                </tr>
+                            <?php endforeach; ?>
+                            </tbody>
+                        </table>
+                    </div>
+                <?php endif; ?>
             <?php endif; ?>
         </div>
 

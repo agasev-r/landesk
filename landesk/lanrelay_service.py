@@ -1,0 +1,375 @@
+"""Універсальний інсталятор і служба Windows (LanRelayService) для окремої програми LanRelay.exe."""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Dict, Optional
+
+from . import DEFAULT_RELAY_URL
+from .autostart import is_autostart_enabled, set_autostart
+from .config import AppConfig, SecretBox, get_data_dir, write_registry_device_id
+from .installer import _grant_service_status_read_acl, create_shortcut
+from .lanrelay import LanRelayAgent
+from .lanrelay_fw import LanRelayFirewall
+from .wts_sessions import is_service_installed, is_service_running, is_user_admin
+
+LANRELAY_APP_NAME = "LanRelay"
+LANRELAY_SERVICE_NAME = "LanRelayService"
+_LANRELAY_DISPLAY_NAME = "LanRelay Virtual Network Service"
+_LANRELAY_DESCRIPTION = "LanRelay zero-trust virtual LAN (100.64.0.0/10) with VRF routing and stateful firewall."
+_UNINSTALL_KEY = rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{LANRELAY_APP_NAME}"
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+
+
+def get_lanrelay_install_dir() -> Path:
+    local_appdata = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    return Path(local_appdata) / "Programs" / LANRELAY_APP_NAME
+
+
+def get_lanrelay_all_users_dir() -> Path:
+    if sys.platform == "win32":
+        pf = os.environ.get("ProgramFiles") or r"C:\Program Files"
+        return Path(pf) / LANRELAY_APP_NAME
+    return Path("/opt") / LANRELAY_APP_NAME.lower()
+
+
+def get_lanrelay_service_data_dir() -> Path:
+    if sys.platform == "win32":
+        programdata = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
+        return Path(programdata) / LANRELAY_APP_NAME
+    return Path("/var/lib") / LANRELAY_APP_NAME.lower()
+
+
+def get_lanrelay_installed_exe_path(scope: str = "user") -> Path:
+    base = get_lanrelay_all_users_dir() if scope in ("all_users", "service") else get_lanrelay_install_dir()
+    return base / f"{LANRELAY_APP_NAME}.exe"
+
+
+def is_lanrelay_running_from_install_dir() -> bool:
+    if not getattr(sys, "frozen", False):
+        return False
+    try:
+        cur = Path(sys.executable).resolve().parent
+        return cur in (get_lanrelay_install_dir().resolve(), get_lanrelay_all_users_dir().resolve())
+    except OSError:
+        return False
+
+
+def is_lanrelay_service_installed() -> bool:
+    return is_service_installed(LANRELAY_SERVICE_NAME)
+
+
+def is_lanrelay_service_running() -> bool:
+    return is_service_running(LANRELAY_SERVICE_NAME)
+
+
+def read_lanrelay_service_status() -> Optional[Dict]:
+    path = get_lanrelay_service_data_dir() / "service_status.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _write_lanrelay_service_status(payload: Dict) -> None:
+    svc_dir = get_lanrelay_service_data_dir()
+    svc_dir.mkdir(parents=True, exist_ok=True)
+    target = svc_dir / "service_status.json"
+    tmp = target.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(target)
+
+
+def _desktop_dir(all_users: bool = False) -> Path:
+    if all_users:
+        pub = os.environ.get("PUBLIC") or r"C:\Users\Public"
+        return Path(pub) / "Desktop"
+    return Path(os.environ.get("USERPROFILE") or str(Path.home())) / "Desktop"
+
+
+def _start_menu_dir(all_users: bool = False) -> Path:
+    if all_users:
+        pd = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
+        return Path(pd) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+    appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+    return Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+
+
+def elevate_lanrelay_install(
+    *,
+    scope: str,
+    create_desktop: bool = True,
+    create_start_menu: bool = True,
+    enable_autostart: bool = True,
+    autostart_mode: str = "tray",
+) -> bool:
+    if sys.platform != "win32":
+        return False
+    args = ["--install-service" if scope == "service" else "--install-all-users"]
+    if not create_desktop:
+        args.append("--no-desktop")
+    if not create_start_menu:
+        args.append("--no-startmenu")
+    if not enable_autostart:
+        args.append("--no-autostart")
+    if autostart_mode:
+        args.extend(["--autostart-mode", autostart_mode])
+    if getattr(sys, "frozen", False):
+        exe = sys.executable
+        params = " ".join(args)
+    else:
+        exe = sys.executable
+        script = str(Path(__file__).resolve().parent.parent / "lanrelay_main.py")
+        params = f'"{script}" ' + " ".join(args)
+    rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, None, 1)
+    return int(rc) > 32
+
+
+def install_lanrelay_service(exe_path: Path) -> None:
+    if sys.platform != "win32":
+        raise OSError("Windows Service supported on Windows only")
+    svc_dir = get_lanrelay_service_data_dir()
+    svc_dir.mkdir(parents=True, exist_ok=True)
+    _grant_service_status_read_acl(svc_dir)
+    bin_path = f'"{exe_path}" --service'
+    if is_lanrelay_service_installed():
+        subprocess.run(["sc", "stop", LANRELAY_SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_CREATE_NO_WINDOW)
+        time.sleep(1.0)
+        subprocess.run(["sc", "config", LANRELAY_SERVICE_NAME, "binPath=", bin_path, "start=", "auto"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_CREATE_NO_WINDOW)
+    else:
+        subprocess.run(
+            ["sc", "create", LANRELAY_SERVICE_NAME, "binPath=", bin_path, "start=", "auto", "DisplayName=", _LANRELAY_DISPLAY_NAME],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+    subprocess.run(["sc", "description", LANRELAY_SERVICE_NAME, _LANRELAY_DESCRIPTION], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_CREATE_NO_WINDOW)
+    subprocess.run(["sc", "failure", LANRELAY_SERVICE_NAME, "reset=", "86400", "actions=", "restart/5000/restart/10000/restart/30000"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_CREATE_NO_WINDOW)
+    subprocess.run(["sc", "start", LANRELAY_SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_CREATE_NO_WINDOW)
+
+
+def install_lanrelay_application(
+    *,
+    create_desktop: bool = True,
+    create_start_menu: bool = True,
+    enable_autostart: bool = True,
+    autostart_mode: str = "tray",
+    scope: str = "user",
+) -> Path:
+    all_users = scope in ("all_users", "service")
+    if all_users and sys.platform == "win32" and not is_user_admin():
+        raise PermissionError("Administrator rights are required for all-users / service install")
+
+    target_dir = get_lanrelay_all_users_dir() if all_users else get_lanrelay_install_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_exe = target_dir / f"{LANRELAY_APP_NAME}.exe"
+
+    if getattr(sys, "frozen", False):
+        src_exe = Path(sys.executable).resolve()
+        if src_exe != target_exe.resolve():
+            shutil.copy2(src_exe, target_exe)
+    else:
+        target_exe.write_bytes(b"") if not target_exe.exists() else None
+
+    if all_users:
+        try:
+            _grant_service_status_read_acl(target_dir)
+        except Exception:
+            pass
+
+    if sys.platform == "win32":
+        if create_desktop:
+            create_shortcut(_desktop_dir(all_users) / f"{LANRELAY_APP_NAME}.lnk", target_exe, description=LANRELAY_APP_NAME)
+        if create_start_menu:
+            create_shortcut(_start_menu_dir(all_users) / f"{LANRELAY_APP_NAME}.lnk", target_exe, description=LANRELAY_APP_NAME)
+        try:
+            import winreg
+
+            hive = winreg.HKEY_LOCAL_MACHINE if all_users else winreg.HKEY_CURRENT_USER
+            with winreg.CreateKey(hive, _UNINSTALL_KEY) as k:
+                winreg.SetValueEx(k, "DisplayName", 0, winreg.REG_SZ, LANRELAY_APP_NAME)
+                winreg.SetValueEx(k, "InstallLocation", 0, winreg.REG_SZ, str(target_dir))
+                winreg.SetValueEx(k, "UninstallString", 0, winreg.REG_SZ, f'"{target_exe}" --uninstall')
+                winreg.SetValueEx(k, "Publisher", 0, winreg.REG_SZ, "HostNet / LanDesk")
+        except OSError:
+            pass
+
+    if scope == "service":
+        install_lanrelay_service(target_exe)
+    elif enable_autostart:
+        set_autostart(True, mode=autostart_mode, exe_path=target_exe)
+
+    return target_exe
+
+
+def uninstall_lanrelay_application() -> None:
+    if sys.platform != "win32":
+        return
+    if is_lanrelay_service_installed() and is_user_admin():
+        subprocess.run(["sc", "stop", LANRELAY_SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_CREATE_NO_WINDOW)
+        subprocess.run(["sc", "delete", LANRELAY_SERVICE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_CREATE_NO_WINDOW)
+    for all_users in (False, True):
+        for lnk in (
+            _desktop_dir(all_users) / f"{LANRELAY_APP_NAME}.lnk",
+            _start_menu_dir(all_users) / f"{LANRELAY_APP_NAME}.lnk",
+        ):
+            try:
+                lnk.unlink(missing_ok=True)
+            except OSError:
+                pass
+        try:
+            import winreg
+
+            hive = winreg.HKEY_LOCAL_MACHINE if all_users else winreg.HKEY_CURRENT_USER
+            winreg.DeleteKey(hive, _UNINSTALL_KEY)
+        except OSError:
+            pass
+    try:
+        set_autostart(False)
+    except Exception:
+        pass
+
+
+def run_lanrelay_service() -> int:
+    """Точка входу фонової служби Windows LanRelayService (24/7 тунель для серверів)."""
+    stop_ev = threading.Event()
+    svc_dir = get_lanrelay_service_data_dir()
+    svc_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = svc_dir / "config.json"
+    box = SecretBox(svc_dir / "secret.key", machine_scope=True)
+    cfg = AppConfig.load(cfg_path, use_hardware_id=True)
+    cfg.save(cfg_path)
+    write_registry_device_id(cfg.relay_room_id)
+
+    fw = LanRelayFirewall.from_dict(
+        {
+            "enabled": cfg.lanrelay_fw_enabled,
+            "default_in": cfg.lanrelay_fw_default_in,
+            "allow_icmp": cfg.lanrelay_fw_allow_icmp,
+            "rules": cfg.lanrelay_fw_rules,
+        }
+    )
+
+    def _on_update(snap) -> None:
+        _write_lanrelay_service_status(
+            {
+                "running": True,
+                "device_id": cfg.relay_room_id,
+                "virtual_ip": snap.virtual_ip,
+                "tunnel_state": snap.tunnel_state,
+                "last_error": snap.last_error,
+                "groups": snap.groups,
+                "peers": snap.peers,
+                "vrf_routes": snap.vrf_routes,
+                "bypass_domains": snap.bypass_domains,
+                "fw_stats": snap.fw_stats,
+                "updated_at": time.time(),
+            }
+        )
+
+    agent = LanRelayAgent(
+        device_id=cfg.relay_room_id,
+        relay_url=cfg.relay_url or DEFAULT_RELAY_URL,
+        token=cfg.get_relay_token(box),
+        secret_box=box,
+        udp_host=cfg.lanrelay_udp_host,
+        udp_port=cfg.lanrelay_udp_port,
+        is_gateway=cfg.lanrelay_is_gateway,
+        firewall=fw,
+        on_update=_on_update,
+    )
+    agent.start()
+    threading.Thread(target=agent.start_tunnel, daemon=True).start()
+
+    # Нативна реєстрація SCM (Windows Service Control Manager)
+    if sys.platform == "win32":
+        advapi32 = ctypes.windll.advapi32
+        SERVICE_WIN32_OWN_PROCESS = 0x10
+        SERVICE_RUNNING = 0x4
+        SERVICE_STOP_PENDING = 0x3
+        SERVICE_STOPPED = 0x1
+        SERVICE_ACCEPT_STOP = 0x1
+        SERVICE_ACCEPT_SHUTDOWN = 0x4
+        SERVICE_CONTROL_STOP = 0x1
+        SERVICE_CONTROL_SHUTDOWN = 0x5
+
+        class SERVICE_STATUS(ctypes.Structure):
+            _fields_ = [
+                ("dwServiceType", ctypes.c_ulong),
+                ("dwCurrentState", ctypes.c_ulong),
+                ("dwControlsAccepted", ctypes.c_ulong),
+                ("dwWin32ExitCode", ctypes.c_ulong),
+                ("dwServiceSpecificExitCode", ctypes.c_ulong),
+                ("dwCheckPoint", ctypes.c_ulong),
+                ("dwWaitHint", ctypes.c_ulong),
+            ]
+
+        status_handle = [0]
+
+        def _set_state(state: int) -> None:
+            if not status_handle[0]:
+                return
+            st = SERVICE_STATUS(
+                SERVICE_WIN32_OWN_PROCESS,
+                state,
+                SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN if state == SERVICE_RUNNING else 0,
+                0,
+                0,
+                0,
+                0,
+            )
+            advapi32.SetServiceStatus(status_handle[0], ctypes.byref(st))
+
+        handler_type = ctypes.WINFUNCTYPE(None, ctypes.c_ulong)
+        main_type = ctypes.WINFUNCTYPE(None, ctypes.c_ulong, ctypes.POINTER(ctypes.c_wchar_p))
+
+        def _ctrl_handler(ctrl: int) -> None:
+            if ctrl in (SERVICE_CONTROL_STOP, SERVICE_CONTROL_SHUTDOWN):
+                _set_state(SERVICE_STOP_PENDING)
+                stop_ev.set()
+
+        handler_cb = handler_type(_ctrl_handler)
+
+        def _svc_main(_argc: int, _argv) -> None:
+            h = advapi32.RegisterServiceCtrlHandlerW(LANRELAY_SERVICE_NAME, handler_cb)
+            status_handle[0] = h
+            _set_state(SERVICE_RUNNING)
+            while not stop_ev.is_set():
+                stop_ev.wait(5.0)
+            agent.stop()
+            _write_lanrelay_service_status({"running": False, "updated_at": time.time()})
+            _set_state(SERVICE_STOPPED)
+
+        svc_main_cb = main_type(_svc_main)
+
+        class SERVICE_TABLE_ENTRYW(ctypes.Structure):
+            _fields_ = [("lpServiceName", ctypes.c_wchar_p), ("lpServiceProc", main_type)]
+
+        table = (SERVICE_TABLE_ENTRYW * 2)(
+            SERVICE_TABLE_ENTRYW(LANRELAY_SERVICE_NAME, svc_main_cb),
+            SERVICE_TABLE_ENTRYW(None, main_type()),
+        )
+        ok = advapi32.StartServiceCtrlDispatcherW(table)
+        if ok:
+            return 0
+
+    try:
+        while not stop_ev.is_set():
+            stop_ev.wait(2.0)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        agent.stop()
+    return 0

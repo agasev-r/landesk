@@ -51,6 +51,7 @@ from .tray_popup import TrayHoverPopup
 from .password_dialog import PasswordDialog
 from .viewer_window import ViewerWindow
 from ..lanrelay import LanRelayAgent
+from ..lanrelay_fw import LanRelayFirewall
 
 try:
     import pystray
@@ -338,6 +339,14 @@ class MainWindow(ctk.CTk):
         )
 
         self._lanrelay_ip: str = ""
+        lr_fw = LanRelayFirewall.from_dict(
+            {
+                "enabled": self.config.lanrelay_fw_enabled,
+                "default_in": self.config.lanrelay_fw_default_in,
+                "allow_icmp": self.config.lanrelay_fw_allow_icmp,
+                "rules": self.config.lanrelay_fw_rules,
+            }
+        )
         self.lanrelay_agent = LanRelayAgent(
             device_id=self.config.relay_room_id,
             relay_url=self.config.relay_url or DEFAULT_RELAY_URL,
@@ -346,6 +355,7 @@ class MainWindow(ctk.CTk):
             udp_host=self.config.lanrelay_udp_host,
             udp_port=self.config.lanrelay_udp_port,
             is_gateway=self.config.lanrelay_is_gateway,
+            firewall=lr_fw,
             on_update=lambda snap: self._enqueue_ui(lambda s=snap: self._on_lanrelay_updated(s)),
         )
 
