@@ -1326,3 +1326,350 @@ table.sheet-table .id-cell {
         padding: 20px;
     }
 }
+
+/* =========================================================================
+   Ubilling-style compact ISP billing admin shell (.ub-*)
+   ========================================================================= */
+
+body.ub-body {
+    background: #eef2f6;
+    font-size: 13.5px;
+}
+
+.ub-body .alert-err {
+    background: #fef2f2;
+    border-color: #fecaca;
+    color: #991b1b;
+}
+
+.ub-topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    height: 48px;
+    background: #1e293b;
+    border-bottom: 1px solid #0f172a;
+    color: #f8fafc;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px;
+    gap: 12px;
+}
+
+.ub-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    color: #ffffff;
+    font-weight: 700;
+    font-size: 15px;
+    text-decoration: none;
+    white-space: nowrap;
+}
+.ub-brand:hover {
+    text-decoration: none;
+    color: #f1f5f9;
+}
+
+.ub-brand-tag {
+    background: rgba(20, 184, 166, 0.2);
+    color: #5eead4;
+    border: 1px solid rgba(45, 212, 191, 0.35);
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 1px 7px;
+    border-radius: 4px;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+}
+
+.ub-topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+}
+
+.ub-status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 3px 9px;
+    border-radius: 999px;
+    white-space: nowrap;
+}
+.ub-status-ok {
+    background: rgba(22, 163, 74, 0.22);
+    color: #86efac;
+    border: 1px solid rgba(74, 222, 128, 0.35);
+}
+.ub-status-err {
+    background: rgba(220, 38, 38, 0.24);
+    color: #fca5a5;
+    border: 1px solid rgba(248, 113, 113, 0.35);
+}
+
+.ub-user-chip {
+    background: #334155;
+    color: #e2e8f0;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 3px 9px;
+    border-radius: 5px;
+    white-space: nowrap;
+}
+
+.ub-top-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    color: #e2e8f0;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 5px;
+    text-decoration: none;
+    white-space: nowrap;
+    transition: background 0.12s ease, border-color 0.12s ease;
+}
+.ub-top-btn:hover {
+    background: rgba(255, 255, 255, 0.16);
+    border-color: rgba(255, 255, 255, 0.28);
+    color: #ffffff;
+    text-decoration: none;
+}
+
+.ub-shell {
+    display: grid;
+    grid-template-columns: 236px minmax(0, 1fr);
+    min-height: calc(100vh - 48px);
+    align-items: stretch;
+}
+
+.ub-sidebar {
+    background: #ffffff;
+    border-right: 1px solid #d5dce6;
+    padding: 12px 0 18px;
+    display: flex;
+    flex-direction: column;
+    position: sticky;
+    top: 48px;
+    height: calc(100vh - 48px);
+    overflow-y: auto;
+}
+
+.ub-nav-group {
+    padding: 8px 14px 4px;
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: #64748b;
+    margin-top: 4px;
+}
+.ub-nav-group:first-child {
+    margin-top: 0;
+}
+
+.ub-nav-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 14px 8px 12px;
+    font-size: 13px;
+    font-weight: 600;
+    color: #334155;
+    text-decoration: none;
+    border-left: 3px solid transparent;
+    transition: background 0.12s ease, color 0.12s ease;
+}
+.ub-nav-item:hover {
+    background: #f1f5f9;
+    color: #0f172a;
+    text-decoration: none;
+}
+.ub-nav-item.active {
+    background: #f0fdfa;
+    color: #0f766e;
+    border-left-color: #0d9488;
+}
+
+.ub-nav-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ub-badge {
+    display: inline-block;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: #e2e8f0;
+    color: #334155;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1.45;
+    flex-shrink: 0;
+}
+.ub-nav-item.active .ub-badge {
+    background: #ccfbf1;
+    color: #0f766e;
+}
+.ub-badge-ok {
+    background: #dcfce7;
+    color: #15803d;
+}
+.ub-nav-item.active .ub-badge-ok {
+    background: #bbf7d0;
+    color: #166534;
+}
+
+.ub-sidebar-foot {
+    margin-top: auto;
+    padding: 12px 14px 0;
+    border-top: 1px solid #e2e8f0;
+    font-size: 11px;
+    color: #64748b;
+    line-height: 1.5;
+}
+.ub-sidebar-foot .mono {
+    color: #334155;
+    font-weight: 600;
+    word-break: break-all;
+}
+
+.ub-main {
+    padding: 16px 20px 40px;
+    min-width: 0;
+    max-width: 1480px;
+    width: 100%;
+}
+
+.ub-pagehead {
+    background: #ffffff;
+    border: 1px solid #d5dce6;
+    border-radius: 8px;
+    padding: 12px 16px;
+    margin-bottom: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+.ub-pagehead h2 {
+    margin: 0;
+    font-size: 16.5px;
+    font-weight: 700;
+    color: #0f172a;
+    line-height: 1.25;
+}
+.ub-pagehead-sub {
+    margin: 2px 0 0;
+    font-size: 12px;
+    color: #64748b;
+}
+
+/* Dense ISP billing cards & tables inside .ub-shell */
+.ub-shell .card {
+    border-radius: 8px;
+    border-color: #d5dce6;
+    padding: 14px 16px;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    margin-bottom: 14px;
+}
+
+.ub-shell .stat-card {
+    border-radius: 8px;
+    border-color: #d5dce6;
+    padding: 10px 14px;
+    box-shadow: none;
+}
+
+.ub-shell .stat-value {
+    font-size: 22px;
+}
+
+.ub-shell .inline-panel {
+    border-radius: 6px;
+    border-color: #d5dce6;
+    background: #f8fafc;
+}
+
+.ub-shell .sheet-wrap {
+    border-radius: 6px;
+    border-color: #cbd5e1;
+}
+
+.ub-shell table.sheet-table {
+    font-size: 12.5px;
+}
+
+.ub-shell table.sheet-table th {
+    padding: 6px 9px;
+    background: #edf2f7;
+    font-size: 10.5px;
+    border-bottom: 1px solid #cbd5e1;
+}
+
+.ub-shell table.sheet-table td {
+    padding: 5px 9px;
+    height: 32px;
+}
+
+.ub-shell table.sheet-table tbody tr:nth-child(even) td {
+    background: #f8fafc;
+}
+
+.ub-shell table.sheet-table tbody tr:hover td {
+    background: #e6f7f5;
+}
+
+@media (max-width: 920px) {
+    .ub-shell {
+        grid-template-columns: 1fr;
+    }
+    .ub-sidebar {
+        position: static;
+        height: auto;
+        border-right: none;
+        border-bottom: 1px solid #d5dce6;
+        padding: 8px 10px;
+        flex-direction: row;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 4px;
+    }
+    .ub-nav-group,
+    .ub-sidebar-foot {
+        display: none;
+    }
+    .ub-nav-item {
+        border-left: none;
+        border-bottom: 2px solid transparent;
+        border-radius: 6px;
+        padding: 6px 10px;
+        font-size: 12.5px;
+    }
+    .ub-nav-item.active {
+        border-bottom-color: #0d9488;
+    }
+    .ub-main {
+        padding: 12px 12px 32px;
+    }
+    .ub-user-chip {
+        display: none;
+    }
+}

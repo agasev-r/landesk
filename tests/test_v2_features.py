@@ -3666,7 +3666,7 @@ def test_group_distance_priority_and_failover():
 
 @pytest.mark.skipif(shutil.which("php") is None, reason="PHP CLI не установлен")
 def test_admin_split_tabs_search_and_vpn_clients_ui(tmp_path: Path):
-    """Перевіряє поділ admin.php на monitor/lanrelay, пошук у таблицях, distance та L2TP/PPTP VPN-клієнтів."""
+    """Перевіряє Ubilling-поділ admin.php на monitor/pools/networks/settings, пошук у таблицях, distance та VPN-клієнтів."""
     import http.cookiejar
     import http.server
     import re
@@ -3801,23 +3801,39 @@ def test_admin_split_tabs_search_and_vpn_clients_ui(tmp_path: Path):
         # Admin login
         op.open(urllib.request.Request(adm_url, data=urllib.parse.urlencode({"login": "1", "username": "admin", "password": "AdminPass123"}).encode("utf-8"), method="POST"), timeout=5.0).read()
 
-        # Monitor tab has live dashboard + search inputs, NO IP pool
+        # Monitor tab has Ubilling sidebar + live dashboard + search inputs, NO IP pool, NO networks list
         mon_html = op.open(f"{adm_url}?tab=monitor", timeout=5.0).read().decode("utf-8")
+        assert "ub-sidebar" in mon_html
         assert 'id="lrLiveCard"' in mon_html
         for sid in ("liveSessionsSearch", "liveFlowsSearch", "liveRoutesSearch", "liveTopDevsSearch", "ldApplyLiveFilters"):
             assert sid in mon_html
         assert 'id="lrPoolTable"' not in mon_html
+        assert 'id="lrGroupsSearch"' not in mon_html
         assert adm_tok not in mon_html
 
-        # Networks tab has IP pool (exactly once), network search, distance, VPN client table, NO live card
+        # Pools tab has dedicated IP pool table + search + KPIs, NO live card, NO networks list
+        pools_html = op.open(f"{adm_url}?tab=pools", timeout=5.0).read().decode("utf-8")
+        assert "ub-sidebar" in pools_html
+        assert pools_html.count('id="lrPoolTable"') == 1
+        assert "lrPoolSearch" in pools_html
+        assert "bulkLrDevicesForm" in pools_html
+        assert 'id="lrLiveCard"' not in pools_html
+        assert 'id="lrGroupsSearch"' not in pools_html
+
+        # Networks tab has network search, distance, VPN client table, NO IP pool, NO live card
         lr_html = op.open(f"{adm_url}?tab=networks", timeout=5.0).read().decode("utf-8")
-        assert lr_html.count('id="lrPoolTable"') == 1
-        assert "lrPoolSearch" in lr_html
+        assert "ub-sidebar" in lr_html
         assert "lrGroupsSearch" in lr_html
         assert "D:15" in lr_html
         assert "MikroTik-HQ" in lr_html
         assert "100.64.2.50" in lr_html
+        assert 'id="lrPoolTable"' not in lr_html
         assert 'id="lrLiveCard"' not in lr_html
+
+        # Settings tab has Relay URL/Admin Token config form
+        set_html = op.open(f"{adm_url}?tab=settings", timeout=5.0).read().decode("utf-8")
+        assert "save_relay_settings" in set_html
+        assert "test_relay_conn" in set_html
 
         # Users tab renders on lan.hostnet.space admin
         assert "roman" in op.open(f"{adm_url}?tab=users", timeout=5.0).read().decode("utf-8")

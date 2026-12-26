@@ -1,7 +1,7 @@
 <?php
 /**
- * Адмін-панель LanRelay (lan.hostnet.space):
- * вкладки monitor | networks (alias: lanrelay) | users | settings.
+ * Адмін-панель LanRelay (lan.hostnet.space) у стилі Ubilling:
+ * вкладки monitor | pools | networks (alias: lanrelay) | users | settings.
  */
 
 declare(strict_types=1);
@@ -101,7 +101,7 @@ $tab = (string)($_GET['tab'] ?? 'monitor');
 if ($tab === 'lanrelay') {
     $tab = 'networks';
 }
-if (!in_array($tab, ['monitor', 'networks', 'users', 'settings'], true)) {
+if (!in_array($tab, ['monitor', 'pools', 'networks', 'users', 'settings'], true)) {
     $tab = 'monitor';
 }
 
@@ -160,7 +160,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $act = (string)($_POST['act'] ?? '');
         try {
             if ($act === 'bulk_lr_devices') {
-                $tab = 'networks';
+                $tab = 'pools';
                 $op = (string)($_POST['bulk_op'] ?? '');
                 $rawIds = isset($_POST['ids']) && is_array($_POST['ids']) ? $_POST['ids'] : [];
                 $ids = [];
@@ -206,8 +206,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
                 $flash = "Прибрано {$cnt} учасників з мережі.";
             } elseif ($act === 'save_relay_settings') {
-                $retTab = (string)($_POST['return_tab'] ?? 'monitor');
-                $tab = in_array($retTab, ['monitor', 'networks', 'settings'], true) ? $retTab : 'monitor';
+                $retTab = (string)($_POST['return_tab'] ?? 'settings');
+                $tab = in_array($retTab, ['monitor', 'pools', 'networks', 'settings'], true) ? $retTab : 'settings';
                 $newUrl = rtrim(trim((string)($_POST['external_relay_url'] ?? '')), '/');
                 $newAdmTok = trim((string)($_POST['relay_admin_secret'] ?? ''));
                 if ($newUrl !== '' && !preg_match('#^https?://#i', $newUrl)) {
@@ -222,8 +222,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $extBase = ld_external_relay_base($cfg);
                 $flash = 'Налаштування Relay збережено.';
             } elseif ($act === 'test_relay_conn') {
-                $retTab = (string)($_POST['return_tab'] ?? 'monitor');
-                $tab = in_array($retTab, ['monitor', 'networks', 'settings'], true) ? $retTab : 'monitor';
+                $retTab = (string)($_POST['return_tab'] ?? 'settings');
+                $tab = in_array($retTab, ['monitor', 'pools', 'networks', 'settings'], true) ? $retTab : 'settings';
                 $st = $adminRelayCall('GET', '/admin/stats');
                 $flash = 'Зв\'язок OK! Версія: ' . ($st['version'] ?? '?') . ', онлайн: ' . (int)($st['online_devices'] ?? 0) . '.';
             } elseif ($act === 'admin_close_session') {
@@ -233,7 +233,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $adminRelayCall('POST', '/admin/session/close', ['sid' => $sid]);
                 $flash = 'Сесію завершено.';
             } elseif ($act === 'admin_lr_set_ip') {
-                $tab = 'networks';
+                $tab = 'pools';
                 $devId = preg_replace('/\D+/', '', (string)($_POST['device_id'] ?? '')) ?? '';
                 $vip = trim((string)($_POST['virtual_ip'] ?? 'auto'));
                 $res = $adminRelayCall('POST', "/lanrelay/device/{$devId}/ip", ['virtual_ip' => $vip !== '' ? $vip : 'auto']);
@@ -483,13 +483,13 @@ if ($extBase !== '' && $relayAdminSecret !== '') {
     } catch (Throwable $e) {
         // ignore
     }
+    try {
+        $dRes = $adminRelayCall('GET', '/admin/devices');
+        $extDevicesList = is_array($dRes['devices'] ?? null) ? $dRes['devices'] : [];
+    } catch (Throwable $e) {
+        // ignore
+    }
     if ($tab === 'networks') {
-        try {
-            $dRes = $adminRelayCall('GET', '/admin/devices');
-            $extDevicesList = is_array($dRes['devices'] ?? null) ? $dRes['devices'] : [];
-        } catch (Throwable $e) {
-            // ignore
-        }
         foreach ($allLrGroups as $lgRow) {
             $gid = (string)($lgRow['id'] ?? '');
             if ($gid === '') continue;
@@ -509,47 +509,147 @@ if ($extBase !== '' && $relayAdminSecret !== '') {
     }
 }
 
+$poolTotal = count($extDevicesList);
+$poolOnline = 0;
+$poolGw = 0;
+$poolBlocked = 0;
+foreach ($extDevicesList as $edRow) {
+    if (!empty($edRow['blocked'])) {
+        $poolBlocked++;
+    } elseif (!empty($edRow['online'])) {
+        $poolOnline++;
+    }
+    if (!empty($edRow['is_gateway'])) {
+        $poolGw++;
+    }
+}
+$relayOnlineBadge = $relayStats !== null ? (int)($relayStats['online_devices'] ?? $poolOnline) : $poolOnline;
+
 $countUsers = (int)$pdo->query('SELECT COUNT(*) FROM users')->fetchColumn();
 $smtpCfg = ld_smtp_config($cfg);
+
+$tabMeta = [
+    'monitor' => [
+        'title' => '📡 Стан сервера Relay / LanRelay',
+        'sub' => 'Навантаження CPU/RAM/Disk, швидкість портів, активні сесії, UDP-потоки та живий статус маршрутів VRF.',
+    ],
+    'pools' => [
+        'title' => '🔢 Пул IP-адрес (100.64.0.0/10)',
+        'sub' => 'Облік віртуальних адрес, масове блокування/видалення, призначення статичних IP та додавання пристроїв у мережі.',
+    ],
+    'networks' => [
+        'title' => '🌐 Мережі LanRelay та маршрутизація VRF (усі власники)',
+        'sub' => 'Ізольовані віртуальні мережі, метрики (дистанція), маршрути FQDN/CIDR/Exit Node, WireGuard/L2TP/PPTP-клієнти та зовнішні аплинки.',
+    ],
+    'users' => [
+        'title' => '👤 Користувачі LanRelay',
+        'sub' => 'Зареєстровані облікові записи порталу lan.hostnet.space, підтвердження пошти та блокування доступу.',
+    ],
+    'settings' => [
+        'title' => '⚙ Клієнт / Сервер',
+        'sub' => 'Підключення до Go Relay-сервера, роздільний Admin-токен, завантаження клієнтів (versions.json) та SMTP.',
+    ],
+];
+$curMeta = $tabMeta[$tab];
 ?>
 <!DOCTYPE html>
 <html lang="uk">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Адмін LanRelay — <?= ld_h($siteTitle) ?></title>
+    <title><?= ld_h($curMeta['title']) ?> — <?= ld_h($siteTitle) ?></title>
     <link rel="icon" type="image/svg+xml" href="assets/lanrelay.svg">
     <link rel="icon" type="image/x-icon" href="assets/favicon.ico">
     <link rel="stylesheet" href="assets/style.css?v=<?= (int)@filemtime(__DIR__ . '/assets/style.css') ?>">
 </head>
-<body>
-<header class="topbar">
-    <div class="topbar-inner">
-        <a class="brand" href="admin.php">
-            <img src="assets/lanrelay.svg" alt="LanRelay" width="32" height="32" style="border-radius:9px;">
-            <span>LanRelay</span>
-            <span class="badge-lan">Адмін</span>
-        </a>
-        <nav class="nav-links">
-            <a class="btn btn-secondary btn-sm" href="index.php">Сайт</a>
-            <a class="btn btn-secondary btn-sm" href="https://desk.hostnet.space/admin.php" target="_blank" rel="noopener">LanDesk Адмін ↗</a>
-            <span class="badge-lan"><?= ld_h($curAdminUser) ?></span>
-            <a class="btn btn-secondary btn-sm" href="admin.php?logout=1">Вийти</a>
-        </nav>
+<body class="ub-body">
+<header class="ub-topbar">
+    <a class="ub-brand" href="admin.php">
+        <img src="assets/lanrelay.svg" alt="LanRelay" width="28" height="28" style="border-radius:7px;">
+        <span>LanRelay</span>
+        <span class="ub-brand-tag">Billing</span>
+    </a>
+    <div class="ub-topbar-right">
+        <?php if ($relayStats !== null): ?>
+            <span class="ub-status-pill ub-status-ok">● Relay v<?= ld_h((string)($relayStats['version'] ?? '?')) ?> • <?= $relayOnlineBadge ?> онл.</span>
+        <?php else: ?>
+            <span class="ub-status-pill ub-status-err">○ Relay офлайн</span>
+        <?php endif; ?>
+        <span class="ub-user-chip">👤 <?= ld_h($curAdminUser) ?></span>
+        <a class="ub-top-btn" href="index.php">Сайт</a>
+        <a class="ub-top-btn" href="https://desk.hostnet.space/admin.php" target="_blank" rel="noopener">LanDesk ↗</a>
+        <a class="ub-top-btn" href="admin.php?logout=1">Вийти</a>
     </div>
 </header>
 
-<main class="container">
-    <?php if ($flash !== ''): ?>
-        <div class="alert <?= $flashType === 'err' ? 'alert-err' : 'alert-ok' ?>"><?= ld_h($flash) ?></div>
-    <?php endif; ?>
+<div class="ub-shell">
+    <aside class="ub-sidebar">
+        <div class="ub-nav-group">Моніторинг</div>
+        <a class="ub-nav-item <?= $tab === 'monitor' ? 'active' : '' ?>" href="admin.php?tab=monitor">
+            <span class="ub-nav-label">📡 Стан сервера</span>
+            <span class="ub-badge ub-badge-ok"><?= $relayOnlineBadge ?></span>
+        </a>
 
-    <div class="admin-tabs">
-        <a class="admin-tab <?= $tab === 'monitor' ? 'active' : '' ?>" href="admin.php?tab=monitor">📡 Моніторинг</a>
-        <a class="admin-tab <?= $tab === 'networks' ? 'active' : '' ?>" href="admin.php?tab=networks">🌐 Мережі та VPN <span class="tab-badge"><?= count($allLrGroups) ?></span></a>
-        <a class="admin-tab <?= $tab === 'users' ? 'active' : '' ?>" href="admin.php?tab=users">👤 Користувачі <span class="tab-badge"><?= $countUsers ?></span></a>
-        <a class="admin-tab <?= $tab === 'settings' ? 'active' : '' ?>" href="admin.php?tab=settings">⚙ Клієнт / Сервер</a>
-    </div>
+        <div class="ub-nav-group">Мережа та IP</div>
+        <a class="ub-nav-item <?= $tab === 'pools' ? 'active' : '' ?>" href="admin.php?tab=pools">
+            <span class="ub-nav-label">🔢 Пул IP (100.64/10)</span>
+            <span class="ub-badge"><?= $poolTotal ?></span>
+        </a>
+        <a class="ub-nav-item <?= $tab === 'networks' ? 'active' : '' ?>" href="admin.php?tab=networks">
+            <span class="ub-nav-label">🌐 Мережі та VRF</span>
+            <span class="ub-badge"><?= count($allLrGroups) ?></span>
+        </a>
+
+        <div class="ub-nav-group">Абоненти</div>
+        <a class="ub-nav-item <?= $tab === 'users' ? 'active' : '' ?>" href="admin.php?tab=users">
+            <span class="ub-nav-label">👤 Користувачі</span>
+            <span class="ub-badge"><?= $countUsers ?></span>
+        </a>
+
+        <div class="ub-nav-group">Система</div>
+        <a class="ub-nav-item <?= $tab === 'settings' ? 'active' : '' ?>" href="admin.php?tab=settings">
+            <span class="ub-nav-label">⚙ Клієнт / Сервер</span>
+        </a>
+
+        <div class="ub-sidebar-foot">
+            <div>Relay API:</div>
+            <div class="mono"><?= ld_h($extBase !== '' ? $extBase : 'не задано') ?></div>
+            <div style="margin-top:6px;">Пул: <span class="mono">100.64.0.0/10</span> • UDP <span class="mono">5981</span></div>
+        </div>
+    </aside>
+
+    <main class="ub-main">
+        <div class="ub-pagehead">
+            <div>
+                <h2><?= ld_h($curMeta['title']) ?></h2>
+                <p class="ub-pagehead-sub"><?= ld_h($curMeta['sub']) ?></p>
+            </div>
+            <div class="toolbar-group">
+                <?php if ($tab === 'monitor'): ?>
+                    <form method="post" style="display:inline;margin:0;">
+                        <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
+                        <input type="hidden" name="act" value="test_relay_conn">
+                        <input type="hidden" name="return_tab" value="monitor">
+                        <button type="submit" class="btn btn-primary btn-sm">🔍 Перевірити зв'язок</button>
+                    </form>
+                    <a class="btn btn-secondary btn-sm" href="admin.php?tab=settings">⚙ Налаштувати Relay</a>
+                    <a class="btn btn-secondary btn-sm" href="admin.php?tab=monitor">↻ Оновити</a>
+                <?php elseif ($tab === 'pools'): ?>
+                    <a class="btn btn-secondary btn-sm" href="admin.php?tab=networks">🌐 Мережі та VRF</a>
+                    <a class="btn btn-secondary btn-sm" href="admin.php?tab=pools">↻ Оновити</a>
+                <?php elseif ($tab === 'networks'): ?>
+                    <a class="btn btn-secondary btn-sm" href="admin.php?tab=pools">🔢 Пул IP (<?= $poolTotal ?>)</a>
+                    <a class="btn btn-secondary btn-sm" href="admin.php?tab=monitor">📡 Стан сервера</a>
+                    <a class="btn btn-secondary btn-sm" href="admin.php?tab=networks">↻ Оновити</a>
+                <?php else: ?>
+                    <a class="btn btn-secondary btn-sm" href="admin.php?tab=<?= ld_h($tab) ?>">↻ Оновити</a>
+                <?php endif; ?>
+            </div>
+        </div>
+
+        <?php if ($flash !== ''): ?>
+            <div class="alert <?= $flashType === 'err' ? 'alert-err' : 'alert-ok' ?>"><?= ld_h($flash) ?></div>
+        <?php endif; ?>
 
     <?php if ($tab === 'monitor'): ?>
         <?php if ($lrAdminError !== ''): ?>
@@ -560,7 +660,7 @@ $smtpCfg = ld_smtp_config($cfg);
         <div class="card">
             <div class="toolbar">
                 <div>
-                    <h3 style="margin:0 0 4px;">📡 Стан сервера Relay / LanRelay</h3>
+                    <h3 style="margin:0 0 4px;">Зведення сервера</h3>
                     <div style="font-size:12.5px;color:var(--text-sec);display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
                         <span>Endpoint: <code class="mono"><?= ld_h($extBase !== '' ? $extBase : 'не задано') ?></code></span>
                         <span>•</span>
@@ -577,35 +677,18 @@ $smtpCfg = ld_smtp_config($cfg);
                     </div>
                 </div>
                 <div class="toolbar-group">
+                    <?php if (trim((string)($cfg['relay_admin_secret'] ?? '')) !== ''): ?>
+                        <span class="pill pill-online" style="font-size:11px;">🔒 Окремий Admin-токен</span>
+                    <?php else: ?>
+                        <span class="pill pill-offline" style="font-size:11px;color:#b45309;background:#fef3c7;">⚠ Спільний токен</span>
+                    <?php endif; ?>
                     <?php if ($relayStats !== null): ?>
                         <span class="pill pill-online">● Онлайн • v<?= ld_h((string)($relayStats['version'] ?? '?')) ?></span>
                     <?php else: ?>
                         <span class="pill pill-blocked">○ Недоступний</span>
                     <?php endif; ?>
-                    <form method="post" style="display:inline;margin:0;">
-                        <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
-                        <input type="hidden" name="act" value="test_relay_conn">
-                        <input type="hidden" name="return_tab" value="monitor">
-                        <button type="submit" class="btn btn-primary btn-sm">🔍 Перевірити зв'язок</button>
-                    </form>
-                    <a class="btn btn-secondary btn-sm" href="admin.php?tab=monitor">↻ Оновити</a>
                 </div>
             </div>
-            <form method="post" class="inline-panel" style="padding:8px 12px;margin:10px 0 8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-                <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
-                <input type="hidden" name="act" value="save_relay_settings">
-                <input type="hidden" name="return_tab" value="monitor">
-                <span style="font-size:12px;font-weight:600;color:var(--text-sec);">URL Relay:</span>
-                <input type="text" name="external_relay_url" class="mono" value="<?= ld_h((string)($cfg['external_relay_url'] ?? $extBase)) ?>" placeholder="https://relay.hostnet.space" style="flex:1;min-width:190px;padding:5px 9px;font-size:12.5px;">
-                <span style="font-size:12px;font-weight:600;color:var(--text-sec);">Admin-токен:</span>
-                <input type="password" name="relay_admin_secret" class="mono" value="" autocomplete="new-password" placeholder="<?= trim((string)($cfg['relay_admin_secret'] ?? '')) !== '' ? '•••••••• (налаштовано)' : 'не задано (вставте LANDESK_ADMIN_TOKEN)' ?>" style="flex:1;min-width:190px;padding:5px 9px;font-size:12.5px;">
-                <?php if (trim((string)($cfg['relay_admin_secret'] ?? '')) !== ''): ?>
-                    <span class="pill pill-online" style="font-size:11px;">🔒 Окремий</span>
-                <?php else: ?>
-                    <span class="pill pill-offline" style="font-size:11px;color:#b45309;background:#fef3c7;">⚠ Спільний</span>
-                <?php endif; ?>
-                <button type="submit" class="btn btn-secondary btn-xs" style="height:30px;">Зберегти</button>
-            </form>
             <?php if ($relayStats !== null):
                 $ldFmtBytes = static function (int $bytes): string {
                     if ($bytes >= 1099511627776) return number_format($bytes / 1099511627776, 2) . ' TB';
@@ -915,53 +998,35 @@ $smtpCfg = ld_smtp_config($cfg);
             </div>
         </div>
 
-    <?php elseif ($tab === 'networks'): ?>
+    <?php elseif ($tab === 'pools'): ?>
         <?php if ($lrAdminError !== ''): ?>
             <div class="alert alert-err"><?= ld_h($lrAdminError) ?></div>
         <?php endif; ?>
 
-        <?php if (is_array($adminVpnInfo)): ?>
-            <div class="card" style="padding:14px 18px;">
-                <div class="toolbar" style="margin-bottom:0;">
-                    <div style="font-size:13px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
-                        <strong>🔑 VPN-шлюз (WireGuard, L2TP/IPsec, PPTP):</strong>
-                        <span>Сервер: <code class="mono" style="font-weight:700;"><?= ld_h((string)($adminVpnInfo['server_host'] ?? 'relay.hostnet.space')) ?></code></span>
-                        <button type="button" class="btn btn-secondary btn-xs" data-copy="<?= ld_h((string)($adminVpnInfo['server_host'] ?? 'relay.hostnet.space')) ?>" onclick="ldCopyBtn(this)">Копія</button>
-                        <?php
-                            $aWgEn = !empty($adminVpnInfo['wg_enabled']) && !empty($adminVpnInfo['wg_public_key']);
-                            $aWgPort = (int)($adminVpnInfo['wg_port'] ?? 51820);
-                            $aWgPub = (string)($adminVpnInfo['wg_public_key'] ?? '');
-                        ?>
-                        <?php if ($aWgEn): ?>
-                            <span>· <strong>WireGuard:</strong> <code class="mono"><?= ld_h((string)($adminVpnInfo['server_host'] ?? 'relay.hostnet.space')) ?>:<?= $aWgPort ?></code></span>
-                            <span>PubKey:</span>
-                            <code class="mono" id="admVpnWgPub" data-val="<?= ld_h($aWgPub) ?>" data-shown="0"><?= ld_h(substr($aWgPub, 0, 10) . '…') ?></code>
-                            <button type="button" class="btn btn-secondary btn-xs" onclick="ldToggleSecret('admVpnWgPub', this)">Показати</button>
-                            <button type="button" class="btn btn-secondary btn-xs" data-copy="<?= ld_h($aWgPub) ?>" onclick="ldCopyBtn(this)">Копія</button>
-                        <?php endif; ?>
-                        <?php $aPsk = (string)($adminVpnInfo['l2tp_psk'] ?? ''); ?>
-                        <?php if ($aPsk !== ''): ?>
-                            <span>· IPsec PSK:</span>
-                            <code class="mono" id="admVpnPsk" data-val="<?= ld_h($aPsk) ?>" data-shown="0">••••••••••••</code>
-                            <button type="button" class="btn btn-secondary btn-xs" onclick="ldToggleSecret('admVpnPsk', this)">Показати</button>
-                            <button type="button" class="btn btn-secondary btn-xs" data-copy="<?= ld_h($aPsk) ?>" onclick="ldCopyBtn(this)">Копія</button>
-                        <?php endif; ?>
-                    </div>
-                    <div class="toolbar-group">
-                        <span class="pill <?= !empty($adminVpnInfo['vpn_bridge_active']) ? 'pill-online' : 'pill-offline' ?>">
-                            <?= !empty($adminVpnInfo['vpn_bridge_active']) ? '● Міст активний' : '○ Міст неактивний' ?>
-                        </span>
-                        <a class="btn btn-secondary btn-sm" href="admin.php?tab=monitor">📡 До моніторингу</a>
-                    </div>
-                </div>
+        <div class="grid-4" style="margin-bottom:14px;">
+            <div class="stat-card">
+                <div class="stat-label">Всього пристроїв у пулі</div>
+                <div class="stat-value"><?= $poolTotal ?></div>
             </div>
-        <?php endif; ?>
+            <div class="stat-card">
+                <div class="stat-label">Онлайн</div>
+                <div class="stat-value online"><?= $poolOnline ?></div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-label">Шлюзи (GW)</div>
+                <div class="stat-value warn"><?= $poolGw ?></div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-label">Заблоковано</div>
+                <div class="stat-value blocked"><?= $poolBlocked ?></div>
+            </div>
+        </div>
 
         <!-- Керування IP-адресами 100.64.0.0/10 -->
         <div class="card">
             <div class="toolbar">
                 <div>
-                    <h3 style="margin:0 0 4px;">🔢 Керування пулом IP-адрес (100.64.0.0/10)</h3>
+                    <h3 style="margin:0 0 4px;">Реєстр пристроїв та IP-адрес</h3>
                     <p style="margin:0;font-size:12.5px;color:var(--text-sec);">
                         Кожному пристрою присвоюється постійний IP. Можна змінити вручну (крім <code>100.64.0.0</code>, <code>100.64.0.1</code>, <code>.0</code> та <code>.255</code>) або згенерувати «↻ Авто».
                     </p>
@@ -1063,10 +1128,51 @@ $smtpCfg = ld_smtp_config($cfg);
             </div>
         </div>
 
+    <?php elseif ($tab === 'networks'): ?>
+        <?php if ($lrAdminError !== ''): ?>
+            <div class="alert alert-err"><?= ld_h($lrAdminError) ?></div>
+        <?php endif; ?>
+
+        <?php if (is_array($adminVpnInfo)): ?>
+            <div class="card" style="padding:12px 16px;">
+                <div class="toolbar" style="margin-bottom:0;">
+                    <div style="font-size:12.5px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+                        <strong>🔑 VPN-шлюз (WireGuard, L2TP/IPsec, PPTP):</strong>
+                        <span>Сервер: <code class="mono" style="font-weight:700;"><?= ld_h((string)($adminVpnInfo['server_host'] ?? 'relay.hostnet.space')) ?></code></span>
+                        <button type="button" class="btn btn-secondary btn-xs" data-copy="<?= ld_h((string)($adminVpnInfo['server_host'] ?? 'relay.hostnet.space')) ?>" onclick="ldCopyBtn(this)">Копія</button>
+                        <?php
+                            $aWgEn = !empty($adminVpnInfo['wg_enabled']) && !empty($adminVpnInfo['wg_public_key']);
+                            $aWgPort = (int)($adminVpnInfo['wg_port'] ?? 51820);
+                            $aWgPub = (string)($adminVpnInfo['wg_public_key'] ?? '');
+                        ?>
+                        <?php if ($aWgEn): ?>
+                            <span>· <strong>WireGuard:</strong> <code class="mono"><?= ld_h((string)($adminVpnInfo['server_host'] ?? 'relay.hostnet.space')) ?>:<?= $aWgPort ?></code></span>
+                            <span>PubKey:</span>
+                            <code class="mono" id="admVpnWgPub" data-val="<?= ld_h($aWgPub) ?>" data-shown="0"><?= ld_h(substr($aWgPub, 0, 10) . '…') ?></code>
+                            <button type="button" class="btn btn-secondary btn-xs" onclick="ldToggleSecret('admVpnWgPub', this)">Показати</button>
+                            <button type="button" class="btn btn-secondary btn-xs" data-copy="<?= ld_h($aWgPub) ?>" onclick="ldCopyBtn(this)">Копія</button>
+                        <?php endif; ?>
+                        <?php $aPsk = (string)($adminVpnInfo['l2tp_psk'] ?? ''); ?>
+                        <?php if ($aPsk !== ''): ?>
+                            <span>· IPsec PSK:</span>
+                            <code class="mono" id="admVpnPsk" data-val="<?= ld_h($aPsk) ?>" data-shown="0">••••••••••••</code>
+                            <button type="button" class="btn btn-secondary btn-xs" onclick="ldToggleSecret('admVpnPsk', this)">Показати</button>
+                            <button type="button" class="btn btn-secondary btn-xs" data-copy="<?= ld_h($aPsk) ?>" onclick="ldCopyBtn(this)">Копія</button>
+                        <?php endif; ?>
+                    </div>
+                    <div class="toolbar-group">
+                        <span class="pill <?= !empty($adminVpnInfo['vpn_bridge_active']) ? 'pill-online' : 'pill-offline' ?>">
+                            <?= !empty($adminVpnInfo['vpn_bridge_active']) ? '● Міст активний' : '○ Міст неактивний' ?>
+                        </span>
+                    </div>
+                </div>
+            </div>
+        <?php endif; ?>
+
         <!-- Мережі LanRelay та маршрутизація VRF (усі користувачі) -->
         <div class="card">
             <div class="toolbar">
-                <h3 style="margin:0;">🌐 Мережі LanRelay та маршрутизація VRF (усі власники)</h3>
+                <h3 style="margin:0;">Список мереж (<?= count($allLrGroups) ?>)</h3>
                 <input type="search" id="lrGroupsSearch" placeholder="Пошук мережі за назвою, власником, кодом..." style="max-width:300px;padding:6px 10px;font-size:12.5px;" oninput="ldFilterGroups('lrGroupsSearch')">
             </div>
             <form method="post" class="inline-panel" style="padding:12px 14px;display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;margin-bottom:0;">
@@ -1634,6 +1740,49 @@ $smtpCfg = ld_smtp_config($cfg);
             </div>
         </div>
     <?php elseif ($tab === 'settings'): ?>
+        <div class="card">
+            <div class="toolbar">
+                <div>
+                    <h3 style="margin:0 0 3px;">📡 Підключення до сервера Relay / LanRelay</h3>
+                    <p style="margin:0;font-size:12.5px;color:var(--text-sec);">
+                        Окремий <code>LANDESK_ADMIN_TOKEN</code> зберігається лише на сервері сайту та не потрапляє у клієнтські програми.
+                    </p>
+                </div>
+                <div class="toolbar-group">
+                    <?php if (trim((string)($cfg['relay_admin_secret'] ?? '')) !== ''): ?>
+                        <span class="pill pill-online">🔒 Окремий Admin-токен</span>
+                    <?php else: ?>
+                        <span class="pill pill-offline" style="color:#b45309;background:#fef3c7;">⚠ Спільний токен</span>
+                    <?php endif; ?>
+                    <?php if ($relayStats !== null): ?>
+                        <span class="pill pill-online">● Онлайн • v<?= ld_h((string)($relayStats['version'] ?? '?')) ?></span>
+                    <?php else: ?>
+                        <span class="pill pill-blocked">○ Недоступний</span>
+                    <?php endif; ?>
+                </div>
+            </div>
+            <form method="post" style="display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;margin:0;">
+                <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
+                <input type="hidden" name="act" value="save_relay_settings">
+                <input type="hidden" name="return_tab" value="settings">
+                <div class="form-group" style="margin:0;flex:1;min-width:220px;">
+                    <label>URL Relay</label>
+                    <input type="text" name="external_relay_url" class="mono" value="<?= ld_h((string)($cfg['external_relay_url'] ?? $extBase)) ?>" placeholder="https://relay.hostnet.space">
+                </div>
+                <div class="form-group" style="margin:0;flex:1;min-width:240px;">
+                    <label>Admin-токен (LANDESK_ADMIN_TOKEN)</label>
+                    <input type="password" name="relay_admin_secret" class="mono" value="" autocomplete="new-password" placeholder="<?= trim((string)($cfg['relay_admin_secret'] ?? '')) !== '' ? '•••••••• (налаштовано, залиште порожнім)' : 'вставте LANDESK_ADMIN_TOKEN' ?>">
+                </div>
+                <button type="submit" class="btn btn-primary btn-sm" style="height:38px;">Зберегти Relay</button>
+            </form>
+            <form method="post" style="margin:10px 0 0;">
+                <input type="hidden" name="csrf" value="<?= ld_h($csrf) ?>">
+                <input type="hidden" name="act" value="test_relay_conn">
+                <input type="hidden" name="return_tab" value="settings">
+                <button type="submit" class="btn btn-secondary btn-sm">🔍 Перевірити зв'язок з Relay</button>
+            </form>
+        </div>
+
         <div class="form-row-2" style="align-items:start;">
             <div class="card">
                 <h3 style="margin-top:0;">📦 Завантаження клієнтів (versions.json)</h3>
@@ -1678,7 +1827,8 @@ $smtpCfg = ld_smtp_config($cfg);
             </div>
         </div>
     <?php endif; ?>
-</main>
+    </main>
+</div>
 <script>
 var tokShown = false;
 function toggleTok() {
