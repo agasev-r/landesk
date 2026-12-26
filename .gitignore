@@ -15,9 +15,11 @@ dist/
 *.aab
 *.zip
 desk_hostnet_space_hestia.zip
+lan_hostnet_space_hestia.zip
 
 # Local runtime data & secrets
 data/
+lanrelay_data/
 secret.key
 *.sqlite
 *.sqlite3
@@ -36,6 +38,12 @@ web_site/storage/installed.lock
 web_site/storage/relay_queue/
 web_site/storage/captcha_used/
 web_site/storage/blocked/
+web_lanrelay/downloads/*.exe
+web_lanrelay/downloads/*.apk
+web_lanrelay/downloads/*.aab
+web_lanrelay/storage/config.php
+web_lanrelay/storage/installed.lock
+web_lanrelay/storage/captcha_used/
 
 # Android build artifacts & local SDK config
 android_app/.gradle/

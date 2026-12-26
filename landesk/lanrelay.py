@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from .config import SecretBox, get_data_dir
+from .config import SecretBox, get_lanrelay_data_dir
 from .fqdn_dns import (
     DEFAULT_BYPASS_DOMAINS,
     FqdnDnsProxy,
@@ -86,7 +86,7 @@ class PeerCrypto:
 
     @classmethod
     def load_or_create(cls, box: SecretBox, key_file: Optional[Path] = None) -> "PeerCrypto":
-        path = Path(key_file) if key_file is not None else (get_data_dir() / "lanrelay_key.enc")
+        path = Path(key_file) if key_file is not None else (get_lanrelay_data_dir() / "lanrelay_key.enc")
         if path.exists():
             try:
                 raw = box.decrypt_bytes(path.read_bytes())
@@ -842,7 +842,7 @@ class LanRelayAgent:
                 bypass_ips: List[str] = []
                 if relay_ip and not _is_lanrelay_ip(relay_ip):
                     bypass_ips.append(relay_ip)
-                for host in (self.udp_host, "desk.hostnet.space"):
+                for host in (self.udp_host, "desk.hostnet.space", "lan.hostnet.space"):
                     if not host:
                         continue
                     try:

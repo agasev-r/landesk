@@ -62,6 +62,18 @@ def get_data_dir() -> Path:
     return fallback
 
 
+def get_lanrelay_data_dir() -> Path:
+    """Возвращает отдельный каталог данных LanRelay (portable ./lanrelay_data или %LOCALAPPDATA%\\LanRelay)."""
+    portable_dir = _get_app_dir() / "lanrelay_data"
+    if _is_writable_dir(portable_dir):
+        return portable_dir
+
+    local_appdata = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    fallback = Path(local_appdata) / "LanRelay"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
 def generate_dynamic_pin() -> str:
     """Генерирует криптографически стойкий 4-значный динамический PIN-код."""
     return f"{secrets.randbelow(10000):04d}"
@@ -73,6 +85,7 @@ def generate_device_id() -> str:
 
 
 _DEVICE_ID_REG_KEY = rf"Software\{APP_NAME}"
+LANRELAY_REG_KEY = r"Software\LanRelay"
 _DEVICE_ID_REG_VAL = "DeviceID"
 
 
@@ -310,14 +323,20 @@ class AppConfig:
     def set_cloud_token(self, token: str, box: SecretBox) -> None:
         self.cloud_token_enc = box.encrypt_str(token) if token else ""
 
-    def save(self, path: Optional[Path] = None, *, sync_registry_id: bool = False) -> Path:
+    def save(
+        self,
+        path: Optional[Path] = None,
+        *,
+        sync_registry_id: bool = False,
+        registry_key: str = _DEVICE_ID_REG_KEY,
+    ) -> Path:
         target = Path(path) if path is not None else (get_data_dir() / "config.json")
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(target)
         if sync_registry_id and self.relay_room_id:
-            write_registry_device_id(self.relay_room_id)
+            write_registry_device_id(self.relay_room_id, key_path=registry_key)
         return target
 
     @classmethod
@@ -327,20 +346,22 @@ class AppConfig:
         *,
         use_registry_id: bool = False,
         use_hardware_id: Optional[bool] = None,
+        registry_key: str = _DEVICE_ID_REG_KEY,
+        hw_namespace: str = "LanDesk",
     ) -> "AppConfig":
         use_hw = use_registry_id if use_hardware_id is None else bool(use_hardware_id)
         target = Path(path) if path is not None else (get_data_dir() / "config.json")
 
         def _assign_default_id(cfg_obj: "AppConfig") -> None:
-            hw_id = derive_hardware_device_id() if use_hw else ""
+            hw_id = derive_hardware_device_id(namespace=hw_namespace) if use_hw else ""
             if hw_id:
                 cfg_obj.relay_room_id = hw_id
                 cfg_obj.id_source = "hardware"
             else:
-                reg_id = read_registry_device_id() if use_registry_id else ""
+                reg_id = read_registry_device_id(key_path=registry_key) if use_registry_id else ""
                 cfg_obj.relay_room_id = reg_id or generate_device_id()
             if use_registry_id:
-                write_registry_device_id(cfg_obj.relay_room_id)
+                write_registry_device_id(cfg_obj.relay_room_id, key_path=registry_key)
 
         if not target.exists():
             cfg = cls()
@@ -409,14 +430,14 @@ class AppConfig:
         digits = "".join(ch for ch in str(cfg.relay_room_id or "") if ch.isdigit())
         has_valid_saved = len(digits) == 9 and digits == str(cfg.relay_room_id).strip()
         if use_hw and cfg.id_source != "custom":
-            hw_id = derive_hardware_device_id()
+            hw_id = derive_hardware_device_id(namespace=hw_namespace)
             if hw_id:
                 cfg.relay_room_id = hw_id
                 cfg.id_source = "hardware"
             elif has_valid_saved:
                 cfg.relay_room_id = digits
             else:
-                reg_id = read_registry_device_id() if use_registry_id else ""
+                reg_id = read_registry_device_id(key_path=registry_key) if use_registry_id else ""
                 cfg.relay_room_id = reg_id or generate_device_id()
         elif has_valid_saved:
             cfg.relay_room_id = digits
@@ -425,5 +446,5 @@ class AppConfig:
             return cfg
 
         if use_registry_id:
-            write_registry_device_id(cfg.relay_room_id)
+            write_registry_device_id(cfg.relay_room_id, key_path=registry_key)
         return cfg

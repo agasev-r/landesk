@@ -11,7 +11,7 @@ import customtkinter as ctk
 
 from .. import __version__
 from ..assets_util import apply_window_icon
-from ..config import AppConfig, get_data_dir
+from ..config import LANRELAY_REG_KEY, AppConfig, get_data_dir, get_lanrelay_data_dir
 from ..i18n import get_language, set_language, t
 from ..installer import get_installed_exe_path, install_application, launch_elevated_install
 from ..lanrelay_service import (
@@ -59,12 +59,21 @@ class StartupInstallerDialog(ctk.CTk):
         ctk.set_appearance_mode("light")
 
         self.app_kind = app_kind if app_kind in ("landesk", "landesk_client", "lanrelay") else "landesk"
-        self._data_dir = Path(data_dir) if data_dir is not None else get_data_dir()
+        self._reg_key = LANRELAY_REG_KEY if self.app_kind == "lanrelay" else r"Software\LanDesk"
+        self._hw_ns = "LanRelay" if self.app_kind == "lanrelay" else "LanDesk"
+        default_dir = get_lanrelay_data_dir() if self.app_kind == "lanrelay" else get_data_dir()
+        self._data_dir = Path(data_dir) if data_dir is not None else default_dir
         self._config_path = Path(config_path) if config_path is not None else (self._data_dir / "config.json")
         self.config = (
             config
             if config is not None
-            else AppConfig.load(self._config_path, use_registry_id=True, use_hardware_id=True)
+            else AppConfig.load(
+                self._config_path,
+                use_registry_id=True,
+                use_hardware_id=True,
+                registry_key=self._reg_key,
+                hw_namespace=self._hw_ns,
+            )
         )
         set_language(self.config.language)
 
@@ -107,7 +116,7 @@ class StartupInstallerDialog(ctk.CTk):
 
         self.desktop_var = ctk.BooleanVar(value=True)
         self.startmenu_var = ctk.BooleanVar(value=True)
-        self.vpn_var = ctk.BooleanVar(value=True)
+        self.vpn_var = ctk.BooleanVar(value=False)
         self.rdp_svc_var = ctk.BooleanVar(value=False)
         self.skip_var = ctk.BooleanVar(value=bool(self.config.skip_startup_prompt))
 
@@ -245,17 +254,6 @@ class StartupInstallerDialog(ctk.CTk):
         self.chk_vpn = None
         self.chk_rdp_svc = None
         if self.app_kind != "lanrelay":
-            self.chk_vpn = ctk.CTkCheckBox(
-                opts_frame,
-                text="",
-                variable=self.vpn_var,
-                checkbox_width=17,
-                checkbox_height=17,
-                font=theme.font_body(11, bold=True),
-                text_color=theme.TEXT_PRIMARY,
-            )
-            self.chk_vpn.pack(anchor="w", pady=(2, 3))
-
             self.chk_rdp_svc = ctk.CTkCheckBox(
                 opts_frame,
                 text="",
@@ -265,7 +263,7 @@ class StartupInstallerDialog(ctk.CTk):
                 font=theme.font_body(11),
                 text_color=theme.TEXT_SECONDARY,
             )
-            self.chk_rdp_svc.pack(anchor="w", pady=(0, 2))
+            self.chk_rdp_svc.pack(anchor="w", pady=(2, 2))
 
         self.install_btn = ctk.CTkButton(
             install_card,
@@ -402,7 +400,7 @@ class StartupInstallerDialog(ctk.CTk):
 
         create_desktop = bool(self.desktop_var.get())
         create_startmenu = bool(self.startmenu_var.get())
-        install_vpn = bool(self.vpn_var.get()) if self.app_kind != "lanrelay" else True
+        install_vpn = (self.app_kind == "lanrelay")
         rdp_svc = bool(self.rdp_svc_var.get()) if self.app_kind != "lanrelay" else False
         src_data = self._data_dir
 
@@ -493,9 +491,18 @@ def run_startup_chooser(
     data_dir: Optional[Path] = None,
 ) -> Tuple[str, Optional[Path]]:
     """Відкриває стартовий діалог вибору запуску/встановлення та повертає (result, installed_exe)."""
-    d_dir = Path(data_dir) if data_dir is not None else get_data_dir()
+    reg_key = LANRELAY_REG_KEY if app_kind == "lanrelay" else r"Software\LanDesk"
+    hw_ns = "LanRelay" if app_kind == "lanrelay" else "LanDesk"
+    default_dir = get_lanrelay_data_dir() if app_kind == "lanrelay" else get_data_dir()
+    d_dir = Path(data_dir) if data_dir is not None else default_dir
     cfg_path = d_dir / "config.json"
-    cfg = AppConfig.load(cfg_path, use_registry_id=True, use_hardware_id=True)
+    cfg = AppConfig.load(
+        cfg_path,
+        use_registry_id=True,
+        use_hardware_id=True,
+        registry_key=reg_key,
+        hw_namespace=hw_ns,
+    )
     set_language(cfg.language)
     dlg = StartupInstallerDialog(app_kind=app_kind, config=cfg, config_path=cfg_path, data_dir=d_dir)
     dlg.mainloop()

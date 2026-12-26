@@ -14,12 +14,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional, Tuple
 
-from . import APP_NAME, SITE_URL, __version__
+from . import APP_NAME, LANRELAY_SITE_URL, SITE_URL, __version__
 from .installer import safe_replace_exe
 from .relay import _create_ssl_context
 from .wts_sessions import SERVICE_NAME, is_service_installed, is_service_running, is_user_admin
 
 VERSIONS_URL = f"{SITE_URL.rstrip('/')}/downloads/versions.json"
+LANRELAY_VERSIONS_URL = f"{LANRELAY_SITE_URL.rstrip('/')}/downloads/versions.json"
+
+
+def get_versions_url(app_key: str) -> str:
+    """Возвращает URL файла versions.json для указанного продукта."""
+    if app_key == "lanrelay":
+        return LANRELAY_VERSIONS_URL
+    return VERSIONS_URL
+
 
 _APP_TO_UNINSTALL_KEY = {
     "landesk": rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{APP_NAME}",
@@ -28,8 +37,8 @@ _APP_TO_UNINSTALL_KEY = {
 }
 
 _APP_TO_SERVICES = {
-    "landesk": (SERVICE_NAME, "LanRelayService"),
-    "landesk_client": (SERVICE_NAME, "LanRelayService"),
+    "landesk": (SERVICE_NAME,),
+    "landesk_client": (SERVICE_NAME,),
     "lanrelay": ("LanRelayService",),
 }
 
@@ -82,11 +91,11 @@ def is_newer_version(remote: str, current: str) -> bool:
 def check_for_update(
     app_key: str,
     current_version: str = __version__,
-    versions_url: str = VERSIONS_URL,
+    versions_url: Optional[str] = None,
     timeout: float = 6.0,
 ) -> Optional[UpdateInfo]:
     """Загружает versions.json и возвращает UpdateInfo, если доступна более новая версия."""
-    url = (versions_url or VERSIONS_URL).strip()
+    url = (versions_url if versions_url is not None else get_versions_url(app_key)).strip()
     if not url:
         return None
     req = urllib.request.Request(

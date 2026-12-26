@@ -141,15 +141,6 @@ class InstallDialog(ctk.CTkToplevel):
             text_color=theme.TEXT_PRIMARY,
         ).pack(anchor="w", padx=20, pady=4)
 
-        self.vpn_var = ctk.BooleanVar(value=True)
-        ctk.CTkCheckBox(
-            card,
-            text=t("startup_chk_vpn"),
-            variable=self.vpn_var,
-            font=theme.font_body(11, bold=True),
-            text_color=theme.TEXT_PRIMARY,
-        ).pack(anchor="w", padx=20, pady=4)
-
         btn_row = ctk.CTkFrame(card, fg_color="transparent")
         btn_row.pack(fill="x", side="bottom", padx=20, pady=(12, 16))
 
@@ -203,9 +194,6 @@ class InstallDialog(ctk.CTkToplevel):
         create_desktop = bool(self.desktop_var.get())
         create_startmenu = bool(self.startmenu_var.get())
         enable_autostart = bool(self.autostart_var.get())
-        install_vpn = bool(self.vpn_var.get())
-        if install_vpn and scope == "user":
-            scope = "all_users"
         src_data = get_data_dir()
 
         if scope in ("all_users", "service") and not is_user_admin():
@@ -216,7 +204,7 @@ class InstallDialog(ctk.CTkToplevel):
                     create_start_menu=create_startmenu,
                     enable_autostart=enable_autostart,
                     autostart_mode=self._autostart_mode,
-                    install_vpn=install_vpn,
+                    install_vpn=False,
                     source_data_dir=src_data,
                 )
                 if launched:
@@ -235,7 +223,7 @@ class InstallDialog(ctk.CTkToplevel):
                 autostart_mode=self._autostart_mode,
                 scope=scope,
                 install_service=(scope == "service"),
-                install_vpn=install_vpn,
+                install_vpn=False,
                 source_data_dir=src_data,
             )
         except Exception as exc:
@@ -252,18 +240,6 @@ class InstallDialog(ctk.CTkToplevel):
     def _do_uninstall(self) -> None:
         if not messagebox.askyesno(t("install_title"), t("uninstall_ask"), parent=self):
             return
-        try:
-            agent = getattr(self.master, "lanrelay_agent", None)
-            if agent is not None:
-                agent.stop()
-        except Exception:
-            pass
-        try:
-            from ..lanrelay_service import stop_lanrelay_service_tunnel
-
-            stop_lanrelay_service_tunnel(wait_sec=2.0)
-        except Exception:
-            pass
         uninstall_application()
         if self._on_changed:
             try:

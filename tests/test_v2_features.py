@@ -45,8 +45,8 @@ def _http_req(url: str, token: str, method: str = "GET", body: bytes | None = No
         return exc.code, exc.read()
 
 
-def test_version_is_2_1_0():
-    assert __version__ == "2.1.0"
+def test_version_is_2_3_0():
+    assert __version__ == "2.3.0"
 
 
 def test_migrate_portable_data_preserves_id_and_contacts(tmp_path: Path):
@@ -2115,45 +2115,12 @@ def test_lanrelay_web_cabinet_groups_and_vrf_e2e(tmp_path: Path):
         op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
         html = _web_post(op, {"act": "login", "login": "netadmin", "password": "NetPass123"})
         assert "admin.php" not in html
-        assert "tab=lanrelay" in html
-        csrf = re.search(r'name="csrf"\s+value="([^"]+)"', html).group(1)
-
-        # Create group
-        html = _web_post(op, {"csrf": csrf, "act": "lr_create_group", "name": "Kyiv-LAN", "mode": "mesh"})
-        assert "Kyiv-LAN" in html
-        assert "LD-ABCD-1234" in html
-        assert "100.64.20.1" in html
-        assert "*.hostnet.space" in html
-        assert "GW-PC" in html
-        # No backend jargon leaked
-        for forbidden in ("hestiacp", "x-relay-token", "relay.php", "admin.php"):
-            assert forbidden not in html.lower()
-
-        # Regenerate join code
-        html = _web_post(op, {"csrf": csrf, "act": "lr_regen_code", "group_id": "grp1"})
-        assert "LD-WXYZ-9876" in html
-
-        # Add VRF domain route
-        html = _web_post(
-            op,
-            {
-                "csrf": csrf,
-                "act": "lr_save_routes",
-                "group_id": "grp1",
-                "route_op": "add",
-                "routes_json": "[]",
-                "new_kind": "domain",
-                "new_target": "erp.company.ua",
-                "new_primary": "111222333",
-                "new_backup": "444555666",
-            },
-        )
-        assert "erp.company.ua" in html
-        assert len(groups_state["grp1"]["routes"]) == 1
-
-        # Delete group
-        html = _web_post(op, {"csrf": csrf, "act": "lr_delete_group", "group_id": "grp1"})
-        assert "grp1" not in groups_state
+        assert "tab=lanrelay" not in html
+        assert "https://lan.hostnet.space/account.php" in html
+        # Confirm standalone web_lanrelay/account.php carries full LanRelay cabinet UI
+        lr_acc_src = (Path(__file__).resolve().parent.parent / "web_lanrelay" / "account.php").read_text(encoding="utf-8")
+        for token in ("tab=networks", "lr_create_group", "lr_regen_code", "lr_save_routes", "lr_delete_group", "*.hostnet.space"):
+            assert token in lr_acc_src
     finally:
         proc.terminate()
         try:
@@ -2165,49 +2132,38 @@ def test_lanrelay_web_cabinet_groups_and_vrf_e2e(tmp_path: Path):
         mock_thread.join(timeout=1.5)
 
 
+def test_lanrelay_web_cabinet_moved_to_standalone_site():
+    """Перевіряє, що LanRelay-кабінет перенесено в окремий web_lanrelay/account.php, а web_site/account.php чистий."""
+    repo_root = Path(__file__).resolve().parent.parent
+    lr_acc = (repo_root / "web_lanrelay" / "account.php").read_text(encoding="utf-8")
+    ld_acc = (WEB_SITE_DIR / "account.php").read_text(encoding="utf-8")
+    assert "tab=lanrelay" not in ld_acc
+    assert "lr_create_group" not in ld_acc
+    assert "https://lan.hostnet.space/account.php" in ld_acc
+    for token in ("tab=networks", "lr_create_group", "lr_regen_code", "lr_save_routes", "lr_delete_group", "*.hostnet.space"):
+        assert token in lr_acc
+
+
 def test_lanrelay_dialog_headless_smoke(tmp_path: Path):
-    """Smoke-тест діалогу LanRelayDialog, IP на головному вікні, трею та кнопки 🌐 в Admin і Client-Only режимах."""
+    """Smoke-тест: LanDesk MainWindow більше не містить LanRelay, а LanRelayWindow працює окремо."""
     from landesk.lanrelay import LanRelaySnapshot
-    from landesk.ui.lanrelay_dialog import LanRelayDialog
     from landesk.ui.main_window import MainWindow
-    from landesk.ui.tray_popup import TrayHoverPopup
 
     for client_only in (False, True):
         win = MainWindow(
-            data_dir=tmp_path / f"lr_ui_{int(client_only)}",
+            data_dir=tmp_path / f"ld_pure_{int(client_only)}",
             enable_tray=False,
             port_override=0,
             client_only=client_only,
         )
         try:
             win.withdraw()
-            assert win.lanrelay_btn is not None
-            assert hasattr(win, "lanrelay_ip_label")
-            fake_snap = LanRelaySnapshot(
-                virtual_ip="100.64.55.77",
-                tunnel_state="stopped",
-                groups=[{"id": "g1", "name": "Office", "mode": "mesh"}],
-                peers=[{"device_id": "111222333", "hostname": "PC-1", "virtual_ip": "100.64.55.88", "online": True, "is_gateway": True, "group_ids": ["g1"]}],
-                vrf_routes=[{"kind": "domain", "target": "erp.company.ua", "primary_ip": "100.64.55.88"}],
-                bypass_domains=["*.hostnet.space"],
-            )
-            win.lanrelay_agent.refresh_now = lambda: fake_snap
-            win.lanrelay_agent.snapshot = lambda: fake_snap
-            win._on_lanrelay_updated(fake_snap)
-            assert win.lanrelay_ip_label.cget("text") == "100.64.55.77"
-
-            popup = TrayHoverPopup(win)
-            popup.refresh()
-            assert popup.lanrelay_ip_val_lbl.cget("text") == "100.64.55.77"
-            popup.destroy()
-
-            dlg = LanRelayDialog(win)
-            dlg.render_snapshot(fake_snap)
-            win.update()
-            assert "100.64.55.77" in dlg.ip_lbl.cget("text")
-            dlg.destroy()
+            assert not hasattr(win, "lanrelay_agent")
+            assert not hasattr(win, "lanrelay_btn")
+            assert not hasattr(win, "lanrelay_ip_label")
         finally:
             win.quit_app()
+            win.update_idletasks()
 
 
 def test_admin_panel_lanrelay_ip_networks_and_vrf_e2e(tmp_path: Path):
@@ -2453,9 +2409,10 @@ def test_admin_panel_lanrelay_ip_networks_and_vrf_e2e(tmp_path: Path):
             except Exception:
                 time.sleep(0.1)
 
-        # Login to admin.php and verify LanRelay IP column on devices tab
+        # Login to pure LanDesk admin.php (no tab=lanrelay; links to lan.hostnet.space)
         html = _post(op, {"login": "1", "username": "admin", "password": "AdminPass!1"})
-        assert "tab=lanrelay" in html
+        assert "tab=lanrelay" not in html
+        assert "https://lan.hostnet.space/admin.php" in html
         assert "LanRelay IP" in html
         assert "100.64.10.5" in html
         csrf = re.search(r'name="csrf"\s+value="([^"]+)"', html).group(1)
@@ -2469,46 +2426,19 @@ def test_admin_panel_lanrelay_ip_networks_and_vrf_e2e(tmp_path: Path):
         assert "ACL drop: 3" in mon_html
         assert "Топ трафіку пристроїв" in mon_html
 
-        # Open LanRelay tab & verify IP pool
-        lr_html = _get(op, f"{adm_url}?tab=lanrelay")
-        assert "SRV-CORE" in lr_html
-        assert "100.64.10.5" in lr_html
+        # Verify pure LanDesk admin.php removed LanRelay actions and links to lan.hostnet.space
+        assert "admin_lr_set_ip" not in mon_html
+        assert "https://lan.hostnet.space/admin.php" in mon_html
 
-        # Manual IP reassignment
-        lr_html = _post(op, {"csrf": csrf, "act": "admin_lr_set_ip", "device_id": "111222333", "virtual_ip": "100.64.88.99"})
-        assert "100.64.88.99" in lr_html
-        assert devices_state["111222333"]["virtual_ip"] == "100.64.88.99"
-
-        # Auto IP reassignment
-        lr_html = _post(op, {"csrf": csrf, "act": "admin_lr_set_ip", "device_id": "111222333", "virtual_ip": "auto"})
-        assert "100.64.99.77" in lr_html
-
-        # Create network, add device by ID, add VRF route
-        lr_html = _post(op, {"csrf": csrf, "act": "admin_lr_create_group", "name": "Corp-Mesh", "owner": "admin", "mode": "mesh"})
-        assert "Corp-Mesh" in lr_html and "LD-ADM1-2233" in lr_html
-        lr_html = _post(op, {"csrf": csrf, "act": "admin_lr_join_device", "device_id": "111222333", "join_code": "LD-ADM1-2233", "role": "admin"})
-        assert "SRV-CORE" in lr_html
-        lr_html = _post(
-            op,
-            {
-                "csrf": csrf,
-                "act": "admin_lr_save_routes",
-                "group_id": "admingrp1",
-                "route_op": "add",
-                "routes_json": "[]",
-                "new_kind": "subnet",
-                "new_target": "192.168.50.0/24",
-                "new_primary": "111222333",
-                "new_backup": "",
-            },
-        )
-        assert "192.168.50.0/24" in lr_html
-
-        # Inline Relay connection test & URL save from tab=lanrelay
-        test_html = _post(op, {"csrf": csrf, "act": "test_relay_conn", "return_tab": "lanrelay"})
+        # Inline Relay connection test & URL save from tab=monitor
+        test_html = _post(op, {"csrf": csrf, "act": "test_relay_conn", "return_tab": "monitor"})
         assert "Зв&#039;язок з Relay ОК" in test_html or "Зв'язок з Relay ОК" in test_html
 
-        # Bulk device actions: block, unblock, regen_ip, kick, delete (syncs to Go /admin/delete)
+        # Standalone web_lanrelay/admin.php holds all LanRelay IP/network/VRF/bulk management
+        lr_adm_src = (Path(__file__).resolve().parent.parent / "web_lanrelay" / "admin.php").read_text(encoding="utf-8")
+        for tok in ("admin_lr_set_ip", "admin_lr_create_group", "admin_lr_join_device", "admin_lr_save_routes", "bulk_lr_devices", "bulk_lr_kick"):
+            assert tok in lr_adm_src
+        # Bulk device actions on pure LanDesk devices tab: block, unblock, delete (syncs to Go /admin/delete)
         devices_state["222333444"] = {
             "device_id": "222333444",
             "virtual_ip": "100.64.10.9",
@@ -2527,14 +2457,6 @@ def test_admin_panel_lanrelay_ip_networks_and_vrf_e2e(tmp_path: Path):
         unblk_html = _post(op, {"csrf": csrf, "act": "bulk_devices", "bulk_op": "unblock", "ids[]": "222333444"})
         assert "Розблоковано пристроїв: 1" in unblk_html
         assert devices_state["222333444"]["blocked"] is False
-
-        regen_html = _post(op, {"csrf": csrf, "act": "bulk_lr_devices", "bulk_op": "regen_ip", "ids[]": "222333444"})
-        assert "100.64.99.77" in regen_html or "Призначено нові випадкові IP" in regen_html
-        assert devices_state["222333444"]["virtual_ip"] == "100.64.99.77"
-
-        kick_html = _post(op, {"csrf": csrf, "act": "bulk_lr_kick", "group_id": "admingrp1", "ids[]": "111222333"})
-        assert "Прибрано учасників з мережі: 1" in kick_html
-        assert len(groups_state["admingrp1"]["members_info"]) == 0
 
         del_html = _post(op, {"csrf": csrf, "act": "bulk_devices", "bulk_op": "delete", "ids[]": "222333444"})
         assert "Видалено пристроїв" in del_html
@@ -2907,12 +2829,12 @@ def test_userspace_gateway_nat_udp_and_tcp(tmp_path: Path):
     svc_dir = tmp_path / "svc_data"
     src_dir.mkdir()
     src_box = SecretBox(src_dir / "secret.key")
-    cfg = AppConfig(relay_room_id="679587108", lanrelay_is_gateway=True, lanrelay_fw_default_in="deny")
+    cfg = AppConfig(relay_room_id="679587108", id_source="custom", lanrelay_is_gateway=True, lanrelay_fw_default_in="deny")
     cfg.save(src_dir / "config.json")
     orig_crypto = PeerCrypto.load_or_create(src_box, key_file=src_dir / "lanrelay_key.enc")
 
     sync_user_config_to_service_dir(source_data_dir=src_dir, service_data_dir=svc_dir)
-    svc_cfg = AppConfig.load(svc_dir / "config.json")
+    svc_cfg = AppConfig.load(svc_dir / "config.json", use_hardware_id=False)
     svc_box = SecretBox(svc_dir / "secret.key", machine_scope=True)
     svc_crypto = PeerCrypto.load_or_create(svc_box, key_file=svc_dir / "lanrelay_key.enc")
     assert svc_cfg.relay_room_id == "679587108"
@@ -3006,7 +2928,7 @@ def test_startup_installer_dialog_smoke(tmp_path):
                 assert dlg.chk_vpn is None
                 assert dlg.chk_rdp_svc is None
             else:
-                assert dlg.chk_vpn is not None
+                assert dlg.chk_vpn is None
                 assert dlg.chk_rdp_svc is not None
 
             # Language toggle switches live and persists
@@ -3835,16 +3757,16 @@ def test_admin_split_tabs_search_and_vpn_clients_ui(tmp_path: Path):
     mock_th.start()
 
     site = tmp_path / "site_split"
-    shutil.copytree(WEB_SITE_DIR, site)
+    shutil.copytree(Path(__file__).resolve().parent.parent / "web_lanrelay", site)
     storage = site / "storage"
     storage.mkdir(exist_ok=True)
-    db_file = storage / "landesk.sqlite"
+    db_file = storage / "lanrelay.sqlite"
     adm_hash = subprocess.check_output(["php", "-r", "echo password_hash('AdminPass123', PASSWORD_DEFAULT);"], text=True).strip()
     (storage / "config.php").write_text(
         "<?php\n"
         "if (!defined('LANDESK_APP')) exit;\n"
         "return [\n"
-        "  'site_title' => 'desk.hostnet.space',\n"
+        "  'site_title' => 'lan.hostnet.space',\n"
         "  'db_driver' => 'sqlite',\n"
         f"  'sqlite_path' => {json.dumps(str(db_file))},\n"
         "  'admin_user' => 'admin',\n"
@@ -3852,7 +3774,6 @@ def test_admin_split_tabs_search_and_vpn_clients_ui(tmp_path: Path):
         "  'relay_secret' => 'client-tok-only',\n"
         f"  'relay_admin_secret' => {json.dumps(adm_tok)},\n"
         f"  'external_relay_url' => 'http://127.0.0.1:{mock_port}',\n"
-        f"  'relay_storage' => {json.dumps(str(storage / 'relay_queue'))},\n"
         "];\n",
         encoding="utf-8",
     )
@@ -3888,8 +3809,8 @@ def test_admin_split_tabs_search_and_vpn_clients_ui(tmp_path: Path):
         assert 'id="lrPoolTable"' not in mon_html
         assert adm_tok not in mon_html
 
-        # LanRelay tab has IP pool (exactly once), network search, distance, VPN client table, NO live card
-        lr_html = op.open(f"{adm_url}?tab=lanrelay", timeout=5.0).read().decode("utf-8")
+        # Networks tab has IP pool (exactly once), network search, distance, VPN client table, NO live card
+        lr_html = op.open(f"{adm_url}?tab=networks", timeout=5.0).read().decode("utf-8")
         assert lr_html.count('id="lrPoolTable"') == 1
         assert "lrPoolSearch" in lr_html
         assert "lrGroupsSearch" in lr_html
@@ -3898,13 +3819,12 @@ def test_admin_split_tabs_search_and_vpn_clients_ui(tmp_path: Path):
         assert "100.64.2.50" in lr_html
         assert 'id="lrLiveCard"' not in lr_html
 
-        # Users & Admins tabs have live search inputs
-        assert "usersSearch" in op.open(f"{adm_url}?tab=users", timeout=5.0).read().decode("utf-8")
-        assert "adminsSearch" in op.open(f"{adm_url}?tab=admins", timeout=5.0).read().decode("utf-8")
+        # Users tab renders on lan.hostnet.space admin
+        assert "roman" in op.open(f"{adm_url}?tab=users", timeout=5.0).read().decode("utf-8")
 
         # User account.php shows distance & VPN clients and can add a new VPN client
         op.open(urllib.request.Request(acc_url, data=urllib.parse.urlencode({"act": "login", "login": "roman", "password": "Pass1234"}).encode("utf-8"), method="POST"), timeout=5.0).read()
-        acc_html = op.open(f"{acc_url}?tab=lanrelay", timeout=5.0).read().decode("utf-8")
+        acc_html = op.open(f"{acc_url}?tab=networks", timeout=5.0).read().decode("utf-8")
         assert "D:15" in acc_html
         assert "MikroTik-HQ" in acc_html
         assert "relay.hostnet.space" in acc_html
@@ -4037,8 +3957,7 @@ def test_uninstall_stops_both_services_and_cleans_lanrelay_artifacts(monkeypatch
 
     installer.uninstall_application()
     assert ("svc", "LanDeskService") in calls
-    assert ("svc", "LanRelayService") in calls
-    assert ("cleanup", "") in calls
+    assert ("svc", "LanRelayService") not in calls
     assert ("rmdir", str(tmp_path / "a_ld")) in calls
 
     calls.clear()
@@ -4051,12 +3970,13 @@ def test_uninstall_stops_both_services_and_cleans_lanrelay_artifacts(monkeypatch
 
 @pytest.mark.skipif(shutil.which("php") is None, reason="PHP CLI не установлен")
 def test_index_php_displays_versions_from_versions_json(tmp_path: Path):
-    """Перевіряє, що головна сторінка index.php підтягує версії з downloads/versions.json."""
+    """Перевіряє, що desk.hostnet.space показує лише LanDesk, а lan.hostnet.space — лише LanRelay."""
+    repo_root = Path(__file__).resolve().parent.parent
     site = tmp_path / "site_ver"
     shutil.copytree(WEB_SITE_DIR, site)
     dl = site / "downloads"
     dl.mkdir(exist_ok=True)
-    for fn in ("LanDesk.exe", "LanDeskClient.exe", "LanRelay.exe", "LanDesk.apk", "LanRelay.apk"):
+    for fn in ("LanDesk.exe", "LanDeskClient.exe", "LanDesk.apk"):
         (dl / fn).write_bytes(b"X" * 1024)
     (dl / "versions.json").write_text(
         json.dumps({
@@ -4064,16 +3984,55 @@ def test_index_php_displays_versions_from_versions_json(tmp_path: Path):
             "apps": {
                 "landesk": {"version": "2.9.1", "file": "LanDesk.exe"},
                 "landesk_client": {"version": "2.9.0", "file": "LanDeskClient.exe"},
-                "lanrelay": {"version": "2.8.5", "file": "LanRelay.exe"},
                 "landesk_apk": {"version": "2.4.0", "file": "LanDesk.apk"},
-                "lanrelay_apk": {"version": "2.8.5", "file": "LanRelay.apk"},
             },
         }),
         encoding="utf-8",
     )
     out = subprocess.check_output(["php", str(site / "index.php")], text=True, encoding="utf-8", errors="replace")
-    for want in ("v2.9.1", "v2.9.0", "v2.8.5", "v2.4.0"):
-        assert want in out, f"Missing {want} in index.php output"
+    for want in ("v2.9.1", "v2.9.0", "v2.4.0"):
+        assert want in out, f"Missing {want} in desk index.php"
+    assert "downloads/LanRelay.exe" not in out
+
+    lr_site = tmp_path / "lr_site_ver"
+    shutil.copytree(repo_root / "web_lanrelay", lr_site)
+    lr_dl = lr_site / "downloads"
+    lr_dl.mkdir(exist_ok=True)
+    for fn in ("LanRelay.exe", "LanRelay.apk"):
+        (lr_dl / fn).write_bytes(b"Y" * 1024)
+    (lr_dl / "versions.json").write_text(
+        json.dumps({
+            "latest_version": "2.8.5",
+            "apps": {
+                "lanrelay": {"version": "2.8.5", "file": "LanRelay.exe"},
+                "lanrelay_apk": {"version": "2.8.4", "file": "LanRelay.apk"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    lr_out = subprocess.check_output(["php", str(lr_site / "index.php")], text=True, encoding="utf-8", errors="replace")
+    assert "v2.8.5" in lr_out and "v2.8.4" in lr_out
+    assert "downloads/LanRelay.exe" in lr_out
+
+
+def test_product_split_isolation(tmp_path: Path):
+    """Перевіряє розділення ID, каталогів даних, каналів оновлення та сайтів LanDesk vs LanRelay."""
+    from landesk.config import LANRELAY_REG_KEY, get_data_dir, get_lanrelay_data_dir
+    from landesk.hardware_id import derive_hardware_device_id
+    from landesk.updater import get_versions_url
+
+    fp = "DISK:TEST-SERIAL-2026"
+    ld_id = derive_hardware_device_id(fp, namespace="LanDesk")
+    lr_id = derive_hardware_device_id(fp, namespace="LanRelay")
+    assert len(ld_id) == 9 and len(lr_id) == 9
+    assert ld_id != lr_id
+    assert get_data_dir() != get_lanrelay_data_dir()
+    assert get_versions_url("landesk") == "https://desk.hostnet.space/downloads/versions.json"
+    assert get_versions_url("lanrelay") == "https://lan.hostnet.space/downloads/versions.json"
+
+    cfg_ld = AppConfig.load(tmp_path / "ld.json", use_hardware_id=True, hw_namespace="LanDesk")
+    cfg_lr = AppConfig.load(tmp_path / "lr.json", use_hardware_id=True, registry_key=LANRELAY_REG_KEY, hw_namespace="LanRelay")
+    assert cfg_ld.relay_room_id != cfg_lr.relay_room_id
 
 
 def test_stop_lanrelay_service_tunnel_waits_for_stopped(monkeypatch):
@@ -4119,7 +4078,7 @@ def test_quit_app_stops_service_tunnel_and_lanrelay_close_quits(monkeypatch, tmp
     assert "lr_agent" in closed and "lr_destroy" in closed
     assert ("lanrelay", 2.5) in svc_stops
 
-    # LanDesk MainWindow.quit_app має викликати stop_lanrelay_service_tunnel
+    # LanDesk MainWindow.quit_app більше не зупиняє службу LanRelayService
     mw_closed = []
     dummy_mw = SimpleNamespace(
         _quitting=False,
@@ -4127,15 +4086,14 @@ def test_quit_app_stops_service_tunnel_and_lanrelay_close_quits(monkeypatch, tmp
         _hide_tray_popup=lambda: None,
         _tray_popup=None,
         _active_viewers=[],
-        lanrelay_agent=SimpleNamespace(stop=lambda: mw_closed.append("lr_agent")),
         server=SimpleNamespace(stop=lambda: mw_closed.append("server")),
         contacts=SimpleNamespace(close=lambda: mw_closed.append("contacts")),
         _tray_icon=None,
         destroy=lambda: mw_closed.append("mw_destroy"),
     )
     main_window.MainWindow.quit_app(dummy_mw)
-    assert "lr_agent" in mw_closed and "mw_destroy" in mw_closed
-    assert ("main", 2.5) in svc_stops
+    assert "relay" in mw_closed and "mw_destroy" in mw_closed
+    assert ("main", 2.5) not in svc_stops
 
     # cleanup_lanrelay_artifacts має вимикати обидва імена адаптера ("LanDesk LanRelay" і "LanRelay")
     netsh_cmds = []
@@ -4150,7 +4108,7 @@ def test_quit_app_stops_service_tunnel_and_lanrelay_close_quits(monkeypatch, tmp
 
 def test_account_php_has_wireguard_ui_and_mikrotik_export():
     """Перевіряє, що account.php містить WireGuard протокол, завантаження .conf і команди MikroTik."""
-    src = (WEB_SITE_DIR / "account.php").read_text(encoding="utf-8")
+    src = (Path(__file__).resolve().parent.parent / "web_lanrelay" / "account.php").read_text(encoding="utf-8")
     assert "in_array($vProto, ['wireguard', 'l2tp', 'pptp', 'both'], true)" in src
     assert 'value="wireguard"' in src
     assert "ldDownloadConf" in src

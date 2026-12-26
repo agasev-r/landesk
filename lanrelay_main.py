@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from landesk.capture import enable_dpi_awareness
-from landesk.config import AppConfig, get_data_dir
+from landesk.config import LANRELAY_REG_KEY, AppConfig, get_lanrelay_data_dir
 from landesk.lanrelay_service import (
     install_lanrelay_application,
     install_vpn_service_from_current_exe,
@@ -102,7 +102,14 @@ def main() -> int:
 
     from landesk.ui.startup_dialog import run_startup_chooser, should_show_startup_prompt
 
-    cfg = AppConfig.load(get_data_dir() / "config.json", use_registry_id=True, use_hardware_id=True)
+    lr_data_dir = get_lanrelay_data_dir()
+    cfg = AppConfig.load(
+        lr_data_dir / "config.json",
+        use_registry_id=True,
+        use_hardware_id=True,
+        registry_key=LANRELAY_REG_KEY,
+        hw_namespace="LanRelay",
+    )
     if should_show_startup_prompt(
         cfg,
         is_installed_dir=is_lanrelay_running_from_install_dir(),
@@ -110,7 +117,7 @@ def main() -> int:
         no_prompt_flag=args.no_startup_prompt,
         force_prompt_flag=args.startup_prompt,
     ):
-        choice, installed_exe = run_startup_chooser("lanrelay")
+        choice, installed_exe = run_startup_chooser("lanrelay", data_dir=lr_data_dir)
         if choice == "exit":
             guard.release()
             return 0

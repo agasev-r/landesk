@@ -1,0 +1,24 @@
+{
+  "latest_version": "2.3.0",
+  "updated_at": "2026-12-26T09:09:27Z",
+  "apps": {
+    "lanrelay": {
+      "version": "2.3.0",
+      "file": "LanRelay.exe",
+      "url": "https://lan.hostnet.space/downloads/LanRelay.exe",
+      "sha256": "90f13c8f389851b412cdc334cee9e07f4b64defc046162b8a0c7a4af05f62a30",
+      "size": 25890976,
+      "changelog_uk": "Окремий продукт LanRelay (lan.hostnet.space) із власним 9-значним ID, каталогом даних та каналом оновлень.",
+      "changelog_en": "Standalone LanRelay product (lan.hostnet.space) with its own 9-digit hardware ID, data directory, and auto-update feed."
+    },
+    "lanrelay_apk": {
+      "version": "2.3.0",
+      "file": "LanRelay.apk",
+      "url": "https://lan.hostnet.space/downloads/LanRelay.apk",
+      "sha256": "a8ea789bb9782d14d7d34b56ec71f0946c3adc85ea8164c07b189f327b8adb35",
+      "size": 1998914,
+      "changelog_uk": "Окремий додаток для Android, підключений до порталу lan.hostnet.space.",
+      "changelog_en": "Standalone Android app updated for lan.hostnet.space portal."
+    }
+  }
+}

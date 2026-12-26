@@ -15,7 +15,7 @@ import customtkinter as ctk
 from .. import DEFAULT_RELAY_URL, __version__
 from ..assets_util import apply_window_icon, load_tray_icon
 from ..autostart import is_autostart_enabled, set_autostart
-from ..config import AppConfig, SecretBox, get_data_dir
+from ..config import LANRELAY_REG_KEY, AppConfig, SecretBox, get_lanrelay_data_dir
 from ..i18n import get_language, set_language, t
 from ..lanrelay import LanRelayAgent, LanRelayError, LanRelaySnapshot
 from ..lanrelay_fw import LanRelayFirewall
@@ -162,12 +162,18 @@ class LanRelayWindow(ctk.CTk):
     ) -> None:
         super().__init__()
         ctk.set_appearance_mode("light")
-        self._data_dir = Path(data_dir) if data_dir is not None else get_data_dir()
+        self._data_dir = Path(data_dir) if data_dir is not None else get_lanrelay_data_dir()
         self._data_dir.mkdir(parents=True, exist_ok=True)
         self.secret_box = SecretBox(self._data_dir / "secret.key")
         self._config_path = self._data_dir / "config.json"
-        self.config = AppConfig.load(self._config_path, use_registry_id=True, use_hardware_id=True)
-        self.config.save(self._config_path, sync_registry_id=True)
+        self.config = AppConfig.load(
+            self._config_path,
+            use_registry_id=True,
+            use_hardware_id=True,
+            registry_key=LANRELAY_REG_KEY,
+            hw_namespace="LanRelay",
+        )
+        self.config.save(self._config_path, sync_registry_id=True, registry_key=LANRELAY_REG_KEY)
         set_language(self.config.language)
 
         self._ui_queue: "queue.Queue[Callable[[], None]]" = queue.Queue()
@@ -196,6 +202,7 @@ class LanRelayWindow(ctk.CTk):
             firewall=fw,
             exit_mode=self.config.lanrelay_exit_mode,
             local_routes=self.config.lanrelay_local_routes,
+            key_file=self._data_dir / "lanrelay_key.enc",
             delegate_to_service=True,
             on_update=lambda s: self._enqueue_ui(lambda sn=s: self._render_snapshot(sn)),
         )
@@ -335,7 +342,7 @@ class LanRelayWindow(ctk.CTk):
             height=28,
             **theme.secondary_btn_style(),
             font=theme.font_body(12),
-            command=lambda: AboutDialog(self),
+            command=lambda: AboutDialog(self, app_key="lanrelay", icon_name="lanrelay"),
         ).pack(side="left", padx=(0, 4))
         if self._enable_tray:
             ctk.CTkButton(

@@ -16,7 +16,7 @@ import java.util.Locale
 
 object RelayConfig {
     const val APP_NAME = "LanRelay"
-    const val APP_VERSION = "2.1.0-android"
+    const val APP_VERSION = "2.3.0-android"
     const val RELAY_BASE_URL = "https://relay.hostnet.space"
     const val UDP_HOST = "relay.hostnet.space"
     const val UDP_PORT = 5981

@@ -2,7 +2,7 @@
 from PyInstaller.utils.hooks import collect_data_files
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('assets', 'assets')]
+datas = [('assets/landesk.ico', 'assets'), ('assets/landesk.png', 'assets')]
 binaries = []
 hiddenimports = ['pystray._win32']
 datas += collect_data_files('certifi')
@@ -19,7 +19,15 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=[
+        'landesk.lanrelay',
+        'landesk.lanrelay_tun',
+        'landesk.lanrelay_fw',
+        'landesk.lanrelay_service',
+        'landesk.ui.lanrelay_app',
+        'landesk.ui.lanrelay_dashboard',
+        'landesk.ui.lanrelay_dialog',
+    ],
     noarchive=False,
     optimize=0,
 )

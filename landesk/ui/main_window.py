@@ -46,12 +46,9 @@ from ..wts_sessions import is_service_running
 from .contact_dialog import ContactDialog
 from .groups_dialog import GroupsDialog
 from .install_dialog import InstallDialog
-from .lanrelay_dialog import LanRelayDialog
 from .tray_popup import TrayHoverPopup
 from .password_dialog import PasswordDialog
 from .viewer_window import ViewerWindow
-from ..lanrelay import LanRelayAgent
-from ..lanrelay_fw import LanRelayFirewall
 
 try:
     import pystray
@@ -189,29 +186,6 @@ class SettingsDialog(ctk.CTkToplevel):
         self.autostart_mode_menu.pack(side="right")
         self._on_autostart_toggle()
 
-        # LanRelay VPN
-        ctk.CTkFrame(form, fg_color=theme.BORDER_SUBTLE, height=1).pack(fill="x", padx=6, pady=12)
-        ctk.CTkLabel(form, text=t("lr_vpn_section"), font=theme.font_body(11, bold=True), text_color=theme.RELAY_TEXT).pack(anchor="w", padx=6, pady=(0, 6))
-
-        vpn_row = ctk.CTkFrame(form, fg_color="transparent")
-        vpn_row.pack(fill="x", padx=6, pady=(2, 6))
-        self.vpn_state_lbl = ctk.CTkLabel(vpn_row, text="", font=theme.font_body(12, bold=True), text_color=theme.TEXT_SECONDARY)
-        self.vpn_state_lbl.pack(side="left")
-        self.vpn_toggle_btn = ctk.CTkButton(
-            vpn_row,
-            text="",
-            width=150,
-            height=30,
-            corner_radius=7,
-            font=theme.font_body(11, bold=True),
-            command=self._toggle_vpn_from_settings,
-        )
-        self.vpn_toggle_btn.pack(side="right")
-        self._refresh_vpn_row()
-
-        self.vpn_auto_var = ctk.BooleanVar(value=bool(cfg.lanrelay_auto_connect))
-        ctk.CTkCheckBox(form, text=t("lr_auto_connect_chk"), variable=self.vpn_auto_var, font=theme.font_body(12), text_color=theme.TEXT_PRIMARY).pack(anchor="w", padx=6, pady=(2, 4))
-
         # Поведение
         ctk.CTkFrame(form, fg_color=theme.BORDER_SUBTLE, height=1).pack(fill="x", padx=6, pady=12)
         self.allow_input_var = ctk.BooleanVar(value=cfg.allow_input)
@@ -257,42 +231,6 @@ class SettingsDialog(ctk.CTkToplevel):
     def _on_autostart_toggle(self) -> None:
         self.autostart_mode_menu.configure(state="normal" if self.autostart_var.get() else "disabled")
 
-    def _refresh_vpn_row(self) -> None:
-        from ..lanrelay_service import is_lanrelay_service_active, read_lanrelay_service_status
-
-        if is_lanrelay_service_active():
-            st = str((read_lanrelay_service_status() or {}).get("tunnel_state") or "")
-        else:
-            st = str(self._app.lanrelay_agent.snapshot().tunnel_state or "")
-        if st == "active":
-            self.vpn_state_lbl.configure(text=t("lr_tunnel_on"), text_color=theme.SUCCESS)
-            self.vpn_toggle_btn.configure(text=t("lr_tunnel_stop"), fg_color=theme.DANGER, hover_color=theme.DANGER_HOVER, text_color="white")
-        elif st == "starting":
-            self.vpn_state_lbl.configure(text=t("lr_vpn_connecting"), text_color=theme.WARNING)
-            self.vpn_toggle_btn.configure(text=t("lr_tunnel_stop"), fg_color=theme.DANGER, hover_color=theme.DANGER_HOVER, text_color="white")
-        else:
-            self.vpn_state_lbl.configure(text=t("lr_tunnel_off"), text_color=theme.TEXT_SECONDARY)
-            self.vpn_toggle_btn.configure(text=t("lr_tunnel_start"), fg_color=theme.ACCENT, hover_color=theme.ACCENT_HOVER, text_color="white")
-
-    def _toggle_vpn_from_settings(self) -> None:
-        from ..lanrelay_service import is_lanrelay_service_active, read_lanrelay_service_status, write_lanrelay_runtime_prefs
-
-        if is_lanrelay_service_active():
-            st = str((read_lanrelay_service_status() or {}).get("tunnel_state") or "")
-            want_on = st not in ("active", "starting")
-            write_lanrelay_runtime_prefs(tunnel_enabled=want_on)
-            self._app.config.lanrelay_enabled = want_on
-            self._app.config.save(self._app._data_dir / "config.json")
-            self.vpn_state_lbl.configure(
-                text=t("lr_vpn_connecting") if want_on else t("lr_vpn_disconnecting"),
-                text_color=theme.WARNING,
-            )
-            self.after(1300, lambda: self.winfo_exists() and self._refresh_vpn_row())
-            return
-        LanRelayDialog(self._app)
-        if self.winfo_exists():
-            self._refresh_vpn_row()
-
     def _save(self) -> None:
         raw_port = self.port_entry.get().strip()
         if not raw_port.isdigit() or not (1 <= int(raw_port) <= 65535):
@@ -324,18 +262,11 @@ class SettingsDialog(ctk.CTkToplevel):
         cfg.theme_version = 2
         cfg.autostart = new_autostart
         cfg.autostart_mode = new_autostart_mode
-        cfg.lanrelay_auto_connect = bool(self.vpn_auto_var.get())
         cfg.relay_room_id = raw_room
         hw_id = derive_hardware_device_id()
         cfg.id_source = "hardware" if (hw_id and raw_room == hw_id) else "custom"
         cfg.relay_auto_connect = True
         cfg.save(self._app._data_dir / "config.json", sync_registry_id=(self._app._data_dir == get_data_dir()))
-        try:
-            from ..lanrelay_service import write_lanrelay_runtime_prefs
-
-            write_lanrelay_runtime_prefs(auto_connect=cfg.lanrelay_auto_connect)
-        except Exception:
-            pass
 
         try:
             set_autostart(new_autostart, new_autostart_mode)
@@ -404,30 +335,6 @@ class MainWindow(ctk.CTk):
             on_blocked=self._on_relay_blocked,
         )
 
-        self._lanrelay_ip: str = ""
-        lr_fw = LanRelayFirewall.from_dict(
-            {
-                "enabled": self.config.lanrelay_fw_enabled,
-                "default_in": self.config.lanrelay_fw_default_in,
-                "allow_icmp": self.config.lanrelay_fw_allow_icmp,
-                "rules": self.config.lanrelay_fw_rules,
-            }
-        )
-        self.lanrelay_agent = LanRelayAgent(
-            device_id=self.config.relay_room_id,
-            relay_url=self.config.relay_url or DEFAULT_RELAY_URL,
-            token=self.config.get_relay_token(self.secret_box),
-            secret_box=self.secret_box,
-            udp_host=self.config.lanrelay_udp_host,
-            udp_port=self.config.lanrelay_udp_port,
-            is_gateway=self.config.lanrelay_is_gateway,
-            firewall=lr_fw,
-            exit_mode=self.config.lanrelay_exit_mode,
-            local_routes=self.config.lanrelay_local_routes,
-            delegate_to_service=True,
-            on_update=lambda snap: self._enqueue_ui(lambda s=snap: self._on_lanrelay_updated(s)),
-        )
-
         self._online_status: Dict[str, Optional[bool]] = {}
         self._active_viewers: List[ViewerWindow] = []
         self._tray_popup: Optional[TrayHoverPopup] = None
@@ -482,7 +389,6 @@ class MainWindow(ctk.CTk):
 
         if (self.config.relay_url or DEFAULT_RELAY_URL) and self.config.relay_room_id:
             self.after(250, self._start_relay_agent)
-            self.after(350, self._start_lanrelay_backend)
 
         if not self._client_only:
             self.after(650, self.refresh_all_statuses)
@@ -490,16 +396,6 @@ class MainWindow(ctk.CTk):
         if not self._client_only and self.config.get_cloud_token(self.secret_box):
             self.after(450, self._restore_cloud_session_async)
         self.after(5000, self._check_update_async)
-
-    def _start_lanrelay_backend(self) -> None:
-        self.lanrelay_agent.start()
-        try:
-            from ..lanrelay_service import is_lanrelay_service_active, write_lanrelay_runtime_prefs
-
-            if self.config.lanrelay_auto_connect and is_lanrelay_service_active():
-                write_lanrelay_runtime_prefs(tunnel_enabled=True)
-        except Exception:
-            pass
 
     def _check_update_async(self) -> None:
         if getattr(self, "_quitting", False) or not self.winfo_exists():
@@ -701,7 +597,6 @@ class MainWindow(ctk.CTk):
 
         self.install_btn: Optional[ctk.CTkButton] = None
         self.account_btn: Optional[ctk.CTkButton] = None
-        self.lanrelay_btn: Optional[ctk.CTkButton] = None
         self.about_btn: Optional[ctk.CTkButton] = None
         self.mini_btn: Optional[ctk.CTkButton] = None
         self.mode_btn: Optional[ctk.CTkButton] = None
@@ -709,17 +604,6 @@ class MainWindow(ctk.CTk):
         self.tray_btn: Optional[ctk.CTkButton] = None
 
         if self._ui_mode == "user":
-            self.lanrelay_btn = ctk.CTkButton(
-                right,
-                text="🌐",
-                width=30,
-                height=28,
-                **theme.secondary_btn_style(),
-                font=theme.font_body(12),
-                command=lambda: LanRelayDialog(self),
-            )
-            self.lanrelay_btn.pack(side="left", padx=(0, 4))
-
             if self._client_only:
                 self.settings_btn = ctk.CTkButton(
                     right,
@@ -831,17 +715,6 @@ class MainWindow(ctk.CTk):
         )
         self.account_btn.pack(side="left", padx=(0, 4))
 
-        self.lanrelay_btn = ctk.CTkButton(
-            right,
-            text="🌐",
-            width=30,
-            height=28,
-            **theme.secondary_btn_style(),
-            font=theme.font_body(12),
-            command=lambda: LanRelayDialog(self),
-        )
-        self.lanrelay_btn.pack(side="left", padx=(0, 4))
-
         self.about_btn = ctk.CTkButton(right, text="ℹ", width=30, height=28, **theme.secondary_btn_style(), font=theme.font_body(12), command=lambda: AboutDialog(self))
         self.about_btn.pack(side="left", padx=(0, 4))
 
@@ -875,21 +748,15 @@ class MainWindow(ctk.CTk):
         self.relay_id_label.pack(side="left", padx=12, pady=6)
         ctk.CTkButton(id_row, text=f"📋 {t('copy')}", width=70, height=26, fg_color=theme.BG_CARD, hover_color=theme.BTN_SECONDARY_HOVER, text_color=theme.TEXT_PRIMARY, border_width=1, border_color=theme.ID_CARD_BORDER, corner_radius=7, font=theme.font_body(10, bold=True), command=self._copy_relay_id).pack(side="right", padx=8)
 
-        # Локальний IP та присвоєний LanRelay IP (2 компактні колонки)
+        # Локальний IP (LAN)
         ctk.CTkFrame(card, fg_color=theme.BORDER_SUBTLE, height=1).pack(fill="x", padx=14, pady=(0, 6))
-        ips_grid = ctk.CTkFrame(card, fg_color="transparent")
-        ips_grid.pack(fill="x", padx=14, pady=(0, 7))
-        ips_grid.grid_columnconfigure(0, weight=1, uniform="ipcols")
-        ips_grid.grid_columnconfigure(1, weight=1, uniform="ipcols")
-
-        # Колонка 1: LAN IP
-        lan_col = ctk.CTkFrame(ips_grid, fg_color="transparent")
-        lan_col.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        lan_col = ctk.CTkFrame(card, fg_color="transparent")
+        lan_col.pack(fill="x", padx=14, pady=(0, 7))
         lan_hdr = ctk.CTkFrame(lan_col, fg_color="transparent")
         lan_hdr.pack(fill="x", pady=(0, 2))
         ctk.CTkLabel(lan_hdr, text=t("local_ip_lan"), font=theme.font_body(9, bold=True), text_color=theme.TEXT_SECONDARY).pack(side="left")
         if len(self._local_ips) > 1:
-            self.ip_menu = ctk.CTkOptionMenu(lan_hdr, values=self._local_ips, width=92, height=17, font=theme.font_body(9), **theme.option_menu_style(), command=self._on_select_ip)
+            self.ip_menu = ctk.CTkOptionMenu(lan_hdr, values=self._local_ips, width=108, height=18, font=theme.font_body(9), **theme.option_menu_style(), command=self._on_select_ip)
             self.ip_menu.set(self._selected_ip)
             self.ip_menu.pack(side="right")
         else:
@@ -897,21 +764,9 @@ class MainWindow(ctk.CTk):
             self.port_hint_label.pack(side="right")
         ip_row = ctk.CTkFrame(lan_col, fg_color=theme.BG_CARD_ALT, corner_radius=7, border_width=1, border_color=theme.BORDER_SUBTLE)
         ip_row.pack(fill="x")
-        self.ip_label = ctk.CTkLabel(ip_row, text=self._selected_ip, font=theme.font_mono(12), text_color=theme.TEXT_PRIMARY)
-        self.ip_label.pack(side="left", padx=(7, 3), pady=5)
-        ctk.CTkButton(ip_row, text="📋", width=26, height=22, **theme.secondary_btn_style(), font=theme.font_body(10), command=self._copy_ip).pack(side="right", padx=4)
-
-        # Колонка 2: LanRelay IP (100.64.x.y)
-        lr_col = ctk.CTkFrame(ips_grid, fg_color="transparent")
-        lr_col.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
-        lr_hdr = ctk.CTkFrame(lr_col, fg_color="transparent")
-        lr_hdr.pack(fill="x", pady=(0, 2))
-        ctk.CTkLabel(lr_hdr, text=t("lanrelay_ip_lbl"), font=theme.font_body(9, bold=True), text_color=theme.RELAY_TEXT).pack(side="left")
-        lr_row = ctk.CTkFrame(lr_col, fg_color=theme.RELAY_BG, corner_radius=7, border_width=1, border_color=theme.ID_CARD_BORDER)
-        lr_row.pack(fill="x")
-        self.lanrelay_ip_label = ctk.CTkLabel(lr_row, text=self._lanrelay_ip or t("lanrelay_ip_pending"), font=theme.font_mono(11), text_color=theme.RELAY_TEXT)
-        self.lanrelay_ip_label.pack(side="left", padx=(7, 3), pady=5)
-        ctk.CTkButton(lr_row, text="📋", width=26, height=22, fg_color=theme.BG_CARD, hover_color=theme.BTN_SECONDARY_HOVER, text_color=theme.TEXT_PRIMARY, border_width=1, border_color=theme.ID_CARD_BORDER, corner_radius=6, font=theme.font_body(10), command=self._copy_lanrelay_ip).pack(side="right", padx=4)
+        self.ip_label = ctk.CTkLabel(ip_row, text=self._selected_ip, font=theme.font_mono(13), text_color=theme.TEXT_PRIMARY)
+        self.ip_label.pack(side="left", padx=(10, 4), pady=5)
+        ctk.CTkButton(ip_row, text=f"📋 {t('copy')}", width=66, height=24, **theme.secondary_btn_style(), font=theme.font_body(10, bold=True), command=self._copy_ip).pack(side="right", padx=6)
 
         # Пароль доступу
         ctk.CTkFrame(card, fg_color=theme.BORDER_SUBTLE, height=1).pack(fill="x", padx=14, pady=(0, 6))
@@ -1074,15 +929,6 @@ class MainWindow(ctk.CTk):
         else:
             self.port_hint_label = ctk.CTkLabel(ip_row, text=f":{self.config.port}", font=theme.font_body(9), text_color=theme.TEXT_MUTED)
             self.port_hint_label.pack(side="right", padx=(0, 4))
-
-        # Компактний рядок LanRelay IP (VPN 100.64.x.y)
-        lr_row = ctk.CTkFrame(id_card, fg_color=theme.RELAY_BG, corner_radius=7, border_width=1, border_color=theme.ID_CARD_BORDER)
-        lr_row.pack(fill="x", padx=9, pady=(0, 4))
-        ctk.CTkLabel(lr_row, text="VPN", font=theme.font_body(9, bold=True), text_color=theme.RELAY_TEXT, width=28, anchor="w").pack(side="left", padx=(8, 0))
-        self.lanrelay_ip_label = ctk.CTkLabel(lr_row, text=self._lanrelay_ip or t("lanrelay_ip_pending"), font=theme.font_mono(13), text_color=theme.RELAY_TEXT)
-        self.lanrelay_ip_label.pack(side="left", padx=(2, 4), pady=3)
-        ctk.CTkButton(lr_row, text="🌐", width=26, height=22, fg_color=theme.BG_CARD, hover_color=theme.BTN_SECONDARY_HOVER, text_color=theme.TEXT_PRIMARY, border_width=1, border_color=theme.ID_CARD_BORDER, corner_radius=6, font=theme.font_body(9), command=lambda: LanRelayDialog(self)).pack(side="right", padx=(0, 5))
-        ctk.CTkButton(lr_row, text="📋", width=26, height=22, fg_color=theme.BG_CARD, hover_color=theme.BTN_SECONDARY_HOVER, text_color=theme.TEXT_PRIMARY, border_width=1, border_color=theme.ID_CARD_BORDER, corner_radius=6, font=theme.font_body(9), command=self._copy_lanrelay_ip).pack(side="right", padx=(0, 3))
 
         # Кнопка автозапуска прямо на главном экране
         self.autostart_btn = ctk.CTkButton(
@@ -1436,29 +1282,6 @@ class MainWindow(ctk.CTk):
     # ------------------------------------------------------------------
     # Онлайн-сервер (9-значный ID)
     # ------------------------------------------------------------------
-
-    def _on_lanrelay_updated(self, snap) -> None:
-        vip = str(getattr(snap, "virtual_ip", "") or "").strip()
-        if vip and vip != self._lanrelay_ip:
-            self._lanrelay_ip = vip
-            if hasattr(self, "lanrelay_ip_label") and self.lanrelay_ip_label.winfo_exists():
-                self.lanrelay_ip_label.configure(text=vip)
-            if self._tray_popup is not None and self._tray_popup.winfo_exists():
-                self._tray_popup.refresh()
-            if self._enable_tray:
-                self._rebuild_tray_menu()
-                self._update_tray_tooltip()
-        elif not vip and hasattr(self, "lanrelay_ip_label") and self.lanrelay_ip_label.winfo_exists() and not self._lanrelay_ip:
-            self.lanrelay_ip_label.configure(text=t("lanrelay_ip_pending"))
-
-    def _copy_lanrelay_ip(self) -> None:
-        if self._lanrelay_ip:
-            set_clipboard_text(self._lanrelay_ip)
-            self._flash_status(f"{t('copied')} {self._lanrelay_ip}")
-
-    def _tray_copy_lanrelay_ip(self, _icon=None, _item=None) -> None:
-        if self._lanrelay_ip:
-            self._enqueue_ui(lambda: set_clipboard_text(self._lanrelay_ip))
 
     def _refresh_relay_card(self) -> None:
         if hasattr(self, "relay_id_label") and self.relay_id_label.winfo_exists():
@@ -2628,14 +2451,10 @@ class MainWindow(ctk.CTk):
         items = [
             pystray.MenuItem(t("tray_copy_id", id=rid_fmt), self._tray_copy_id),
             pystray.MenuItem(t("tray_copy_ip", ip=ip_str), self._tray_copy_ip),
-        ]
-        if self._lanrelay_ip:
-            items.append(pystray.MenuItem(t("tray_copy_lanrelay_ip", ip=self._lanrelay_ip), self._tray_copy_lanrelay_ip))
-        items.extend([
             pystray.MenuItem(t("tray_copy_pw", label=mode_lbl, pw=pw_disp), self._tray_copy_pw),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(t("tray_open"), self._tray_open_default, default=True),
-        ])
+        ]
         if self._client_only:
             items.append(pystray.MenuItem(t("tray_settings"), self._tray_open_settings))
         else:
@@ -2714,16 +2533,6 @@ class MainWindow(ctk.CTk):
                 pass
         try:
             self.relay_agent.stop()
-        except Exception:
-            pass
-        try:
-            self.lanrelay_agent.stop()
-        except Exception:
-            pass
-        try:
-            from ..lanrelay_service import stop_lanrelay_service_tunnel
-
-            stop_lanrelay_service_tunnel(wait_sec=2.5)
         except Exception:
             pass
         try:

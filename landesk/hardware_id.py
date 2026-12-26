@@ -337,11 +337,12 @@ def get_hardware_fingerprint() -> str:
     return fp
 
 
-def derive_hardware_device_id(fingerprint: Optional[str] = None) -> str:
+def derive_hardware_device_id(fingerprint: Optional[str] = None, *, namespace: str = "LanDesk") -> str:
     """Вычисляет детерминированный 9-значный ID устройства (100000000..999999999) из отпечатка железа."""
     fp = (fingerprint if fingerprint is not None else get_hardware_fingerprint()).strip()
     if not fp:
         return ""
-    digest = hashlib.sha256(f"LanDesk-HWID-v1:{fp}".encode("utf-8")).digest()
+    ns = (namespace or "LanDesk").strip() or "LanDesk"
+    digest = hashlib.sha256(f"{ns}-HWID-v1:{fp}".encode("utf-8")).digest()
     num = 100_000_000 + (int.from_bytes(digest[:8], "big") % 900_000_000)
     return f"{num:09d}"

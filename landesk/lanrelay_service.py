@@ -15,7 +15,7 @@ from typing import Dict, List, Optional
 
 from . import DEFAULT_RELAY_URL
 from .autostart import is_autostart_enabled, set_autostart
-from .config import AppConfig, SecretBox, get_data_dir, write_registry_device_id
+from .config import LANRELAY_REG_KEY, AppConfig, SecretBox, get_lanrelay_data_dir, write_registry_device_id
 from .installer import (
     _grant_service_status_read_acl,
     _schedule_remove_dir,
@@ -85,7 +85,7 @@ def ensure_runtime_prefs_acl() -> None:
         initial: Dict = {"is_gateway": True, "auto_connect": True, "tunnel_enabled": True, "exit_mode": "auto", "local_routes": []}
         if cfg_path.is_file():
             try:
-                cfg = AppConfig.load(cfg_path, use_hardware_id=True)
+                cfg = AppConfig.load(cfg_path, use_hardware_id=True, registry_key=LANRELAY_REG_KEY, hw_namespace="LanRelay")
                 initial = {
                     "is_gateway": bool(cfg.lanrelay_is_gateway),
                     "auto_connect": bool(cfg.lanrelay_auto_connect),
@@ -278,7 +278,7 @@ def elevate_lanrelay_install(
     if sys.platform != "win32":
         return False
     args = ["--install-service" if scope == "service" else "--install-all-users"]
-    src_dir = Path(source_data_dir) if source_data_dir is not None else get_data_dir()
+    src_dir = Path(source_data_dir) if source_data_dir is not None else get_lanrelay_data_dir()
     args.extend(["--source-data", str(src_dir)])
     if not create_desktop:
         args.append("--no-desktop")
@@ -309,7 +309,7 @@ def sync_user_config_to_service_dir(
     service_data_dir: Optional[Path] = None,
 ) -> None:
     """Копирует настройки LanRelay и X25519-ключ пользователя в каталог службы (1 раз, чтобы сохранить IP и группы)."""
-    src_dir = Path(source_data_dir) if source_data_dir is not None else get_data_dir()
+    src_dir = Path(source_data_dir) if source_data_dir is not None else get_lanrelay_data_dir()
     svc_dir = Path(service_data_dir) if service_data_dir is not None else get_lanrelay_service_data_dir()
     svc_dir.mkdir(parents=True, exist_ok=True)
     if src_dir.resolve() == svc_dir.resolve():
@@ -318,11 +318,11 @@ def sync_user_config_to_service_dir(
     src_cfg_path = src_dir / "config.json"
     svc_cfg_path = svc_dir / "config.json"
     svc_box = SecretBox(svc_dir / "secret.key", machine_scope=True)
-    svc_cfg = AppConfig.load(svc_cfg_path, use_hardware_id=True)
+    svc_cfg = AppConfig.load(svc_cfg_path, use_hardware_id=True, registry_key=LANRELAY_REG_KEY, hw_namespace="LanRelay")
 
     if src_cfg_path.is_file():
         try:
-            src_cfg = AppConfig.load(src_cfg_path, use_hardware_id=True)
+            src_cfg = AppConfig.load(src_cfg_path, use_hardware_id=True, registry_key=LANRELAY_REG_KEY, hw_namespace="LanRelay")
             if src_cfg.relay_room_id:
                 svc_cfg.relay_room_id = src_cfg.relay_room_id
             if src_cfg.relay_url:
@@ -349,7 +349,7 @@ def sync_user_config_to_service_dir(
             pass
     svc_cfg.save(svc_cfg_path)
     if svc_cfg.relay_room_id:
-        write_registry_device_id(svc_cfg.relay_room_id)
+        write_registry_device_id(svc_cfg.relay_room_id, key_path=LANRELAY_REG_KEY)
 
     # Перешифровываем X25519-ключ пользователя под машинный ключ службы
     src_lr_key = src_dir / "lanrelay_key.enc"
@@ -373,7 +373,7 @@ def elevate_install_vpn_service(
     """Один раз запрашивает UAC для установки постоянной службы LanRelayService (дальше VPN работает без запросов)."""
     if sys.platform != "win32":
         return False
-    src_dir = Path(source_data_dir) if source_data_dir is not None else get_data_dir()
+    src_dir = Path(source_data_dir) if source_data_dir is not None else get_lanrelay_data_dir()
     args = ["--install-vpn-service", "--source-data", f'"{src_dir}"']
     if getattr(sys, "frozen", False):
         exe = sys.executable
@@ -526,7 +526,7 @@ def install_lanrelay_application(
                 winreg.SetValueEx(k, "DisplayName", 0, winreg.REG_SZ, LANRELAY_APP_NAME)
                 winreg.SetValueEx(k, "InstallLocation", 0, winreg.REG_SZ, str(target_dir))
                 winreg.SetValueEx(k, "UninstallString", 0, winreg.REG_SZ, f'"{target_exe}" --uninstall')
-                winreg.SetValueEx(k, "Publisher", 0, winreg.REG_SZ, "HostNet / LanDesk")
+                winreg.SetValueEx(k, "Publisher", 0, winreg.REG_SZ, "HostNet (lan.hostnet.space)")
         except OSError:
             pass
 
@@ -594,9 +594,9 @@ def run_lanrelay_service() -> int:
     svc_dir.mkdir(parents=True, exist_ok=True)
     cfg_path = svc_dir / "config.json"
     box = SecretBox(svc_dir / "secret.key", machine_scope=True)
-    cfg = AppConfig.load(cfg_path, use_hardware_id=True)
+    cfg = AppConfig.load(cfg_path, use_hardware_id=True, registry_key=LANRELAY_REG_KEY, hw_namespace="LanRelay")
     cfg.save(cfg_path)
-    write_registry_device_id(cfg.relay_room_id)
+    write_registry_device_id(cfg.relay_room_id, key_path=LANRELAY_REG_KEY)
 
     fw = LanRelayFirewall.from_dict(
         {
@@ -717,7 +717,7 @@ def run_lanrelay_service() -> int:
                     last_mtimes["cfg"] = mt_c
                 elif mt_c != last_mtimes["cfg"]:
                     last_mtimes["cfg"] = mt_c
-                    fresh = AppConfig.load(cfg_path, use_hardware_id=True)
+                    fresh = AppConfig.load(cfg_path, use_hardware_id=True, registry_key=LANRELAY_REG_KEY, hw_namespace="LanRelay")
                     if bool(fresh.lanrelay_is_gateway) != agent.is_gateway:
                         cfg.lanrelay_is_gateway = bool(fresh.lanrelay_is_gateway)
                         agent.set_gateway(cfg.lanrelay_is_gateway)

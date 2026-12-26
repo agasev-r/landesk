@@ -1,33 +1,24 @@
 {
-  "latest_version": "2.2.1",
-  "updated_at": "2026-12-25T22:35:09Z",
+  "latest_version": "2.3.0",
+  "updated_at": "2026-12-26T09:09:27Z",
   "apps": {
     "landesk": {
-      "version": "2.2.1",
+      "version": "2.3.0",
       "file": "LanDesk.exe",
       "url": "https://desk.hostnet.space/downloads/LanDesk.exe",
-      "sha256": "c089f64f75ba418decfc367aeadacc230b9c24661e0c0d91c2a71e9db4273753",
-      "size": 27128511,
-      "changelog_uk": "Зупинка VPN-тунелю LanRelay при закритті програми (LanRelay X / вихід з LanDesk), виправлено відключення адаптера «LanDesk LanRelay» при видаленні.",
-      "changelog_en": "Stop LanRelay VPN tunnel on app close/exit (LanRelay X / LanDesk quit), fixed 'LanDesk LanRelay' Wintun adapter cleanup on uninstall."
+      "sha256": "67d377f076d924d74acbb87e88fa45f5cd8cf8ed9210497d86c2a57dcd2cb96f",
+      "size": 26605260,
+      "changelog_uk": "Розділення продуктів: чистий і легший LanDesk без LanRelay/Wintun. LanRelay винесено на lan.hostnet.space.",
+      "changelog_en": "Product split: clean, lighter LanDesk without LanRelay/Wintun. LanRelay moved to lan.hostnet.space."
     },
     "landesk_client": {
-      "version": "2.2.1",
+      "version": "2.3.0",
       "file": "LanDeskClient.exe",
       "url": "https://desk.hostnet.space/downloads/LanDeskClient.exe",
-      "sha256": "05d680e6c2955229ceecacf75950db9d43bb2e7c34ecebbc79bee7cfe7683249",
-      "size": 27127712,
-      "changelog_uk": "Зупинка VPN-тунелю LanRelay при закритті програми (LanRelay X / вихід з LanDesk), виправлено відключення адаптера «LanDesk LanRelay» при видаленні.",
-      "changelog_en": "Stop LanRelay VPN tunnel on app close/exit (LanRelay X / LanDesk quit), fixed 'LanDesk LanRelay' Wintun adapter cleanup on uninstall."
-    },
-    "lanrelay": {
-      "version": "2.2.1",
-      "file": "LanRelay.exe",
-      "url": "https://desk.hostnet.space/downloads/LanRelay.exe",
-      "sha256": "621aa4ebded5417ed61185b856c7b49cbe317560d5e339efaec3a4e7c9ee1ed7",
-      "size": 25947245,
-      "changelog_uk": "Зупинка VPN-тунелю LanRelay при закритті програми (LanRelay X / вихід з LanDesk), виправлено відключення адаптера «LanDesk LanRelay» при видаленні.",
-      "changelog_en": "Stop LanRelay VPN tunnel on app close/exit (LanRelay X / LanDesk quit), fixed 'LanDesk LanRelay' Wintun adapter cleanup on uninstall."
+      "sha256": "d3dc1c3e8856111aa589ef6abd588620cb5f8e6d0c2b087d8b06853cf7360764",
+      "size": 26605393,
+      "changelog_uk": "Розділення продуктів: чистий і легший LanDeskClient без LanRelay/Wintun. LanRelay винесено на lan.hostnet.space.",
+      "changelog_en": "Product split: clean, lighter LanDeskClient without LanRelay/Wintun. LanRelay moved to lan.hostnet.space."
     },
     "landesk_apk": {
       "version": "2.1.0",
@@ -37,15 +28,6 @@
       "size": 1945334,
       "changelog_uk": "Версія 2.1.0: віддалений доступ, PIN + власний пароль, LanRelay.",
       "changelog_en": "v2.1.0: remote access, PIN + custom password, LanRelay."
-    },
-    "lanrelay_apk": {
-      "version": "2.2.0",
-      "file": "LanRelay.apk",
-      "url": "https://desk.hostnet.space/downloads/LanRelay.apk",
-      "sha256": "322ecf5007af5d038dc2a26cee39a98b127b7a56d0c1dce848eb9b0070533037",
-      "size": 1998910,
-      "changelog_uk": "Підтримка версії 2.2.0, дистанції груп (1..255) та маршрутів/доменів LanRelay.",
-      "changelog_en": "v2.2.0 release with group distance (1..255) and LanRelay subnet/domain routes."
     }
   }
 }

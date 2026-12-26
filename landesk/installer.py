@@ -588,7 +588,7 @@ def install_application(
     install_vpn: bool = False,
     source_data_dir: Optional[Path] = None,
 ) -> Path:
-    """Устанавливает LanDesk в выбранном режиме: user / all_users (AD Domain) / service (Windows Server RDS) + опционально VPN."""
+    """Устанавливает LanDesk в выбранном режиме: user / all_users (AD Domain) / service (Windows Server RDS)."""
     if sys.platform != "win32":
         raise OSError("Установка поддерживается только на Windows.")
 
@@ -596,8 +596,6 @@ def install_application(
         scope = "service"
     if scope not in ("user", "all_users", "service"):
         scope = "user"
-    if install_vpn and scope == "user":
-        raise PermissionError("Для установки сетевых протоколов LanRelay VPN требуются права администратора.")
     all_users = scope in ("all_users", "service")
     if all_users and not is_user_admin():
         raise PermissionError("Для установки для всех пользователей или как службу требуются права администратора.")
@@ -608,13 +606,13 @@ def install_application(
 
     if getattr(sys, "frozen", False):
         src_exe = Path(sys.executable).resolve()
-        safe_replace_exe(src_exe, target_exe, stop_services=(SERVICE_NAME, "LanRelayService"))
+        safe_replace_exe(src_exe, target_exe, stop_services=(SERVICE_NAME,))
         run_target = target_exe
         run_args = ""
     else:
         dev_exe = Path(__file__).resolve().parent.parent / "dist" / f"{APP_NAME}.exe"
         if dev_exe.exists():
-            safe_replace_exe(dev_exe, target_exe, stop_services=(SERVICE_NAME, "LanRelayService"))
+            safe_replace_exe(dev_exe, target_exe, stop_services=(SERVICE_NAME,))
             run_target = target_exe
             run_args = ""
         else:
@@ -691,15 +689,6 @@ def install_application(
                 pass
         install_windows_service(run_target)
 
-    if install_vpn and is_user_admin():
-        from .lanrelay_service import install_lanrelay_service
-
-        install_lanrelay_service(
-            run_target,
-            service_arg="--lanrelay-service",
-            source_data_dir=Path(source_data_dir) if source_data_dir is not None else get_data_dir(),
-        )
-
     return install_dir
 
 
@@ -724,20 +713,15 @@ def _schedule_remove_dir(install_dir: Path) -> None:
 
 
 def uninstall_application() -> None:
-    """Удаляет ярлыки, автозапуск, обе службы (LanDeskService + LanRelayService), адаптер, реестр и папки установки."""
+    """Удаляет ярлыки, автозапуск, службу LanDeskService, реестр и папки установки LanDesk (не затрагивая LanRelay)."""
     if sys.platform != "win32":
         return
 
     import winreg
 
-    pf_dir = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
-    lr_landesk_exe = pf_dir / "LanRelay" / f"{APP_NAME}.exe"
-
     needs_elevated = (
         is_service_installed(SERVICE_NAME)
-        or is_service_installed("LanRelayService")
         or get_all_users_install_dir().exists()
-        or lr_landesk_exe.exists()
     )
     if not is_user_admin() and needs_elevated:
         launch_elevated_uninstall("main.py")
@@ -746,23 +730,8 @@ def uninstall_application() -> None:
     if is_user_admin():
         roots.append(winreg.HKEY_LOCAL_MACHINE)
         stop_and_delete_service(SERVICE_NAME)
-        stop_and_delete_service("LanRelayService")
-        cleanup_lanrelay_artifacts()
         for exe_name in (f"{APP_NAME}.exe", f"{APP_NAME}Client.exe"):
             _terminate_processes_using_exe(get_all_users_install_dir() / exe_name)
-        if lr_landesk_exe.exists():
-            _terminate_processes_using_exe(lr_landesk_exe)
-            try:
-                lr_landesk_exe.unlink(missing_ok=True)
-            except OSError:
-                pass
-            lr_dir = lr_landesk_exe.parent
-            if lr_dir.exists() and not (lr_dir / "LanRelay.exe").exists():
-                try:
-                    if not any(lr_dir.iterdir()):
-                        lr_dir.rmdir()
-                except OSError:
-                    pass
     else:
         for exe_name in (f"{APP_NAME}.exe", f"{APP_NAME}Client.exe"):
             _terminate_processes_using_exe(get_install_dir() / exe_name)
